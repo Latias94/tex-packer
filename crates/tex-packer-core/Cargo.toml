@@ -1,53 +1,29 @@
 [package]
 name = "tex-packer-core"
-version = "0.3.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
 readme = "README.md"
-description = "Core algorithms and API for packing images into texture atlases (Skyline / MaxRects / Guillotine). Returns pages (RGBA) and metadata (JSON/Plist/templates)."
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/Latias94/tex-packer"
-homepage = "https://github.com/Latias94/tex-packer"
-documentation = "https://docs.rs/tex-packer-core"
-keywords = ["texture", "atlas", "packer", "sprites", "bin-packing"]
+description = "GPU-aware texture atlas compiler: borrowed pixel views, multi-channel PBR packing, alpha bleeding, mipmap gutters, tight polygon extraction, and dynamic GPU runtime atlas."
+keywords = ["texture", "atlas", "packer", "pbr", "gamedev"]
 categories = ["algorithms", "multimedia::images", "graphics"]
-authors = ["Latias94"]
-exclude = [
-    "Cargo.toml.orig",
-    "tests/*",
-    "benches/*",
-    "target/*",
-]
-
-[badges]
-maintenance = { status = "actively-developed" }
 
 [dependencies]
+tex-packer-layout = { path = "../tex-packer-layout", version = "0.4.0" }
 thiserror = "2"
-tracing = "0.1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-image = { version = "0.25", default-features = true, features = ["png", "jpeg"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"], optional = true }
+rayon = { version = "1.12", optional = true }
+jagua-rs = { version = "2.0", features = ["bpp"], optional = true }
 
 [features]
-default = ["image"]
-parallel = ["rayon"]
-image = []
-
-[dependencies.rayon]
-version = "1.10"
-optional = true
-
-[dev-dependencies]
-rand = "0.10.2"
-criterion = { version = "0.8.2", features = ["html_reports"] }
-jsonschema = { version = "0.48.1", default-features = false }
-plist = "1.10.0"
-
-[[bench]]
-name = "runtime_strategies"
-harness = false
-
-[[bench]]
-name = "atlas_resolution"
-harness = false
+default = ["image", "serde"]
+image = ["dep:image"]
+serde = ["dep:serde", "dep:serde_json"]
+parallel = ["tex-packer-layout/parallel", "dep:rayon"]
+polygon-jagua = ["dep:jagua-rs"]

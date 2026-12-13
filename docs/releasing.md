@@ -6,8 +6,8 @@ tex-packer has two independent release channels:
   `tools/update_dist_workflow.py`. A pushed version tag builds CLI archives and
   installers for macOS, Linux, and Windows, then creates the GitHub Release.
 - `.github/workflows/release-crates.yml` is manually dispatched. It publishes
-  `tex-packer-core`, `tex-packer-cli`, and `tex-packer-gui` to crates.io in
-  dependency order.
+  `tex-packer-layout`, `tex-packer-core`, `tex-packer-pipeline`, `tex-packer-cli`,
+  and `tex-packer-gui` to crates.io in dependency order.
 
 Both channels call `.github/workflows/release-tag-check.yml`, so neither can
 publish unless the source is an annotated `vX.Y.Z` tag (including the supported
@@ -18,7 +18,7 @@ from prebuilt `dist` artifacts until it has a cross-platform GUI test matrix.
 
 ## One-time crates.io setup
 
-Configure a trusted publisher for each of the three crates in crates.io:
+Configure a trusted publisher for each of the five published crates in crates.io:
 
 - GitHub owner: `Latias94`
 - GitHub repository: `tex-packer`
@@ -38,7 +38,7 @@ only uploads with `--no-verify` and checks the immutable crates.io checksum.
 
 ## Release procedure
 
-1. Update all three package versions together and finalize `CHANGELOG.md`.
+1. Update all five package versions together (via workspace version) and finalize `CHANGELOG.md`.
 2. Run the workspace release gates documented in the root README.
 3. Commit the release, create an annotated `vX.Y.Z` tag, and push both the
    default branch and the tag.

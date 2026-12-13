@@ -1,214 +1,214 @@
 # tex-packer
 
-A deterministic texture atlas packer for Rust. Use it as a command-line tool, a desktop GUI, or an in-memory Rust library.
+A deterministic, GPU-aware texture atlas compiler, zero-dependency `#![no_std]` 2D packing kernel, dynamic runtime GPU atlas allocator, CLI, and desktop Inspector for Rust (`0.4.x` architecture).
 
-tex-packer supports Skyline, MaxRects, and Guillotine placement; multi-page atlases; identical-content deduplication; trimming; rotation; padding; extrusion; layout-only workflows; and JSON, plist, and engine-template exporters.
+![tex-packer Desktop Inspector packing 120 sprites at 94.92% fill efficiency in 47 ms](screenshots/gui-overview.png)
 
-![GUI Overview](https://raw.githubusercontent.com/Latias94/tex-packer/main/screenshots/gui-overview.png)
+## Highlights
 
-## Packages
+- **Zero-dependency `#![no_std]` layout kernel (`tex-packer-layout`)**: Compiles cleanly to `wasm32-unknown-unknown` with zero default runtime dependencies, hard `PageConstraint::limit` enforcement, monotonic deterministic offline tiers (`Fast ⊂ Balanced ⊂ Thorough ⊂ Insane`), and token-owned dynamic 2D allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`).
+- **GPU-ready pixel compositing & PBR channels (`tex-packer-core`)**: Zero-copy borrowed `PixelView<'a>`, synchronized multi-channel PBR sets (`albedo`, `normal`, `orm`, `emissive`) with joint deduplication and tangent-normal rotation safety, `ColorSrgb`-scoped alpha bleeding and premultiplied alpha, exact area-weighted per-sprite mip chains, LCM 4×4/8×8 GPU block alignment, conservative tight convex-hull polygons (plus opt-in `polygon-jagua` irregular nesting), and a generational `RuntimeAtlas` GPU command stream.
+- **Declarative incremental compiler & Asset Advisor (`tex-packer-pipeline`)**: Strict `atlas.toml` manifests (`#[serde(deny_unknown_fields)]`), 6 engine-contract-honest presets (`quad-2d`, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`), deterministic asset diagnostics (`advise`), BLAKE3 content-addressed caching, UV-stable incremental builds, PNG / lossless WebP / uncompressed **KTX2 v2.0** (pre-baked artifact-free per-sprite mip chains ready for direct GPU upload or `toktx --uastc` compression), `AtlasDiff`, and transactional publishing.
+- **Unified CLI & `wgpu` Desktop Inspector (`tex-packer-cli`, `tex-packer-gui`)**: Both frontends execute the exact same `tex-packer-pipeline` workflow—`advise`, `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, and `bench` on the CLI, plus a progressive-disclosure `egui`/`eframe 0.38` desktop inspector with a live Asset Advisor card and multi-channel, mip-level, deduplication alias, and tight-polygon overlays.
 
-| Need | Package | Responsibility |
+![tex-packer Inspector showing multi-channel PBR, 4-level mipmaps, pixel-exact deduplication, and tight convex-hull polygon overlays](screenshots/gui-pbr-polygons.png)
+
+## Workspace Crates
+
+| Crate | Role | Key Guarantees |
 | --- | --- | --- |
-| Pack folders in scripts or CI | `tex-packer-cli` | Reads image files and writes atlas pages plus metadata. |
-| Tune and preview packs on desktop | `tex-packer-gui` | Provides folder selection, validated controls, preview, and export. |
-| Embed packing in a Rust application | `tex-packer-core` | Provides side-effect-free offline and runtime workflows over in-memory data. |
+| [`tex-packer-layout`](crates/tex-packer-layout) | `#![no_std]` + `alloc` 2D geometry, offline packing & dynamic allocators | Zero default runtime deps, `wasm32` ready, bit-identical deterministic `Fast ⊂ Balanced ⊂ Thorough ⊂ Insane`, opaque `AllocToken` ownership |
+| [`tex-packer-core`](crates/tex-packer-core) | Borrowed compositing, PBR channels, GPU sampling, polygons & `RuntimeAtlas` | Zero-copy `PixelView<'a>`, feature-gated `image` / `serde` / `parallel` / `polygon-jagua`, native v3 & TexturePacker JSON, fence-deferred GPU updates |
+| [`tex-packer-pipeline`](crates/tex-packer-pipeline) | Shared offline asset compiler | Strict `atlas.toml`, deterministic discovery, BLAKE3 cache, incremental UV stability, PNG / WebP / KTX2 v2.0, `AtlasDiff`, transactional publishing |
+| [`tex-packer-cli`](crates/tex-packer-cli) | Thin CLI over `tex-packer-pipeline` | `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, `bench`; CLI flags always override TOML; `--dry-run` / `check` never write to disk |
+| [`tex-packer-gui`](crates/tex-packer-gui) | Desktop Atlas Inspector & Project Editor | `egui`/`eframe 0.38` (`wgpu`), opens/saves `atlas.toml` & folders, `Arc`-shared assets, cancellable debounced jobs, O(1) GPU tiled checkerboard |
 
-## Installation
+## Quickstart
 
-From crates.io:
+### 1. CLI Workflow
 
 ```bash
+# Install the CLI (Rust 1.96+)
 cargo install tex-packer-cli
-cargo install tex-packer-gui
+
+# Inspect your sprite folder and generate a tailored atlas.toml automatically
+tex-packer advise ./sprites --write atlas.toml
+
+# Or start from an explicit engine-contract preset
+# (`quad-2d` for Bevy/Godot-safe upright quads, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`)
+tex-packer init atlas.toml --sprites ./sprites --output ./dist --preset quad-2d
+
+# Validate manifest, inputs, and packing layout with ZERO disk writes
+tex-packer check atlas.toml
+
+# Build textures + metadata with BLAKE3 caching
+tex-packer build atlas.toml
+
+# Zero-config ad-hoc pack (or pass `--preset` + explicit overrides)
+tex-packer pack ./sprites -o ./dist --auto
+tex-packer pack ./sprites -o ./dist --preset mip-2d --no-rotation --texture png
+
+# Live debounced incremental rebuilds while editing assets or atlas.toml
+tex-packer watch atlas.toml
+
+# Inspect metrics, diff two builds (CI exit code 2 on change), or benchmark search tiers
+tex-packer inspect ./dist/atlas.json --sprites
+tex-packer diff ./baseline/atlas.json ./dist/atlas.json --fail-on-change
+tex-packer bench ./sprites
 ```
 
-From this repository:
-
-```bash
-cargo install --path crates/tex-packer-cli
-cargo run -p tex-packer-gui --release
-```
-
-Library dependency:
+<details>
+<summary>Example <code>atlas.toml</code> (Multi-channel PBR + KTX2 + Incremental Cache)</summary>
 
 ```toml
-[dependencies]
-tex-packer-core = "0.3"
-image = "0.25"
-serde_json = "1"
+version = 1
+
+[atlas]
+name = "characters"
+max_width = 2048
+max_height = 2048
+shape = "power-of-two"
+allow_rotation = true
+trim = true
+deduplicate = true
+extract_polygons = true
+gap = 4
+extrude = 2
+align = 4
+search = "thorough"
+
+[[sources]]
+root = "sprites"
+key_mode = "relative-stem"
+
+[[channels]]
+name = "albedo"
+semantic = "albedo"
+format = "rgba8"
+
+[[channels]]
+name = "normal"
+semantic = "normal"
+format = "rgb8"
+suffix = "_n"
+
+[sampling]
+mip_levels = 4
+alpha_bleed = true
+premultiplied_alpha = false # enable only if your shader blends with ONE, ONE_MINUS_SRC_ALPHA
+gutter_mode = "clamp"
+
+[output]
+dir = "dist"
+texture = "ktx2" # uncompressed KTX2 v2.0 with per-sprite mip chains (direct GPU upload or toktx input)
+metadata = ["native", "tp-array"]
+
+[build]
+mode = "incremental"
+cache_dir = ".tex-packer-cache"
 ```
 
-## CLI Quickstart
+</details>
+
+### 2. Desktop Inspector (GUI)
 
 ```bash
-tex-packer pack ./assets --out ./out --name atlas
+# Launch directly against a sprite folder or existing atlas.toml
+cargo run -p tex-packer-gui --release -- ./sprites
 ```
 
-The CLI writes `out/atlas.png` and `out/atlas.json` for one page, or numbered PNG files plus one metadata file for multiple pages.
+### 3. Rust Library APIs
 
-Common workflows:
-
-```bash
-# Higher-quality offline packing
-tex-packer pack ./assets \
-  --out ./out \
-  --algorithm auto \
-  --auto-mode quality \
-  --time-budget 500 \
-  --allow-rotation \
-  --texture-padding 2 \
-  --texture-extrusion 2
-
-# TexturePacker-style plist metadata
-tex-packer pack ./assets --out ./out --metadata plist
-
-# Built-in engine template
-tex-packer template ./assets --out ./out --engine unity
-
-# Metadata without page rendering
-tex-packer layout ./assets --out ./out --metadata json-hash
-
-# Inspect the validated CLI/YAML projection
-tex-packer pack ./assets --print-config --print-config-format yaml
-```
-
-`--parallel` takes effect when the CLI is built with its `parallel` feature:
-
-```bash
-cargo run -p tex-packer-cli --features parallel -- \
-  pack ./assets --algorithm auto --auto-mode quality --parallel
-```
-
-See [the CLI guide](crates/tex-packer-cli/README.md) for configuration, output formats, and template details.
-
-## GUI Quickstart
-
-```bash
-cargo run -p tex-packer-gui --release
-```
-
-Pick input and output folders, adjust the packing configuration, select **Pack** to preview, then select **Export** to write PNG and JSON output. See [the GUI guide](crates/tex-packer-gui/README.md) for the complete workflow.
-
-## Library Quickstart
-
-v0.3 exposes validated workflow facades instead of public placement algorithms and free packing functions.
+#### Pure Zero-Dependency Layout (`tex-packer-layout`)
 
 ```rust
-use std::fs;
+use tex_packer_layout::{Extent, LayoutItem, LayoutOptions, PageConstraint, Search, pack};
 
-use image::ImageReader;
-use tex_packer_core::config::{OfflineConfig, PageConfig};
-use tex_packer_core::export::to_json_hash;
-use tex_packer_core::offline::{InputImage, OfflinePacker};
-
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let page = PageConfig::builder()
-        .max_dimensions(1024, 1024)
-        .allow_rotation(true)
-        .texture_padding(2)
-        .texture_extrusion(2)
-        .build()?;
-    let config = OfflineConfig::builder().page_config(page).build()?;
-    let packer = OfflinePacker::new(config);
-
-    let output = packer.pack_images(vec![
-        InputImage {
-            key: "hero".into(),
-            image: ImageReader::open("assets/hero.png")?.decode()?,
-        },
-        InputImage {
-            key: "enemy".into(),
-            image: ImageReader::open("assets/enemy.png")?.decode()?,
-        },
-    ])?;
-
-    fs::create_dir_all("out")?;
-    for rendered in output.pages() {
-        let page = output
-            .atlas()
-            .page(rendered.page_id())
-            .expect("rendered page identity must resolve");
-        rendered.rgba().save(format!("out/atlas_{}.png", page.id()))?;
-    }
-    fs::write(
-        "out/atlas.json",
-        serde_json::to_string_pretty(&to_json_hash(output.atlas()))?,
-    )?;
-    Ok(())
-}
+let items = [
+    LayoutItem::from_extent(0, Extent::new(128, 64)?),
+    LayoutItem::from_extent(1, Extent::new(64, 64)?),
+];
+let opts = LayoutOptions {
+    page: PageConstraint::fit_within(Extent::new(1024, 1024)?).power_of_two(),
+    search: Search::Thorough,
+    ..Default::default()
+};
+let plan = pack(&items, &opts)?;
+assert_eq!(plan.pages().len(), 1);
 ```
 
-For size-only packing, construct `LayoutItem` values and call `OfflinePacker::pack_layout`. For decoded images that need trimming and deduplication but not rendered page pixels, call `OfflinePacker::layout_images`.
+#### Offline Multi-Channel PBR + GPU Sampling (`tex-packer-core`)
 
 ```rust
-use tex_packer_core::config::OfflineConfig;
-use tex_packer_core::offline::{LayoutItem, OfflinePacker};
+use tex_packer_core::{
+    AlphaMode, Atlas, ChannelSpec, Options, PixelView, SamplingOptions, SpriteInput,
+};
 
-# fn example() -> tex_packer_core::Result<()> {
-let packer = OfflinePacker::new(OfflineConfig::default());
-let atlas = packer.pack_layout(vec![
-    LayoutItem {
-        key: "hero".into(),
-        w: 64,
-        h: 48,
-        source: None,
-        source_size: None,
-        trimmed: false,
-    },
-    LayoutItem {
-        key: "coin".into(),
-        w: 16,
-        h: 16,
-        source: None,
-        source_size: None,
-        trimmed: false,
-    },
-])?;
+let inputs = [
+    SpriteInput::multi("hero")
+        .channel("albedo", PixelView::from_rgba8(64, 64, &albedo_bytes)?)
+        .channel("normal", PixelView::from_rgba8(64, 64, &normal_bytes)?),
+];
 
-for page in atlas.pages() {
-    for resolved in page.resolved_frames() {
-        println!(
-            "{} => page {}, {:?}",
-            resolved.frame().key(),
-            resolved.page_id(),
-            resolved.region().content()
-        );
-    }
-}
-# Ok(())
-# }
+let opts = Options {
+    channels: vec![ChannelSpec::albedo(), ChannelSpec::normal(false)],
+    sampling: SamplingOptions::mipmapped(4)
+        .with_alpha_bleed(true)
+        .with_alpha_mode(AlphaMode::Premultiplied)
+        .with_block_align(4),
+    ..Default::default()
+};
+
+let prepared = Atlas::prepare(&inputs, &opts)?;
+let atlas = prepared.layout()?;
+let albedo_page = prepared.render_page(&atlas, 0, 0)?; // includes mip 0..3
 ```
 
-## Core Model
+#### Dynamic GPU Runtime Atlas (`tex-packer-core::runtime`)
 
-- `Region` is one physical allocation and owns content geometry, reserved allocation geometry, and rotation.
-- `Frame` is one logical sprite and owns its stable `FrameId`, key, source reconstruction metadata, and `RegionId` reference.
-- `Page::resolved_frames` is the canonical traversal when both logical and physical facts are needed.
-- Offline workflows allow duplicate keys because `FrameId` is authoritative. Native v2 documents, JSON arrays, and templates preserve duplicates; JSON hash keeps the last value, while plist dictionaries are parser-dependent and lossy for repeated keys.
-- Runtime workflows require unique keys and return owned `RuntimePlacement` values.
-- `Atlas` is an invariant-bearing runtime model. Serialize `AtlasDocument` for reversible native persistence; use the `export` module for legacy JSON, plist, and template formats.
+```rust
+use tex_packer_core::runtime::{AtlasUpdate, RuntimeAtlas, RuntimeAtlasOptions};
+use tex_packer_core::{DynamicAllocatorKind, Extent, PixelView};
 
-See [the core crate guide](crates/tex-packer-core/README.md) for configuration, runtime packing, persistence, exporters, and statistics.
+let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+    page_size: Extent::new(1024, 1024)?,
+    allocator: DynamicAllocatorKind::BucketedShelf,
+    ..Default::default()
+})?;
 
-## v0.3 Migration
+let handle = rt.insert("glyph_A", PixelView::from_rgba8(32, 32, &glyph_rgba)?)?;
+for cmd in rt.drain_updates() {
+    match cmd {
+        AtlasUpdate::CreatePage { page_index, size, .. } => { /* create GPU texture */ }
+        AtlasUpdate::Upload { page_index, dst_rect, data, .. } => { /* queue.write_texture */ }
+        AtlasUpdate::CopyRegion { .. }
+        | AtlasUpdate::ClearPage { .. }
+        | AtlasUpdate::DestroyPage { .. } => {}
+    }
+}
+rt.release_deferred(handle, current_frame)?;
+rt.reclaim_completed(completed_gpu_frame);
+```
 
-v0.3 intentionally removes the v0.2 `PackerConfig`, public algorithm hierarchy, free packing wrappers, broad prelude, public fields, and direct `Atlas` serde contract. CLI command families and legacy exporter shapes remain stable.
+## Documentation & Schemas
 
-Read [the v0.3 migration guide](docs/migrations/v0.3.md) before upgrading a Rust consumer. The architectural rationale is recorded in [the v0.3 core architecture note](docs/solutions/v0-3-core-architecture.md).
+- [Architecture Decision Record (ADR-0001)](docs/adr/0001-v0-4-rebirth-architecture.md)
+- [Migration Guide: v0.3 → v0.4](docs/migrations/v0.4.md)
+- [Release Runbook](docs/releasing.md)
+- [Changelog](CHANGELOG.md)
+- JSON Schemas: [Native v3](schemas/tex-packer-atlas-document-v3.schema.json) · [TexturePacker Hash](schemas/tex-packer-atlas-hash.schema.json) · [TexturePacker Array](schemas/tex-packer-atlas-array.schema.json)
 
-## Development
+## Verification Gates
 
 ```bash
 cargo fmt --all -- --check
-cargo nextest run --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo check --workspace --all-targets --all-features --locked
+cargo nextest run --workspace --all-features
+cargo check -p tex-packer-layout --no-default-features --target wasm32-unknown-unknown
+cargo check -p tex-packer-core --no-default-features --target wasm32-unknown-unknown
+python3 tools/check_boundaries.py
 ```
 
-Maintainers should follow [the release procedure](docs/releasing.md) for CLI
-artifacts, crates.io trusted publishing, and partial-release recovery.
+## License
 
-## Status
-
-v0.3 is a deliberate breaking release focused on explicit domain identity, validated configuration, transactional runtime mutation, and a smaller public API.
+Dual-licensed under MIT or Apache-2.0 at your option. The strictly opt-in `tex-packer-core/polygon-jagua` feature pulls `jagua-rs` (MPL-2.0) only when explicitly enabled.

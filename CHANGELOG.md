@@ -1,49 +1,61 @@
 # Changelog
 
-## v0.3.0 - 2026-07-19
+All notable changes to `tex-packer` are documented in this file. The project follows `0.x` minor releases.
 
-v0.3.0 is a deliberate source-breaking release that replaces representation-oriented Rust APIs with validated offline and runtime workflows. CLI command families, GUI workflows, and the established JSON, plist, and template export shapes remain compatible. The release is tracked in [PR #2](https://github.com/Latias94/tex-packer/pull/2).
+## v0.4.0 - 2026-12-13
+
+`v0.4.0` is a ground-up architectural rebirth separating pure `#![no_std]` geometric layout, GPU-aware pixel compositing and runtime atlasing, a declarative cached build pipeline, and thin CLI/GUI frontends. See [ADR-0001](docs/adr/0001-v0-4-rebirth-architecture.md) and the [v0.3 → v0.4 migration guide](docs/migrations/v0.4.md).
+
+### Architecture & Workspace
+
+- Split the workspace into five published crates with strict downward dependencies enforced by [`tools/check_boundaries.py`](tools/check_boundaries.py):
+  `tex-packer-layout` → `tex-packer-core` → `tex-packer-pipeline` → `tex-packer-cli` & `tex-packer-gui`.
+- Upgraded toolchain baseline to Rust `1.96` (Edition 2024) and updated core workspace dependencies (`egui`/`eframe 0.38`, `rfd 0.18`, `toml 1.2`, `blake3 1.8`, `notify 9.0`, `rayon 1.12`, `clap 4.6`, `ktx2 0.5`, opt-in `jagua-rs 2.0`).
 
 ### Added
 
-- Offline image packing now stores identical prepared pixel content in one physical atlas region while preserving every logical frame, input order, and source reconstruction record. Thanks to [@phamtuan993](https://github.com/phamtuan993) for the original deduplication contribution in [PR #1](https://github.com/Latias94/tex-packer/pull/1).
-- `AtlasDocument` schema version 2 provides reversible native persistence with validated identities, references, geometry, overlap, metadata, and a published [JSON Schema](schemas/tex-packer-atlas-document-v2.schema.json).
+- **`tex-packer-layout`** *(new crate)*:
+  - Pure `#![no_std]` + `alloc` 2D geometry and packing kernel with **zero default runtime dependencies** and verified `wasm32-unknown-unknown` builds.
+  - Hard `PageConstraint::limit` upper-bound invariant across `Free`, `PowerOfTwo`, `Square`, `PowerOfTwoSquare`, and `MultipleOf(step)` sizing.
+  - Strictly monotonic deterministic offline search tiers (`Fast ⊂ Balanced ⊂ Thorough ⊂ Insane`) combining `rectpack2D` reverse-stack empty spaces, Wei et al. Skyline-Fitness + repaired WasteMap, true maximal `MaxRects` + Global-Best, Filtered Beam Search (`FBS+COA`), ContactPoint, discrete non-monotonic-safe page-size search, and bounded fixed-seed parallel ILS sequence optimization.
+  - Token-owned dynamic 2D allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`) returning instance-scoped opaque `AllocToken` handles, fuzz-verified against pixel-bitmap overlap oracles and safe against stack overflow and `u32::MAX` wraparound.
+- **`tex-packer-core`**:
+  - Zero-copy borrowed `PixelView<'a>` across `R8`, `Rg8`, `Rgb8`, `Rgba8`, and `Bgra8`.
+  - Synchronized multi-channel PBR packing (`albedo`, `normal`, `orm`, `emissive`, masks) under one shared geometric layout with normalized joint deduplication, tangent-normal rotation safety (optional 90° CW tangent swizzle), and `Rg8` +Z normal reconstruction.
+  - GPU sampling pipeline: `ColorSrgb`-scoped alpha bleeding and premultiplied alpha, exact area-weighted per-sprite mipmap chains (up to 16 levels with per-page feasibility validation), `LinearData` uniform 4-channel mip filtering, and checked LCM GPU block alignment.
+  - Pure-Rust conservative convex-hull tight polygon extraction with outward-only containment verification, plus strictly opt-in `polygon-jagua` irregular polygon nesting (`jagua-rs 2.0`, MPL-2.0).
+  - Compact validated `Atlas` model, `u128`-safe `AtlasStats`, reversible native schema v3 JSON ([`schemas/tex-packer-atlas-document-v3.schema.json`](schemas/tex-packer-atlas-document-v3.schema.json)), and strongly typed PixiJS/Phaser-compatible TexturePacker JSON Hash/Array exporters ([hash](schemas/tex-packer-atlas-hash.schema.json), [array](schemas/tex-packer-atlas-array.schema.json)).
+  - Independent `runtime::RuntimeAtlas` with generational `SpriteHandle`, `AtlasUpdate` GPU command stream (`CreatePage`, `Upload`, `CopyRegion`, `ClearPage`, `DestroyPage`), frame-fenced deferred reclamation, and atomic staged `compact()` with full rollback on `max_pages` overflow.
+- **`tex-packer-pipeline`** *(new crate)*:
+  - Strict `atlas.toml` manifests (`#[serde(deny_unknown_fields)]`), 6 engine-contract-honest presets (`AtlasPreset`: `quad-2d`, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`), deterministic asset diagnostics (`advise_directory` / `advise_decoded_assets`), CLI override precedence, and relative path rebasing.
+  - Deterministic sorted asset discovery with automatic pruning of nested `output.dir` and `build.cache_dir`, two-phase secondary channel suffix pairing, TGA extension-fallback decoding, and pre-decode / dry-run buffer-limit OOM guards.
+  - BLAKE3 content-addressed layout and `.blob` page-artifact caching (`state-v2.json`), UV-stable incremental layout mode (strictly isolated from `Reproducible` builds), and `AtlasDiff`.
+  - Parallel PNG, lossless WebP, and uncompressed **KTX2 v2.0** (full artifact-free per-sprite mip chains with accurate sRGB/UNORM Vulkan formats and premultiplied alpha DFD flags, ready for direct GPU upload or `toktx` block compression) encoding.
+  - Transactional two-phase output publishing with backup rollback, input-overwrite collision rejection (`OutputOverwritesInput`), and output-dir + BLAKE3-verified stale file cleanup.
+- **`tex-packer-cli`**:
+  - Thin CLI over `tex-packer-pipeline` providing `advise`, `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, and `bench`.
+  - Engine-contract `--preset` and `--auto` workflows, strict zero-write `--dry-run` and `check`, explicit boolean overrides (`--allow-rotation false` / `--no-rotation`), `--save-manifest` with automatic path rebasing, and dynamic multi-root `notify 9.0` debounced watching.
+- **`tex-packer-gui`**:
+  - Rebuilt on `egui` / `eframe 0.38` (`wgpu`) and `rfd 0.18` as an Atlas Inspector & Project Editor sharing `tex-packer-pipeline`.
+  - Progressive-disclosure Quick Setup + live Asset Advisor card (zero extra disk decoding), collapsed Advanced GPU/Packing panels, `Arc`-shared decoded assets and `Arc<Atlas>` zero-clone rendering, 100 ms debounced monotonic cancellable background jobs, O(1) GPU tiled checkerboard, premultiplied-alpha preview correctness, virtualized sprite list, and non-destructive Content / Allocation / Tight Polygon / Dedup Alias overlays.
 
-### Changed
+### Removed & Breaking
 
-- `tex-packer-core` now exposes validated `PageConfig`, `OfflineConfig`, and `RuntimeConfig` values through the `OfflinePacker`, `AtlasSession`, and `RuntimeAtlas` workflow facades; placement engines and geometry/compositing helpers are implementation details.
-- CLI `layout` now performs the same trimming, transparent-image handling, and content deduplication as rendered image packing before omitting page pixels.
-- CLI YAML configuration now uses `serde_yaml_ng 0.10` and rejects unknown fields, duplicate keys, tags, and merge keys instead of accepting ambiguous input.
-- Core, CLI, and GUI statistics now distinguish logical frames, physical regions, content area, reserved allocation area, final page area, and their corresponding occupancy values.
+- Removed legacy YAML configs (`serde_yaml_ng`), 900-line `FlatConfigDto`, and 7 unverified Handlebars third-party templates (`unity`, `godot`, `phaser3*`, `spine`, `cocos`, `unreal`).
+- Replaced v0.3 core workflow facades, `tinyvec`, and native schema v2 with v0.4 APIs and schema v3.
 
-### Fixed
+---
 
-- Failed runtime appends no longer consume identities, mutate allocator state, publish partial model records, or partially update page pixels.
-- Runtime append and release operations now use indexed lookup and commit allocator changes in place, avoiding work proportional to every existing region on the normal append path.
+## v0.3.0 - 2026-07-19
 
-### Breaking
+Source-breaking architecture iteration tracked in [PR #2](https://github.com/Latias94/tex-packer/pull/2):
 
-- Rust consumers must upgrade `tex-packer-core`, `tex-packer-cli`, and `tex-packer-gui` together and replace `PackerConfig`, free packing functions, public concrete packers, and `prelude::*` imports with validated workflow configuration and facade methods.
-- `Atlas`, `Page`, and `Frame` now use private aggregate state, owned string keys, and opaque `PageId`, `RegionId`, and `FrameId` values; use accessors and resolved-frame traversal rather than public fields or positional ID assumptions.
-- `OutputPage` is replaced by `RenderedPage`, runtime append returns `RuntimePlacement`, and direct `Atlas` serde is replaced by `AtlasDocument::from_atlas` and `AtlasDocument::try_into_atlas`.
-- Statistics and CLI `--export-stats` output replace ambiguous used/total-area fields with `content_area`, `allocation_area`, `page_area`, `content_occupancy`, and `allocation_occupancy`.
-
-See the [v0.3 migration guide](docs/migrations/v0.3.md) for complete API mappings and upgrade examples.
+- Added pixel-exact offline deduplication preserving logical frame order and source reconstruction records (building on [PR #1](https://github.com/Latias94/tex-packer/pull/1) by [@phamtuan993](https://github.com/phamtuan993)).
+- Introduced validated `OfflinePacker`, `AtlasSession`, `RuntimeAtlas`, opaque IDs, and schema v2 reversible persistence (superseded by `v0.4.0`).
+- Separated logical frame, physical region, content, allocation, and page occupancy metrics across Core, CLI, and GUI.
+- Hardened runtime append atomicity and indexed lookup performance.
 
 ## v0.2.0 - 2026-05-22
 
-This release focuses on making tex-packer more reliable for real projects and easier to use from both the CLI and GUI.
-
-### Highlights
-
-- Improved packing correctness for rotation, padding, extrusion, multi-page atlases, and edge-case image sizes.
-- More consistent JSON, plist, and template metadata output.
-- Better handling of transparent images and trimmed sprites.
-- Cleaner CLI pack flow with the same familiar flags and output filenames.
-- GUI preview/export behavior is more stable, with cleaner input handling and selection updates.
-- Added stronger regression coverage and a stricter lint gate for future releases.
-
-### Notes
-
-- Existing CLI flags and metadata formats are intended to remain compatible.
-- If you use the Rust crates directly, update `tex-packer-core`, `tex-packer-cli`, and `tex-packer-gui` together to `0.2.0`.
+- Improved packing correctness for rotation, padding, extrusion, multi-page atlases, transparent images, and trimmed sprites.
+- Stabilized CLI packing and GUI preview/export workflows with stronger regression tests and stricter CI lint gates.

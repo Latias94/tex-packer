@@ -1,0 +1,566 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use rayon::prelude::*;
+use tex_packer_core::document::{
+    export_texturepacker_array, export_texturepacker_hash, export_texturepacker_hash_page,
+};
+use tex_packer_core::{Atlas, RenderedPage};
+
+use crate::cache::{
+    BuildCache, BuildCacheState, bytes_blake3_hex, compute_page_render_hash, hex_encode,
+    publish_files_transactionally,
+};
+use crate::diff::AtlasDiff;
+use crate::discover::{
+    DecodedAssetSet, decode_sprites, discover_sprites, normalize_path_key, resolve_path,
+};
+use crate::encode::{EncodedTexture, encode_rendered_page};
+use crate::error::{PipelineError, Result};
+use crate::manifest::{BuildMode, MetadataFormat, ProjectManifest, TextureFormat};
+
+/// Execution request for a complete pipeline build or dry-run check.
+pub struct BuildRequest<'a> {
+    pub manifest: &'a ProjectManifest,
+    /// Directory against which relative source, output, and cache paths are resolved.
+    pub base_dir: &'a Path,
+    /// When `true`, performs full discovery, decoding, layout, overwrite, and memory validation with ZERO disk writes.
+    pub dry_run: bool,
+    /// Optional cooperative cancellation flag (used by GUI background jobs).
+    pub cancel: Option<&'a AtomicBool>,
+    /// Optional pre-decoded asset set (avoids re-reading/re-decoding disk images during GUI repacks).
+    pub preloaded_assets: Option<Arc<DecodedAssetSet>>,
+    /// When `true`, renders and retains all [`RenderedPage`] pixel buffers in [`BuildReport`].
+    pub retain_rendered_pages: bool,
+}
+
+/// Summary report produced by [`execute_build`].
+#[derive(Debug)]
+pub struct BuildReport {
+    pub atlas: Atlas,
+    pub assets: Arc<DecodedAssetSet>,
+    pub rendered_pages: Vec<RenderedPage>,
+    pub output_dir: PathBuf,
+    pub planned_files: Vec<PathBuf>,
+    pub written_files: Vec<PathBuf>,
+    pub removed_stale_files: Vec<PathBuf>,
+    pub cache_hit_layout: bool,
+    pub reused_pages: usize,
+    pub reencoded_pages: usize,
+    pub diff_from_previous: Option<AtlasDiff>,
+    pub elapsed_ms: u64,
+    pub dry_run: bool,
+}
+
+/// Executes the unified `validate -> discover -> decode -> layout -> preflight -> render/encode -> transactional publish` pipeline.
+///
+/// Guarantees:
+/// - Refuses to overwrite any input source image (checked during both `dry_run` and real builds).
+/// - Validates per-page buffer memory budgets before `dry_run` succeeds (parity between `check` and `build`).
+/// - When `req.dry_run == true`, performs ZERO filesystem writes.
+/// - Publishes all textures and metadata transactionally with rollback backups; cleans stale artifacts ONLY
+///   for the same canonical output directory + atlas name when on-disk hashes match what we previously published.
+pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
+    let started = Instant::now();
+    req.manifest.validate()?;
+    check_cancelled(req.cancel)?;
+
+    let core_opts = req.manifest.to_core_options()?;
+    let output_dir = resolve_path(req.base_dir, &req.manifest.output.dir);
+    let output_dir_key = normalize_path_key(&output_dir);
+
+    let cache = req
+        .manifest
+        .build
+        .cache_dir
+        .as_ref()
+        .map(|d| BuildCache::new(resolve_path(req.base_dir, d)));
+    let prev_state = cache.as_ref().and_then(BuildCache::load_state);
+    let prev_atlas = prev_state
+        .as_ref()
+        .and_then(|s| Atlas::from_json(&s.atlas_json).ok());
+
+    // 1. Discover & decode (or reuse preloaded Arc asset set).
+    let assets: Arc<DecodedAssetSet> = match req.preloaded_assets {
+        Some(pre) => pre,
+        None => {
+            let discovered = discover_sprites(req.manifest, req.base_dir)?;
+            check_cancelled(req.cancel)?;
+            Arc::new(decode_sprites(
+                &discovered,
+                &req.manifest.channels,
+                req.manifest.atlas.max_buffer_bytes,
+                req.cancel,
+            )?)
+        }
+    };
+    check_cancelled(req.cancel)?;
+
+    // 2. Prepare zero-copy views & compute layout (with strict mode-aware BLAKE3 cache hit or incremental UV preservation).
+    let sprite_inputs = assets.as_sprite_inputs();
+    let prepared = Atlas::prepare(&sprite_inputs, &core_opts)?;
+    check_cancelled(req.cancel)?;
+
+    let layout_opts_hex = hex_encode(&req.manifest.layout_options_hash());
+    let input_fp_hex = hex_encode(&assets.input_fingerprint);
+
+    let mut cache_hit_layout = false;
+    let atlas = if let (Some(state), Some(prev)) = (&prev_state, &prev_atlas) {
+        let can_reuse_exact_layout = state.layout_options_hash == layout_opts_hex
+            && state.input_fingerprint == input_fp_hex
+            && prev.sprite_infos().len() == sprite_inputs.len()
+            // Reproducible builds MUST NEVER reuse a layout produced by an earlier Incremental build!
+            && (req.manifest.build.mode == BuildMode::Incremental
+                || state.build_mode == BuildMode::Reproducible);
+
+        if can_reuse_exact_layout {
+            cache_hit_layout = true;
+            prev.clone()
+        } else {
+            match req.manifest.build.mode {
+                BuildMode::Reproducible => prepared.layout()?,
+                BuildMode::Incremental => {
+                    let unchanged_keys: HashSet<&str> = assets
+                        .sprites
+                        .iter()
+                        .filter(|s| {
+                            state
+                                .sprite_hashes
+                                .get(&s.key)
+                                .is_some_and(|old_h| *old_h == hex_encode(&s.content_hash))
+                        })
+                        .map(|s| s.key.as_str())
+                        .collect();
+                    prepared.layout_incremental_with_unchanged(prev, Some(&unchanged_keys))?
+                }
+            }
+        }
+    } else {
+        prepared.layout()?
+    };
+    check_cancelled(req.cancel)?;
+
+    let diff_from_previous = prev_atlas
+        .as_ref()
+        .map(|prev| AtlasDiff::compute(prev, &atlas));
+
+    // 3. Preflight: verify rendered page buffer limits (so `check`/`--dry-run` rejects OOM pages too!).
+    validate_rendered_buffer_limits(&atlas, req.manifest.atlas.max_buffer_bytes)?;
+
+    // 4. Plan deterministic output filenames.
+    let ext = req.manifest.output.texture.extension();
+    let base_page_files: Vec<String> = (0..atlas.pages().len())
+        .map(|p| {
+            page_filename(
+                &req.manifest.atlas.name,
+                0,
+                &atlas.channels()[0].name,
+                p,
+                "",
+                ext,
+            )
+        })
+        .collect();
+
+    let mut planned_rel_files: Vec<String> = Vec::new();
+    let mip_suffixes: Vec<String> = match req.manifest.output.texture {
+        TextureFormat::Ktx2 => vec![String::new()],
+        TextureFormat::Png | TextureFormat::Webp => (0..req.manifest.sampling.mip_levels.max(1))
+            .map(|m| {
+                if m == 0 {
+                    String::new()
+                } else {
+                    format!("_mip{m}")
+                }
+            })
+            .collect(),
+    };
+    for page in atlas.pages() {
+        for (ch_idx, ch) in atlas.channels().iter().enumerate() {
+            for suf in &mip_suffixes {
+                planned_rel_files.push(page_filename(
+                    &req.manifest.atlas.name,
+                    ch_idx,
+                    &ch.name,
+                    page.index as usize,
+                    suf,
+                    ext,
+                ));
+            }
+        }
+    }
+    for &meta_fmt in &req.manifest.output.metadata {
+        if meta_fmt == MetadataFormat::TpHash && atlas.pages().len() > 1 {
+            for page in atlas.pages() {
+                planned_rel_files.push(format!(
+                    "{}_{}.tp-hash.json",
+                    req.manifest.atlas.name, page.index
+                ));
+            }
+        } else {
+            planned_rel_files.push(metadata_filename(&req.manifest.atlas.name, meta_fmt));
+        }
+    }
+    let planned_files: Vec<PathBuf> = planned_rel_files
+        .iter()
+        .map(|rel| output_dir.join(rel))
+        .collect();
+
+    // 5. P0 Safety Guard: Refuse if ANY planned output path collides with ANY discovered input image!
+    check_no_input_overwrite(&planned_files, &assets)?;
+
+    // 6. Dry-run fast path: render pages ONLY if GUI explicitly requested preview buffers, ZERO disk writes!
+    if req.dry_run {
+        let rendered_pages = if req.retain_rendered_pages {
+            let mut pages_out = Vec::with_capacity(atlas.pages().len() * atlas.channels().len());
+            for page in atlas.pages() {
+                for ch_idx in 0..atlas.channels().len() {
+                    check_cancelled(req.cancel)?;
+                    pages_out.push(prepared.render_page(&atlas, page.index, ch_idx)?);
+                }
+            }
+            pages_out
+        } else {
+            Vec::new()
+        };
+        return Ok(BuildReport {
+            atlas,
+            assets,
+            rendered_pages,
+            output_dir,
+            planned_files,
+            written_files: Vec::new(),
+            removed_stale_files: Vec::new(),
+            cache_hit_layout,
+            reused_pages: 0,
+            reencoded_pages: 0,
+            diff_from_previous,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            dry_run: true,
+        });
+    }
+
+    // 7. Render & encode `(page, channel)` tasks in parallel with per-page BLAKE3 blob cache reuse.
+    let mut tasks = Vec::with_capacity(atlas.pages().len() * atlas.channels().len());
+    for page in atlas.pages() {
+        for ch_idx in 0..atlas.channels().len() {
+            tasks.push((page.index, ch_idx));
+        }
+    }
+
+    struct PageArtifacts {
+        page_index: u32,
+        channel_index: usize,
+        render_hash: String,
+        reused: bool,
+        rendered: Option<RenderedPage>,
+        files: Vec<(
+            String, /* rel_name */
+            String, /* suffix */
+            EncodedTexture,
+        )>,
+    }
+
+    let page_results: Vec<Result<PageArtifacts>> = tasks
+        .par_iter()
+        .map(|&(p_idx, ch_idx)| {
+            check_cancelled(req.cancel)?;
+            let render_hash =
+                compute_page_render_hash(&atlas, &assets, req.manifest, p_idx, ch_idx);
+            let ch_name = &atlas.channels()[ch_idx].name;
+
+            if !req.retain_rendered_pages
+                && let Some(c) = &cache
+            {
+                let mut cached_files = Vec::with_capacity(mip_suffixes.len());
+                let mut all_hit = true;
+                for suf in &mip_suffixes {
+                    if let Some(bytes) = c.load_page_blob(&render_hash, suf, ext) {
+                        let rel = page_filename(
+                            &req.manifest.atlas.name,
+                            ch_idx,
+                            ch_name,
+                            p_idx as usize,
+                            suf,
+                            ext,
+                        );
+                        cached_files.push((rel, suf.clone(), EncodedTexture { bytes }));
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit {
+                    return Ok(PageArtifacts {
+                        page_index: p_idx,
+                        channel_index: ch_idx,
+                        render_hash,
+                        reused: true,
+                        rendered: None,
+                        files: cached_files,
+                    });
+                }
+            }
+
+            let rendered = prepared.render_page(&atlas, p_idx, ch_idx)?;
+            check_cancelled(req.cancel)?;
+            let encoded = encode_rendered_page(
+                &rendered,
+                req.manifest.output.texture,
+                req.manifest.output.png_compression,
+                rendered.premultiplied_alpha,
+            )?;
+
+            let files = encoded
+                .into_iter()
+                .map(|(suf, tex)| {
+                    let rel = page_filename(
+                        &req.manifest.atlas.name,
+                        ch_idx,
+                        ch_name,
+                        p_idx as usize,
+                        &suf,
+                        ext,
+                    );
+                    (rel, suf, tex)
+                })
+                .collect();
+
+            Ok(PageArtifacts {
+                page_index: p_idx,
+                channel_index: ch_idx,
+                render_hash,
+                reused: false,
+                rendered: if req.retain_rendered_pages {
+                    Some(rendered)
+                } else {
+                    None
+                },
+                files,
+            })
+        })
+        .collect();
+
+    let mut artifacts = Vec::with_capacity(page_results.len());
+    for res in page_results {
+        artifacts.push(res?);
+    }
+    artifacts.sort_by_key(|a| (a.page_index, a.channel_index));
+
+    // 8. Build ALL payloads in memory (textures + metadata) BEFORE touching `output_dir`!
+    let mut batch_to_publish: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut published_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut rendered_pages = Vec::new();
+    let mut reused_pages = 0usize;
+    let mut reencoded_pages = 0usize;
+    let mut blobs_to_cache: Vec<(String, String, Vec<u8>)> = Vec::new();
+
+    for art in artifacts {
+        if art.reused {
+            reused_pages += 1;
+        } else {
+            reencoded_pages += 1;
+        }
+        if let Some(rp) = art.rendered {
+            rendered_pages.push(rp);
+        }
+        for (rel, suf, tex) in art.files {
+            if !art.reused {
+                blobs_to_cache.push((art.render_hash.clone(), suf, tex.bytes.clone()));
+            }
+            published_hashes.insert(rel.clone(), bytes_blake3_hex(&tex.bytes));
+            batch_to_publish.push((output_dir.join(&rel), tex.bytes));
+        }
+    }
+
+    let atlas_json = atlas.to_json_pretty()?;
+    for &meta_fmt in &req.manifest.output.metadata {
+        match meta_fmt {
+            MetadataFormat::Native => {
+                let rel = metadata_filename(&req.manifest.atlas.name, meta_fmt);
+                let bytes = atlas_json.as_bytes().to_vec();
+                published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
+                batch_to_publish.push((output_dir.join(&rel), bytes));
+            }
+            MetadataFormat::TpHash => {
+                if atlas.pages().len() > 1 {
+                    for page in atlas.pages() {
+                        let rel =
+                            format!("{}_{}.tp-hash.json", req.manifest.atlas.name, page.index);
+                        let content = export_texturepacker_hash_page(
+                            &atlas,
+                            page.index,
+                            &base_page_files[page.index as usize],
+                            false,
+                        )?;
+                        let bytes = content.into_bytes();
+                        published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
+                        batch_to_publish.push((output_dir.join(&rel), bytes));
+                    }
+                } else {
+                    let rel = metadata_filename(&req.manifest.atlas.name, meta_fmt);
+                    let content = export_texturepacker_hash(&atlas, &base_page_files, false)?;
+                    let bytes = content.into_bytes();
+                    published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
+                    batch_to_publish.push((output_dir.join(&rel), bytes));
+                }
+            }
+            MetadataFormat::TpArray => {
+                let rel = metadata_filename(&req.manifest.atlas.name, meta_fmt);
+                let content = export_texturepacker_array(&atlas, &base_page_files)?;
+                let bytes = content.into_bytes();
+                published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
+                batch_to_publish.push((output_dir.join(&rel), bytes));
+            }
+        }
+    }
+
+    // Final cancellation check right before committing to disk!
+    check_cancelled(req.cancel)?;
+
+    // 9. Transactional publish (stages all temps first, backs up replaced files, rolls back on any failure).
+    std::fs::create_dir_all(&output_dir).map_err(|source| PipelineError::Io {
+        path: output_dir.clone(),
+        source,
+    })?;
+    publish_files_transactionally(&batch_to_publish)?;
+    let written_files: Vec<PathBuf> = batch_to_publish.into_iter().map(|(p, _)| p).collect();
+
+    // 10. Clean stale outputs ONLY when previous publish targeted the EXACT SAME canonical output_dir
+    //     and atlas_name AND the on-disk file hash still matches what we previously wrote!
+    let mut removed_stale_files = Vec::new();
+    if req.manifest.output.clean_stale
+        && let Some(prev) = &prev_state
+        && prev.output_dir_key == output_dir_key
+        && prev.atlas_name == req.manifest.atlas.name
+    {
+        for (old_rel, old_hash) in &prev.published_files {
+            if !published_hashes.contains_key(old_rel) {
+                let old_path = output_dir.join(old_rel);
+                if let Ok(existing_bytes) = std::fs::read(&old_path)
+                    && bytes_blake3_hex(&existing_bytes) == *old_hash
+                    && std::fs::remove_file(&old_path).is_ok()
+                {
+                    removed_stale_files.push(old_path);
+                }
+            }
+        }
+    }
+
+    // 11. Persist page blobs and updated build cache state AFTER output commit succeeds.
+    if let Some(c) = &cache {
+        for (render_hash, suf, bytes) in blobs_to_cache {
+            c.store_page_blob(&render_hash, &suf, ext, &bytes)?;
+        }
+        let sprite_hashes: BTreeMap<String, String> = assets
+            .sprites
+            .iter()
+            .map(|s| (s.key.clone(), hex_encode(&s.content_hash)))
+            .collect();
+        c.save_state(&BuildCacheState {
+            version: 2,
+            build_mode: req.manifest.build.mode,
+            layout_options_hash: layout_opts_hex,
+            input_fingerprint: input_fp_hex,
+            output_dir_key,
+            atlas_name: req.manifest.atlas.name.clone(),
+            atlas_json,
+            sprite_hashes,
+            published_files: published_hashes,
+        })?;
+    }
+
+    Ok(BuildReport {
+        atlas,
+        assets,
+        rendered_pages,
+        output_dir,
+        planned_files,
+        written_files,
+        removed_stale_files,
+        cache_hit_layout,
+        reused_pages,
+        reencoded_pages,
+        diff_from_previous,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        dry_run: false,
+    })
+}
+
+fn check_no_input_overwrite(planned_files: &[PathBuf], assets: &DecodedAssetSet) -> Result<()> {
+    let mut input_map: HashMap<String, &PathBuf> = HashMap::new();
+    for sprite in &assets.sprites {
+        input_map.insert(
+            normalize_path_key(&sprite.primary_path),
+            &sprite.primary_path,
+        );
+        for p in &sprite.source_paths {
+            input_map.insert(normalize_path_key(p), p);
+        }
+    }
+    for out_path in planned_files {
+        let key = normalize_path_key(out_path);
+        if let Some(in_path) = input_map.get(&key) {
+            return Err(PipelineError::OutputOverwritesInput {
+                output: out_path.clone(),
+                input: (*in_path).clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_rendered_buffer_limits(atlas: &Atlas, max_buffer_bytes: usize) -> Result<()> {
+    let limit = max_buffer_bytes as u128;
+    for page in atlas.pages() {
+        for ch in atlas.channels() {
+            let bytes = (page.size.width() as u128)
+                * (page.size.height() as u128)
+                * (ch.format.bytes_per_pixel() as u128);
+            if bytes > limit {
+                return Err(tex_packer_core::TexPackerError::AllocationLimitExceeded {
+                    requested: bytes,
+                    limit: max_buffer_bytes,
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic texture filename for `(channel_index, page_index, mip_suffix)`.
+pub fn page_filename(
+    atlas_name: &str,
+    channel_index: usize,
+    channel_name: &str,
+    page_index: usize,
+    mip_suffix: &str,
+    ext: &str,
+) -> String {
+    if channel_index == 0 {
+        format!("{atlas_name}_{page_index}{mip_suffix}.{ext}")
+    } else {
+        format!("{atlas_name}_{channel_name}_{page_index}{mip_suffix}.{ext}")
+    }
+}
+
+/// Deterministic metadata filename for a requested [`MetadataFormat`].
+pub fn metadata_filename(atlas_name: &str, fmt: MetadataFormat) -> String {
+    match fmt {
+        MetadataFormat::Native => format!("{atlas_name}.json"),
+        MetadataFormat::TpHash => format!("{atlas_name}.tp-hash.json"),
+        MetadataFormat::TpArray => format!("{atlas_name}.tp-array.json"),
+    }
+}
+
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        Err(PipelineError::Cancelled)
+    } else {
+        Ok(())
+    }
+}

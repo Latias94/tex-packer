@@ -1,51 +1,65 @@
 {
-  "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://example.com/schemas/tex-packer-atlas-hash.schema.json",
-  "title": "tex-packer atlas (hash)",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Latias94/tex-packer/schemas/tex-packer-atlas-hash.schema.json",
+  "title": "tex-packer TexturePacker JSON-Hash Export (v0.4)",
   "type": "object",
   "required": ["frames", "meta"],
+  "additionalProperties": false,
   "properties": {
     "frames": {
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["frame", "rotated", "trimmed", "spriteSourceSize", "sourceSize", "pivot", "page", "pageSize"],
+        "required": [
+          "frame",
+          "rotated",
+          "trimmed",
+          "spriteSourceSize",
+          "sourceSize",
+          "pivot",
+          "page",
+          "pageSize"
+        ],
+        "additionalProperties": false,
         "properties": {
-          "frame": { "$ref": "#/definitions/rect" },
+          "frame": { "$ref": "#/$defs/rect" },
           "rotated": { "type": "boolean" },
           "trimmed": { "type": "boolean" },
-          "spriteSourceSize": { "$ref": "#/definitions/rect" },
-          "sourceSize": { "$ref": "#/definitions/size" },
-          "pivot": { "$ref": "#/definitions/vec2" },
+          "spriteSourceSize": { "$ref": "#/$defs/rect" },
+          "sourceSize": { "$ref": "#/$defs/size" },
+          "pivot": { "$ref": "#/$defs/vec2" },
           "page": { "type": "integer", "minimum": 0 },
-          "pageSize": { "$ref": "#/definitions/size" }
+          "pageSize": { "$ref": "#/$defs/size" }
         }
       }
     },
-    "meta": { "$ref": "#/definitions/meta" }
+    "meta": { "$ref": "#/$defs/meta" }
   },
-  "definitions": {
+  "$defs": {
     "rect": {
       "type": "object",
       "required": ["x", "y", "w", "h"],
+      "additionalProperties": false,
       "properties": {
         "x": { "type": "integer", "minimum": 0 },
         "y": { "type": "integer", "minimum": 0 },
-        "w": { "type": "integer", "minimum": 0 },
-        "h": { "type": "integer", "minimum": 0 }
+        "w": { "type": "integer", "minimum": 1 },
+        "h": { "type": "integer", "minimum": 1 }
       }
     },
     "size": {
       "type": "object",
       "required": ["w", "h"],
+      "additionalProperties": false,
       "properties": {
-        "w": { "type": "integer", "minimum": 0 },
-        "h": { "type": "integer", "minimum": 0 }
+        "w": { "type": "integer", "minimum": 1 },
+        "h": { "type": "integer", "minimum": 1 }
       }
     },
     "vec2": {
       "type": "object",
       "required": ["x", "y"],
+      "additionalProperties": false,
       "properties": {
         "x": { "type": "number" },
         "y": { "type": "number" }
@@ -53,21 +67,15 @@
     },
     "meta": {
       "type": "object",
-      "required": ["schema_version", "app", "version", "format", "scale", "power_of_two", "square", "max_dim", "padding", "extrude", "allow_rotation", "trim_mode"],
+      "required": ["app", "version", "format", "scale"],
+      "additionalProperties": false,
       "properties": {
-        "schema_version": { "type": "string" },
         "app": { "type": "string" },
         "version": { "type": "string" },
         "format": { "type": "string" },
         "scale": { "type": "number" },
-        "power_of_two": { "type": "boolean" },
-        "square": { "type": "boolean" },
-        "max_dim": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
-        "padding": { "type": "array", "items": { "type": "integer", "minimum": 0 }, "minItems": 2, "maxItems": 2 },
-        "extrude": { "type": "integer", "minimum": 0 },
-        "allow_rotation": { "type": "boolean" },
-        "trim_mode": { "type": "string" },
-        "background_color": { "type": ["array", "null"], "items": { "type": "integer", "minimum": 0, "maximum": 255 }, "minItems": 4, "maxItems": 4 }
+        "image": { "type": "string" },
+        "size": { "$ref": "#/$defs/size" }
       }
     }
   }

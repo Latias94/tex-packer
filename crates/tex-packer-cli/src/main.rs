@@ -1,324 +1,1367 @@
-use std::path::PathBuf;
-use std::time::Duration;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
-use clap::{ArgAction, Parser, Subcommand};
-use tex_packer_core::offline::OfflinePacker;
-
-mod config_adapter;
-mod input_loader;
-mod output_writer;
-mod pack_command;
-
-#[cfg(test)]
-mod test_support {
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use clap::Parser;
-
-    use crate::PackArgs;
-
-    static NEXT_TEST_DIRECTORY: AtomicU64 = AtomicU64::new(0);
-
-    pub(crate) struct TestDirectory {
-        path: PathBuf,
-    }
-
-    impl TestDirectory {
-        pub(crate) fn new(label: &str) -> std::io::Result<Self> {
-            let sequence = NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "tex-packer-{label}-{}-{sequence}",
-                std::process::id()
-            ));
-            fs::create_dir(&path)?;
-            Ok(Self { path })
-        }
-
-        pub(crate) fn path(&self) -> &Path {
-            &self.path
-        }
-    }
-
-    impl Drop for TestDirectory {
-        fn drop(&mut self) {
-            if let Ok(entries) = fs::read_dir(&self.path) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-            }
-            let _ = fs::remove_dir(&self.path);
-        }
-    }
-
-    pub(crate) fn pack_args(out_dir: &Path) -> PackArgs {
-        PackArgs::try_parse_from([
-            OsString::from("tex-packer-test"),
-            OsString::from("unused-input"),
-            OsString::from("--out-dir"),
-            out_dir.as_os_str().to_owned(),
-        ])
-        .expect("test pack arguments must parse")
-    }
-}
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use notify::{EventKind, RecursiveMode, Watcher};
+use serde::Serialize;
+use tex_packer_core::{Atlas, Search};
+use tex_packer_pipeline::discover::{decode_sprites, discover_sprites};
+use tex_packer_pipeline::{
+    AtlasDiff, AtlasPreset, BuildMode, BuildReport, BuildRequest, CliOverrides, FindingKind,
+    KeyMode, MetadataFormat, ObjectiveKind, PageShapeKind, ProjectManifest, SearchTier,
+    TextureFormat, advise_directory, estimate_gpu_bytes, execute_build,
+};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "tex-packer",
-    about = "Pack images into a texture atlas",
     version,
-    author
+    about = "GPU-aware texture atlas compiler, inspector, differ, and benchmark tool"
 )]
 struct Cli {
+    /// Emit machine-readable JSON output where supported.
+    #[arg(long, global = true)]
+    json: bool,
+
     #[command(subcommand)]
-    command: Commands,
-    /// Show progress bars (disable with --progress false or --quiet)
-    #[arg(long, default_value_t = true, action=ArgAction::Set, global=true, help_heading = "Logging/UX")]
-    progress: bool,
-    /// Increase verbosity (-v, -vv)
-    #[arg(short, long, action=ArgAction::Count, global=true, help_heading = "Logging/UX")]
-    verbose: u8,
-    /// Quiet mode (overrides verbose)
-    #[arg(
-        short,
-        long,
-        default_value_t = false,
-        global = true,
-        help_heading = "Logging/UX"
-    )]
-    quiet: bool,
+    command: Command,
 }
 
 #[derive(Subcommand, Debug)]
-enum Commands {
-    /// Pack images into an atlas
-    Pack(PackArgs),
-    /// Render only template metadata (forces --metadata template)
-    Template(PackArgs),
-    /// Layout-only export (no PNGs): compute placements and export JSON/Plist
-    Layout(PackArgs),
-    /// Time one pack and print content/allocation occupancy
-    Bench(BenchArgs),
+enum Command {
+    /// Build an atlas from a declarative `atlas.toml` project manifest.
+    Build {
+        /// Path to `atlas.toml` manifest.
+        #[arg(default_value = "atlas.toml")]
+        manifest: PathBuf,
+        /// Perform full validation, discovery, and layout with ZERO filesystem writes.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        overrides: OverrideArgs,
+    },
+
+    /// Ad-hoc pack an input image folder (or single file) without an `atlas.toml`.
+    Pack {
+        /// Input directory or image file.
+        input: PathBuf,
+        /// Output directory for packed textures and metadata.
+        #[arg(short, long, default_value = "out")]
+        output: PathBuf,
+        /// Automatically inspect the input assets and select a recommended preset & page cap before packing.
+        #[arg(long)]
+        auto: bool,
+        /// Perform full validation, discovery, and layout with ZERO filesystem writes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Save the resolved configuration to a reusable `atlas.toml` file (skipped during `--dry-run`).
+        #[arg(long)]
+        save_manifest: Option<PathBuf>,
+        #[command(flatten)]
+        overrides: OverrideArgs,
+    },
+
+    /// Inspect an input sprite folder and recommend an optimal, explainable atlas configuration.
+    Advise {
+        /// Input directory of images (or single image file).
+        input: PathBuf,
+        /// Target output directory to embed when generating a manifest with `--write`.
+        #[arg(short, long, default_value = "out")]
+        output: PathBuf,
+        /// Optionally write the recommended configuration directly to an `atlas.toml` file.
+        #[arg(long)]
+        write: Option<PathBuf>,
+        /// Overwrite existing file when `--write` is used.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Validate `atlas.toml`, verify all inputs and constraints, and report metrics with ZERO disk writes.
+    Check {
+        /// Path to `atlas.toml` manifest.
+        #[arg(default_value = "atlas.toml")]
+        manifest: PathBuf,
+        #[command(flatten)]
+        overrides: OverrideArgs,
+    },
+
+    /// Watch `atlas.toml` and its source folders, incrementally rebuilding on changes.
+    Watch {
+        /// Path to `atlas.toml` manifest.
+        #[arg(default_value = "atlas.toml")]
+        manifest: PathBuf,
+        /// Debounce settle interval in milliseconds.
+        #[arg(long, default_value_t = 200)]
+        debounce_ms: u64,
+        #[command(flatten)]
+        overrides: OverrideArgs,
+    },
+
+    /// Inspect a native v3 atlas JSON document (pages, occupancy, channels, deduplication, GPU bytes).
+    Inspect {
+        /// Path to native v3 atlas `.json` file.
+        atlas: PathBuf,
+        /// List every logical sprite entry.
+        #[arg(long)]
+        sprites: bool,
+    },
+
+    /// Compare two native v3 atlas JSON documents (added, removed, moved, resized, GPU byte delta).
+    Diff {
+        /// Baseline native v3 atlas `.json` file.
+        old: PathBuf,
+        /// New native v3 atlas `.json` file.
+        new: PathBuf,
+        /// Exit with non-zero code (2) if any difference is detected.
+        #[arg(long)]
+        fail_on_change: bool,
+    },
+
+    /// Benchmark offline layout tiers (`Fast`, `Balanced`, `Thorough`, optional `Insane`) on an input folder.
+    ///
+    /// Image discovery and decoding occur once before timers start so layout timing is isolated.
+    Bench {
+        /// Input directory of images.
+        input: PathBuf,
+        /// Also benchmark the `Insane` metaheuristic tier.
+        #[arg(long)]
+        include_insane: bool,
+        #[command(flatten)]
+        overrides: OverrideArgs,
+    },
+
+    /// Generate a starter `atlas.toml` project manifest.
+    Init {
+        /// Output path for the new manifest.
+        #[arg(default_value = "atlas.toml")]
+        path: PathBuf,
+        /// Source sprites root directory to reference in `[[sources]]`.
+        #[arg(long, default_value = "sprites")]
+        sprites: PathBuf,
+        /// Output directory to reference in `[output]`.
+        #[arg(long, default_value = "out")]
+        output: PathBuf,
+        /// Apply a named engine-contract preset (quad-2d, sprite-2d, pixel-art, mip-2d, pbr-multi, fast-dev).
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
+        /// Inspect the `--sprites` directory and auto-generate a tailored manifest.
+        #[arg(long)]
+        auto: bool,
+        /// Overwrite existing file.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
-#[derive(Parser, Debug, Clone)]
-pub(crate) struct PackArgs {
-    // Input/Output
-    /// Input file or directory
-    #[arg(help_heading = "Input/Output")]
-    pub(crate) input: PathBuf,
-    /// Output directory
-    #[arg(
-        short,
-        long = "out-dir",
-        alias = "out",
-        default_value = "out",
-        help_heading = "Input/Output"
-    )]
-    pub(crate) out_dir: PathBuf,
-    /// Atlas base name (files will be name.png/.json)
-    #[arg(short, long, default_value = "atlas", help_heading = "Input/Output")]
-    pub(crate) name: String,
-    /// YAML config file path (overrides algorithm-related options)
-    #[arg(long, help_heading = "Input/Output")]
-    pub(crate) config: Option<PathBuf>,
-    /// Include patterns (glob). If set, only files matching any pattern are considered
-    #[arg(long, help_heading = "Input/Output")]
-    pub(crate) include: Vec<String>,
-    /// Exclude patterns (glob). Files matching any pattern will be ignored
-    #[arg(long, help_heading = "Input/Output")]
-    pub(crate) exclude: Vec<String>,
-
-    // Layout
-    /// Max width
-    #[arg(long, default_value_t = 1024, help_heading = "Layout")]
-    pub(crate) max_width: u32,
-    /// Max height
-    #[arg(long, default_value_t = 1024, help_heading = "Layout")]
-    pub(crate) max_height: u32,
-    /// Force output size to max_width/max_height
-    #[arg(long, default_value_t = false, help_heading = "Layout")]
-    pub(crate) force_max_dimensions: bool,
-    /// Resize page dims to power of two
-    #[arg(long, default_value_t = false, help_heading = "Layout")]
-    pub(crate) pow2: bool,
-    /// Force square page
-    #[arg(long, default_value_t = false, help_heading = "Layout")]
-    pub(crate) square: bool,
-    /// Sort order: area_desc|max_side_desc|height_desc|width_desc|name_asc|none
-    #[arg(long, default_value = "area_desc", help_heading = "Layout")]
-    pub(crate) sort_order: String,
-
-    // Image Processing
-    /// Allow rotation (90deg)
-    #[arg(long, default_value_t = true, help_heading = "Image Processing")]
-    pub(crate) allow_rotation: bool,
-    /// Border padding (around entire page)
-    #[arg(long, default_value_t = 0, help_heading = "Image Processing")]
-    pub(crate) border_padding: u32,
-    /// Padding between frames
-    #[arg(long, default_value_t = 2, help_heading = "Image Processing")]
-    pub(crate) texture_padding: u32,
-    /// Extrude pixels around each frame
-    #[arg(long, default_value_t = 0, help_heading = "Image Processing")]
-    pub(crate) texture_extrusion: u32,
-    /// Trim transparent borders
-    #[arg(long, default_value_t = true, help_heading = "Image Processing")]
-    pub(crate) trim: bool,
-    /// Trim alpha threshold (0..=255)
-    #[arg(long, default_value_t = 0, help_heading = "Image Processing")]
-    pub(crate) trim_threshold: u8,
-    /// Draw red outlines (debug)
-    #[arg(long, default_value_t = false, help_heading = "Image Processing")]
-    pub(crate) outlines: bool,
-    /// Layout-only: compute placements and export metadata (no PNGs)
-    #[arg(long, default_value_t = false, help_heading = "Export")]
-    pub(crate) layout_only: bool,
-
-    // Algorithms/Heuristics/Auto
-    /// Algorithm: skyline | maxrects | guillotine | auto
-    #[arg(long, value_parser = ["skyline", "maxrects", "guillotine", "auto"], default_value = "skyline", help_heading = "Algorithms")]
-    pub(crate) algorithm: String,
-    /// MaxRects heuristic: baf|bssf|blsf|bl|cp
-    #[arg(long, default_value = "baf", help_heading = "Heuristics")]
-    pub(crate) heuristic: String,
-    /// Skyline heuristic: bl|minwaste
-    #[arg(long, default_value = "bl", help_heading = "Heuristics")]
-    pub(crate) skyline: String,
-    /// Guillotine choice: baf|bssf|blsf|waf|wssf|wlsf
-    #[arg(long, default_value = "baf", help_heading = "Heuristics")]
-    pub(crate) g_choice: String,
-    /// Guillotine split: slas|llas|minas|maxas|sas|las
-    #[arg(long, default_value = "slas", help_heading = "Heuristics")]
-    pub(crate) g_split: String,
-    /// Auto mode: fast | quality
-    #[arg(long, default_value = "quality", help_heading = "Auto/Portfolio")]
-    pub(crate) auto_mode: String,
-    /// Time budget for auto mode (ms)
-    #[arg(long, help_heading = "Auto/Portfolio")]
-    pub(crate) time_budget: Option<u64>,
-    /// Evaluate auto candidates in parallel (requires core feature `parallel`)
-    #[arg(long, default_value_t = false, help_heading = "Auto/Portfolio")]
-    pub(crate) parallel: bool,
-    /// Use waste map for skyline
-    #[arg(long, default_value_t = false, help_heading = "Heuristics")]
-    pub(crate) use_waste_map: bool,
-    /// Policy for fully transparent images when trim is on: keep | one_by_one | skip
-    #[arg(long, default_value = "keep", help_heading = "Image Processing")]
-    pub(crate) transparent_policy: String,
-    /// Use reference-accurate MaxRects split/prune (SplitFreeNode style)
-    #[arg(long, default_value_t = false, help_heading = "Auto/Portfolio")]
-    pub(crate) mr_reference: bool,
-    /// Auto: enable mr_reference when time budget >= this (ms) (overrides default heuristic)
-    #[arg(long, help_heading = "Auto/Portfolio")]
-    pub(crate) auto_mr_ref_time_threshold: Option<u64>,
-    /// Auto: enable mr_reference when inputs >= this count (overrides default heuristic)
-    #[arg(long, help_heading = "Auto/Portfolio")]
-    pub(crate) auto_mr_ref_input_threshold: Option<usize>,
-
-    // Export
-    /// Metadata format: json-array | json (alias) | json-hash | plist | template
-    #[arg(long, default_value = "json-array", help_heading = "Export")]
-    pub(crate) metadata: String,
-    /// Built-in engine template: unity | godot | phaser3 | phaser3_single | spine | cocos | unreal
-    #[arg(long, help_heading = "Export")]
-    pub(crate) engine: Option<String>,
-    /// External template file (handlebars), used when --metadata template
-    #[arg(long, help_heading = "Export")]
-    pub(crate) template: Option<PathBuf>,
-    /// Export packing stats (JSON) to this file
-    #[arg(long, help_heading = "Export")]
-    pub(crate) export_stats: Option<PathBuf>,
-    /// Print the merged configuration (after CLI/YAML) and exit
-    #[arg(long, default_value_t = false, help_heading = "Export")]
-    pub(crate) print_config: bool,
-    /// Output format for --print-config: json|yaml
-    #[arg(long, default_value = "json", value_parser = ["json", "yaml"], help_heading = "Export")]
-    pub(crate) print_config_format: String,
-    /// Dry run: compute layout and stats but do not write files
-    #[arg(long, default_value_t = false, help_heading = "Export")]
-    pub(crate) dry_run: bool,
-}
-
-#[derive(Parser, Debug, Clone)]
-pub(crate) struct BenchArgs {
-    /// Input directory
-    pub(crate) input: PathBuf,
-    /// Algorithm: skyline | maxrects | guillotine | auto
-    #[arg(long, value_parser = ["skyline", "maxrects", "guillotine", "auto"], default_value = "auto")]
-    pub(crate) algorithm: String,
-    /// Auto mode: fast | quality
-    #[arg(long, default_value = "quality")]
-    pub(crate) auto_mode: String,
-    /// Time budget for auto mode (ms)
+#[derive(Args, Debug, Default, Clone)]
+struct OverrideArgs {
+    /// Apply a named engine-contract preset BEFORE individual flag overrides.
+    #[arg(long, value_enum)]
+    preset: Option<PresetArg>,
+    /// Base output filename stem (default: `atlas`).
     #[arg(long)]
-    pub(crate) time_budget: Option<u64>,
+    name: Option<String>,
+    /// Override output directory (for `build`/`watch`/`check`).
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// Maximum page width in pixels (hard upper bound).
+    #[arg(long)]
+    max_width: Option<u32>,
+    /// Maximum page height in pixels (hard upper bound).
+    #[arg(long)]
+    max_height: Option<u32>,
+    /// Force every page to the largest legal size under `--max-width`/`--max-height` and `--shape`.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    fixed_size: Option<bool>,
+    /// Page shape constraint.
+    #[arg(long, value_enum)]
+    shape: Option<ShapeArg>,
+    /// Step size when `--shape multiple-of` is used.
+    #[arg(long)]
+    multiple_of: Option<u32>,
+    /// Outer page border margin in pixels.
+    #[arg(long)]
+    border: Option<u32>,
+    /// Inter-sprite gap in pixels.
+    #[arg(long)]
+    gap: Option<u32>,
+    /// Edge extrusion pixels around each sprite.
+    #[arg(long)]
+    extrude: Option<u32>,
+    /// Block alignment in pixels (e.g. 4 for BCn/ETC/ASTC).
+    #[arg(long)]
+    align: Option<u32>,
+
+    /// Allow 90-degree clockwise sprite rotation (`--allow-rotation false` disables).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_rotation"
+    )]
+    allow_rotation: Option<bool>,
+    /// Disable 90-degree sprite rotation.
+    #[arg(long = "no-rotation", overrides_with = "allow_rotation")]
+    no_rotation: bool,
+
+    /// Trim transparent borders (`--trim false` disables).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_trim"
+    )]
+    trim: Option<bool>,
+    /// Disable transparent border trimming.
+    #[arg(long = "no-trim", overrides_with = "trim")]
+    no_trim: bool,
+
+    /// Alpha threshold (`0..=255`) used when trimming.
+    #[arg(long)]
+    trim_threshold: Option<u8>,
+
+    /// Deduplicate identical trimmed sprite contents (`--deduplicate false` disables).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_deduplicate"
+    )]
+    deduplicate: Option<bool>,
+    /// Disable pixel-exact deduplication.
+    #[arg(long = "no-deduplicate", overrides_with = "deduplicate")]
+    no_deduplicate: bool,
+
+    /// Deterministic offline layout search tier.
+    #[arg(long, value_enum)]
+    search: Option<SearchArg>,
+    /// Optimization objective.
+    #[arg(long, value_enum)]
+    objective: Option<ObjectiveArg>,
+    /// Hard upper bound on emitted page count.
+    #[arg(long)]
+    max_pages: Option<u32>,
+
+    /// Extract tight convex sprite polygons into metadata.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    extract_polygons: Option<bool>,
+
+    /// Number of per-sprite mipmap levels (`>= 1`).
+    #[arg(long)]
+    mip_levels: Option<u32>,
+    /// Bleed opaque RGB colors into transparent pixels to avoid dark fringes.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    alpha_bleed: Option<bool>,
+    /// Premultiply sRGB color channels by alpha.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    premultiplied_alpha: Option<bool>,
+    /// Force GPU block alignment (e.g. 4 or 8).
+    #[arg(long)]
+    block_align: Option<u32>,
+
+    /// Output texture container format (`ktx2` writes uncompressed pre-baked per-sprite mip chains for GPU upload or `toktx`).
+    #[arg(long, value_enum)]
+    texture: Option<TextureArg>,
+    /// Metadata output formats (comma-separated or repeated).
+    #[arg(long, value_enum, value_delimiter = ',')]
+    metadata: Option<Vec<MetadataArg>>,
+    /// Build mode (`reproducible` or `incremental`).
+    #[arg(long, value_enum)]
+    build_mode: Option<BuildModeArg>,
+    /// Directory for BLAKE3 content-addressed build cache.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    /// Sprite key naming strategy.
+    #[arg(long, value_enum)]
+    key_mode: Option<KeyModeArg>,
+    /// Traverse source directories recursively (`--recursive false` or `--no-recursive`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        overrides_with = "no_recursive"
+    )]
+    recursive: Option<bool>,
+    /// Disable recursive directory traversal.
+    #[arg(long = "no-recursive", overrides_with = "recursive")]
+    no_recursive: bool,
 }
 
-fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    init_tracing_with_level(cli.quiet, cli.verbose);
-    match &cli.command {
-        Commands::Pack(args) => pack_command::run_pack(args, cli.progress && !cli.quiet),
-        Commands::Template(args) => {
-            let mut a = args.clone();
-            a.metadata = "template".into();
-            pack_command::run_pack(&a, cli.progress && !cli.quiet)
+impl OverrideArgs {
+    fn into_cli_overrides(self) -> CliOverrides {
+        CliOverrides {
+            name: self.name,
+            output_dir: self.output_dir,
+            max_width: self.max_width,
+            max_height: self.max_height,
+            fixed_size: self.fixed_size,
+            shape: self.shape.map(Into::into),
+            multiple_of: self.multiple_of,
+            border: self.border,
+            gap: self.gap,
+            extrude: self.extrude,
+            align: self.align,
+            allow_rotation: if self.no_rotation {
+                Some(false)
+            } else {
+                self.allow_rotation
+            },
+            trim: if self.no_trim { Some(false) } else { self.trim },
+            trim_threshold: self.trim_threshold,
+            deduplicate: if self.no_deduplicate {
+                Some(false)
+            } else {
+                self.deduplicate
+            },
+            search: self.search.map(Into::into),
+            objective: self.objective.map(Into::into),
+            max_pages: self.max_pages,
+            extract_polygons: self.extract_polygons,
+            mip_levels: self.mip_levels,
+            alpha_bleed: self.alpha_bleed,
+            premultiplied_alpha: self.premultiplied_alpha,
+            block_align: self.block_align,
+            texture: self.texture.map(Into::into),
+            metadata: self
+                .metadata
+                .map(|v| v.into_iter().map(Into::into).collect()),
+            build_mode: self.build_mode.map(Into::into),
+            cache_dir: self.cache_dir,
+            key_mode: self.key_mode.map(Into::into),
+            recursive: if self.no_recursive {
+                Some(false)
+            } else {
+                self.recursive
+            },
         }
-        Commands::Layout(args) => {
-            let mut a = args.clone();
-            a.layout_only = true;
-            pack_command::run_pack(&a, false)
-        }
-        Commands::Bench(b) => run_bench(b),
     }
 }
 
-fn run_bench(b: &BenchArgs) -> anyhow::Result<()> {
-    use std::time::Instant;
-    let images = input_loader::gather_paths(&b.input, &[], &[])?;
-    let inputs = input_loader::load_images_with_progress(&images, false)?;
-    let cfg = config_adapter::build_bench_config(b)?;
-    let start = Instant::now();
-    let out = OfflinePacker::new(cfg).pack_images(inputs)?;
-    let dur = start.elapsed();
-    let stats = out.stats();
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum PresetArg {
+    #[value(name = "quad-2d", alias = "bevy", alias = "godot")]
+    Quad2d,
+    #[value(name = "sprite-2d", alias = "ui", alias = "pixi", alias = "phaser")]
+    Sprite2d,
+    #[value(name = "pixel-art", alias = "pixel")]
+    PixelArt,
+    #[value(name = "mip-2d", alias = "gpu-mip")]
+    Mip2d,
+    #[value(name = "pbr-multi", alias = "pbr")]
+    PbrMulti,
+    #[value(name = "fast-dev", alias = "dev")]
+    FastDev,
+}
+impl From<PresetArg> for AtlasPreset {
+    fn from(v: PresetArg) -> Self {
+        match v {
+            PresetArg::Quad2d => Self::Quad2d,
+            PresetArg::Sprite2d => Self::Sprite2d,
+            PresetArg::PixelArt => Self::PixelArt,
+            PresetArg::Mip2d => Self::Mip2d,
+            PresetArg::PbrMulti => Self::PbrMulti,
+            PresetArg::FastDev => Self::FastDev,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum ShapeArg {
+    Free,
+    #[value(name = "power-of-two", alias = "pow2")]
+    PowerOfTwo,
+    Square,
+    #[value(name = "power-of-two-square", alias = "pow2-square")]
+    PowerOfTwoSquare,
+    #[value(name = "multiple-of")]
+    MultipleOf,
+}
+impl From<ShapeArg> for PageShapeKind {
+    fn from(v: ShapeArg) -> Self {
+        match v {
+            ShapeArg::Free => Self::Free,
+            ShapeArg::PowerOfTwo => Self::PowerOfTwo,
+            ShapeArg::Square => Self::Square,
+            ShapeArg::PowerOfTwoSquare => Self::PowerOfTwoSquare,
+            ShapeArg::MultipleOf => Self::MultipleOf,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum SearchArg {
+    Fast,
+    Balanced,
+    Thorough,
+    Insane,
+}
+impl From<SearchArg> for SearchTier {
+    fn from(v: SearchArg) -> Self {
+        match v {
+            SearchArg::Fast => Self::Fast,
+            SearchArg::Balanced => Self::Balanced,
+            SearchArg::Thorough => Self::Thorough,
+            SearchArg::Insane => Self::Insane,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum ObjectiveArg {
+    #[value(name = "minimize-pages", alias = "pages")]
+    Pages,
+    #[value(name = "minimize-area", alias = "area")]
+    Area,
+    #[value(name = "minimize-gpu-bytes", alias = "gpu-bytes")]
+    GpuBytes,
+}
+impl From<ObjectiveArg> for ObjectiveKind {
+    fn from(v: ObjectiveArg) -> Self {
+        match v {
+            ObjectiveArg::Pages => Self::MinimizePages,
+            ObjectiveArg::Area => Self::MinimizeArea,
+            ObjectiveArg::GpuBytes => Self::MinimizeGpuBytes,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum TextureArg {
+    Png,
+    Webp,
+    Ktx2,
+}
+impl From<TextureArg> for TextureFormat {
+    fn from(v: TextureArg) -> Self {
+        match v {
+            TextureArg::Png => Self::Png,
+            TextureArg::Webp => Self::Webp,
+            TextureArg::Ktx2 => Self::Ktx2,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum MetadataArg {
+    Native,
+    #[value(name = "tp-hash")]
+    TpHash,
+    #[value(name = "tp-array")]
+    TpArray,
+}
+impl From<MetadataArg> for MetadataFormat {
+    fn from(v: MetadataArg) -> Self {
+        match v {
+            MetadataArg::Native => Self::Native,
+            MetadataArg::TpHash => Self::TpHash,
+            MetadataArg::TpArray => Self::TpArray,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum BuildModeArg {
+    Reproducible,
+    Incremental,
+}
+impl From<BuildModeArg> for BuildMode {
+    fn from(v: BuildModeArg) -> Self {
+        match v {
+            BuildModeArg::Reproducible => Self::Reproducible,
+            BuildModeArg::Incremental => Self::Incremental,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum KeyModeArg {
+    #[value(name = "relative-stem")]
+    RelativeStem,
+    #[value(name = "relative-path")]
+    RelativePath,
+    #[value(name = "file-stem")]
+    FileStem,
+}
+impl From<KeyModeArg> for KeyMode {
+    fn from(v: KeyModeArg) -> Self {
+        match v {
+            KeyModeArg::RelativeStem => Self::RelativeStem,
+            KeyModeArg::RelativePath => Self::RelativePath,
+            KeyModeArg::FileStem => Self::FileStem,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct BuildJsonSummary {
+    dry_run: bool,
+    pages: usize,
+    sprites: usize,
+    unique_regions: usize,
+    channels: usize,
+    estimated_gpu_bytes: u128,
+    cache_hit_layout: bool,
+    reused_pages: usize,
+    reencoded_pages: usize,
+    elapsed_ms: u64,
+    planned_files: Vec<PathBuf>,
+    written_files: Vec<PathBuf>,
+    removed_stale_files: Vec<PathBuf>,
+    diff: Option<AtlasDiff>,
+}
+
+impl BuildJsonSummary {
+    fn from_report(r: &BuildReport) -> Self {
+        Self {
+            dry_run: r.dry_run,
+            pages: r.atlas.pages().len(),
+            sprites: r.atlas.sprite_infos().len(),
+            unique_regions: r.atlas.regions().len(),
+            channels: r.atlas.channels().len(),
+            estimated_gpu_bytes: estimate_gpu_bytes(&r.atlas),
+            cache_hit_layout: r.cache_hit_layout,
+            reused_pages: r.reused_pages,
+            reencoded_pages: r.reencoded_pages,
+            elapsed_ms: r.elapsed_ms,
+            planned_files: r.planned_files.clone(),
+            written_files: r.written_files.clone(),
+            removed_stale_files: r.removed_stale_files.clone(),
+            diff: r.diff_from_previous.clone(),
+        }
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_target(false)
+        .init();
+
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(exit_code) => {
+            if exit_code != 0 {
+                std::process::exit(exit_code);
+            }
+        }
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<i32> {
+    let as_json = cli.json;
+    match cli.command {
+        Command::Build {
+            manifest,
+            dry_run,
+            overrides,
+        } => {
+            let (proj, base_dir) = load_manifest_with_overrides(&manifest, overrides)?;
+            let report = execute_build(BuildRequest {
+                manifest: &proj,
+                base_dir: &base_dir,
+                dry_run,
+                cancel: None,
+                preloaded_assets: None,
+                retain_rendered_pages: false,
+            })?;
+            print_build_report(&report, as_json)?;
+            Ok(0)
+        }
+
+        Command::Pack {
+            input,
+            output,
+            auto,
+            dry_run,
+            save_manifest,
+            overrides,
+        } => {
+            let mut proj = if auto {
+                advise_directory(&input, output)?.recommended_manifest
+            } else {
+                ProjectManifest::ad_hoc(input, output)
+            };
+            if let Some(preset) = overrides.preset {
+                AtlasPreset::from(preset).apply_to(&mut proj);
+            }
+            proj.apply_overrides(&overrides.into_cli_overrides());
+            proj.validate()?;
+
+            let cwd = std::env::current_dir().context("resolve current directory")?;
+            let report = execute_build(BuildRequest {
+                manifest: &proj,
+                base_dir: &cwd,
+                dry_run,
+                cancel: None,
+                preloaded_assets: None,
+                retain_rendered_pages: false,
+            })?;
+
+            if !dry_run && let Some(manifest_path) = save_manifest {
+                let target_dir = manifest_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| {
+                        if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            cwd.join(p)
+                        }
+                    })
+                    .unwrap_or_else(|| cwd.clone());
+                if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(parent).with_context(|| {
+                        format!("create parent directory for '{}'", manifest_path.display())
+                    })?;
+                }
+                let rebased = proj.rebase_paths(&cwd, &target_dir);
+                let toml_text = rebased.to_toml_pretty()?;
+                std::fs::write(&manifest_path, toml_text)
+                    .with_context(|| format!("write manifest to '{}'", manifest_path.display()))?;
+            }
+
+            print_build_report(&report, as_json)?;
+            Ok(0)
+        }
+
+        Command::Advise {
+            input,
+            output,
+            write,
+            force,
+        } => {
+            run_advise(&input, output, write.as_deref(), force, as_json)?;
+            Ok(0)
+        }
+
+        Command::Check {
+            manifest,
+            overrides,
+        } => {
+            let (proj, base_dir) = load_manifest_with_overrides(&manifest, overrides)?;
+            let report = execute_build(BuildRequest {
+                manifest: &proj,
+                base_dir: &base_dir,
+                dry_run: true,
+                cancel: None,
+                preloaded_assets: None,
+                retain_rendered_pages: false,
+            })?;
+            print_build_report(&report, as_json)?;
+            Ok(0)
+        }
+
+        Command::Watch {
+            manifest,
+            debounce_ms,
+            overrides,
+        } => {
+            run_watch(&manifest, overrides, debounce_ms, as_json)?;
+            Ok(0)
+        }
+
+        Command::Inspect { atlas, sprites } => {
+            run_inspect(&atlas, sprites, as_json)?;
+            Ok(0)
+        }
+
+        Command::Diff {
+            old,
+            new,
+            fail_on_change,
+        } => {
+            let old_atlas = load_atlas_json(&old)?;
+            let new_atlas = load_atlas_json(&new)?;
+            let diff = AtlasDiff::compute(&old_atlas, &new_atlas);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&diff)?);
+            } else if diff.is_empty() {
+                println!("No differences detected.");
+            } else {
+                print!("{diff}");
+            }
+            if fail_on_change && !diff.is_empty() {
+                Ok(2)
+            } else {
+                Ok(0)
+            }
+        }
+
+        Command::Bench {
+            input,
+            include_insane,
+            overrides,
+        } => {
+            run_bench(&input, include_insane, overrides, as_json)?;
+            Ok(0)
+        }
+
+        Command::Init {
+            path,
+            sprites,
+            output,
+            preset,
+            auto,
+            force,
+        } => {
+            if path.exists() && !force {
+                bail!(
+                    "'{}' already exists (pass --force to overwrite)",
+                    path.display()
+                );
+            }
+            let cwd = std::env::current_dir().context("resolve current directory")?;
+            let target_dir = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| {
+                    if p.is_absolute() {
+                        p.to_path_buf()
+                    } else {
+                        cwd.join(p)
+                    }
+                })
+                .unwrap_or_else(|| cwd.clone());
+
+            let mut proj = if auto {
+                let resolved_sprites = if sprites.is_absolute() {
+                    sprites.clone()
+                } else {
+                    let from_manifest = target_dir.join(&sprites);
+                    if from_manifest.exists() {
+                        from_manifest
+                    } else {
+                        cwd.join(&sprites)
+                    }
+                };
+                let resolved_output = if output.is_absolute() {
+                    output.clone()
+                } else {
+                    target_dir.join(&output)
+                };
+                let report = advise_directory(&resolved_sprites, resolved_output)?;
+                let mut m = report.recommended_manifest.rebase_paths(&cwd, &target_dir);
+                if let Some(p) = preset {
+                    AtlasPreset::from(p).apply_to(&mut m);
+                }
+                m
+            } else {
+                let mut m = ProjectManifest::ad_hoc(sprites, output);
+                if let Some(p) = preset {
+                    AtlasPreset::from(p).apply_to(&mut m);
+                }
+                m
+            };
+            if proj.build.cache_dir.is_none() {
+                proj.build.cache_dir = Some(PathBuf::from(".tex-packer-cache"));
+            }
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create parent directory for '{}'", path.display()))?;
+            }
+            let toml_text = proj.to_toml_pretty()?;
+            std::fs::write(&path, toml_text)
+                .with_context(|| format!("write '{}'", path.display()))?;
+            if !as_json {
+                println!("Created manifest at {}", path.display());
+            } else {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({ "created": path }))?
+                );
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn load_manifest_with_overrides(
+    manifest_path: &Path,
+    overrides: OverrideArgs,
+) -> Result<(ProjectManifest, PathBuf)> {
+    // Parse strict TOML first, apply preset (if any) and CLI overrides, THEN validate.
+    let mut proj = ProjectManifest::from_file_unvalidated(manifest_path)?;
+    if let Some(preset) = overrides.preset {
+        AtlasPreset::from(preset).apply_to(&mut proj);
+    }
+    proj.apply_overrides(&overrides.into_cli_overrides());
+    proj.validate()?;
+    let base_dir = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((proj, base_dir))
+}
+
+fn run_advise(
+    input: &Path,
+    output: PathBuf,
+    write_path: Option<&Path>,
+    force: bool,
+    as_json: bool,
+) -> Result<()> {
+    let report = advise_directory(input, output)?;
+    if let Some(manifest_path) = write_path {
+        if manifest_path.exists() && !force {
+            bail!(
+                "'{}' already exists (pass --force to overwrite)",
+                manifest_path.display()
+            );
+        }
+        let cwd = std::env::current_dir().context("resolve current directory")?;
+        let target_dir = manifest_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    cwd.join(p)
+                }
+            })
+            .unwrap_or_else(|| cwd.clone());
+        if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("create parent directory for '{}'", manifest_path.display())
+            })?;
+        }
+        let mut rebased = report.recommended_manifest.rebase_paths(&cwd, &target_dir);
+        if rebased.build.cache_dir.is_none() {
+            rebased.build.cache_dir = Some(PathBuf::from(".tex-packer-cache"));
+        }
+        std::fs::write(manifest_path, rebased.to_toml_pretty()?)
+            .with_context(|| format!("write manifest to '{}'", manifest_path.display()))?;
+    }
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    let m = &report.metrics;
     println!(
-        "pages={} content_occupancy={:.2}% allocation_occupancy={:.2}% time={}",
-        out.atlas().pages().len(),
-        stats.content_occupancy * 100.0,
-        stats.allocation_occupancy * 100.0,
-        bench_fmt_dur(dur)
+        "Asset Analysis ({} sprites | median {}×{} | max {}×{})",
+        m.sprite_count, m.median_width, m.median_height, m.max_width, m.max_height
     );
+    println!(
+        "  Recommended preset: {} (`{}`)",
+        report.recommended_preset.label(),
+        report.recommended_preset.id()
+    );
+    println!(
+        "  Suggested max page: {}×{} | Trim savings: {:.1}% | Duplicates: {} | Overdraw inside bounds: {:.1}%",
+        m.recommended_max_dim,
+        m.recommended_max_dim,
+        m.trim_savings_pct,
+        m.duplicate_sprites,
+        m.polygon_overdraw_savings_pct
+    );
+
+    println!("\nFindings & Engine Contracts:");
+    for f in &report.findings {
+        let tag = match f.kind {
+            FindingKind::Recommendation => "RECOMMEND",
+            FindingKind::Info => "INFO     ",
+            FindingKind::ContractNote => "CONTRACT ",
+        };
+        println!("  [{tag}] {}", f.title);
+        println!("              {}", f.detail);
+    }
+
+    if let Some(manifest_path) = write_path {
+        println!("\nWrote tailored manifest to {}", manifest_path.display());
+    } else {
+        println!(
+            "\nQuick start:\n  tex-packer pack {} -o out --auto\n  tex-packer advise {} --write atlas.toml",
+            input.display(),
+            input.display()
+        );
+    }
     Ok(())
 }
 
-fn bench_fmt_dur(d: Duration) -> String {
-    let ms = d.as_secs_f64() * 1000.0;
-    if ms >= 1.0 {
-        format!("{:.1}ms", ms)
-    } else {
-        format!("{}us", d.as_micros())
-    }
+fn load_atlas_json(path: &Path) -> Result<Atlas> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("read atlas JSON '{}'", path.display()))?;
+    Atlas::from_json(&text).with_context(|| format!("parse native v3 atlas '{}'", path.display()))
 }
 
-fn init_tracing_with_level(quiet: bool, verbose: u8) {
-    let level = if quiet {
-        "error".to_string()
+fn print_build_report(report: &BuildReport, as_json: bool) -> Result<()> {
+    if as_json {
+        let summary = BuildJsonSummary::from_report(report);
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+
+    let mode = if report.dry_run { "CHECK" } else { "BUILT" };
+    let sprites = report.atlas.sprite_infos().len();
+    let regions = report.atlas.regions().len();
+    let dedup_saved = sprites.saturating_sub(regions);
+    let gpu_kb = estimate_gpu_bytes(&report.atlas) as f64 / 1024.0;
+
+    println!(
+        "[{mode}] {} pages | {} sprites ({} unique, {} deduped) | {} channel(s) | est. {:.1} KiB GPU | {} ms",
+        report.atlas.pages().len(),
+        sprites,
+        regions,
+        dedup_saved,
+        report.atlas.channels().len(),
+        gpu_kb,
+        report.elapsed_ms
+    );
+
+    if report.dry_run {
+        println!(
+            "  Dry-run validated {} planned file(s); zero bytes written.",
+            report.planned_files.len()
+        );
     } else {
-        match verbose {
-            0 => "info".into(),
-            1 => "debug".into(),
-            _ => "trace".into(),
-        }
+        println!(
+            "  Wrote {} file(s) to {} (layout cache hit: {}, pages reused: {}, re-encoded: {}, stale removed: {})",
+            report.written_files.len(),
+            report.output_dir.display(),
+            report.cache_hit_layout,
+            report.reused_pages,
+            report.reencoded_pages,
+            report.removed_stale_files.len()
+        );
+    }
+
+    if let Some(diff) = &report.diff_from_previous
+        && !diff.is_empty()
+    {
+        println!(
+            "  Diff vs previous: +{} added, -{} removed, ~{} moved, #{} resized, ={} unchanged",
+            diff.added.len(),
+            diff.removed.len(),
+            diff.moved.len(),
+            diff.resized.len(),
+            diff.unchanged
+        );
+    }
+    Ok(())
+}
+
+fn run_watch(
+    manifest_path: &Path,
+    overrides: OverrideArgs,
+    debounce_ms: u64,
+    as_json: bool,
+) -> Result<()> {
+    let manifest_abs = std::fs::canonicalize(manifest_path)
+        .with_context(|| format!("resolve manifest '{}'", manifest_path.display()))?;
+
+    let do_build = || -> Result<(ProjectManifest, PathBuf, PathBuf)> {
+        let (proj, base_dir) = load_manifest_with_overrides(&manifest_abs, overrides.clone())?;
+        let report = execute_build(BuildRequest {
+            manifest: &proj,
+            base_dir: &base_dir,
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })?;
+        print_build_report(&report, as_json)?;
+        Ok((proj, base_dir, report.output_dir))
     };
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(level)
-        .with_target(false)
-        .try_init();
+
+    let (mut current_proj, mut base_dir, mut out_dir) = do_build()?;
+
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = notify::recommended_watcher(move |res| {
+        let _ = tx.send(res);
+    })
+    .context("create filesystem watcher")?;
+
+    let mut watched: std::collections::HashMap<PathBuf, RecursiveMode> =
+        std::collections::HashMap::new();
+    let sync_watches = |watcher: &mut notify::RecommendedWatcher,
+                        watched: &mut std::collections::HashMap<PathBuf, RecursiveMode>,
+                        proj: &ProjectManifest,
+                        bd: &Path|
+     -> Result<()> {
+        let mut desired: std::collections::HashMap<PathBuf, RecursiveMode> =
+            std::collections::HashMap::new();
+        if let Some(parent) = manifest_abs.parent() {
+            desired.insert(parent.to_path_buf(), RecursiveMode::NonRecursive);
+        }
+        for src in &proj.sources {
+            let root = if src.root.is_absolute() {
+                src.root.clone()
+            } else {
+                bd.join(&src.root)
+            };
+            if root.exists() {
+                let mode = if src.recursive {
+                    RecursiveMode::Recursive
+                } else {
+                    RecursiveMode::NonRecursive
+                };
+                desired
+                    .entry(root)
+                    .and_modify(|m| {
+                        if mode == RecursiveMode::Recursive {
+                            *m = RecursiveMode::Recursive;
+                        }
+                    })
+                    .or_insert(mode);
+            }
+        }
+        // Unwatch removed or mode-changed roots first.
+        let stale: Vec<PathBuf> = watched
+            .iter()
+            .filter(|(p, m)| desired.get(*p) != Some(*m))
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in stale {
+            let _ = watcher.unwatch(&p);
+            watched.remove(&p);
+        }
+        // Watch new or updated roots.
+        for (p, mode) in desired {
+            if let std::collections::hash_map::Entry::Vacant(e) = watched.entry(p) {
+                watcher.watch(e.key(), mode)?;
+                e.insert(mode);
+            }
+        }
+        Ok(())
+    };
+
+    sync_watches(&mut watcher, &mut watched, &current_proj, &base_dir)?;
+
+    if !as_json {
+        println!(
+            "Watching {} path(s) (debounce {} ms). Press Ctrl+C to stop.",
+            watched.len(),
+            debounce_ms
+        );
+    }
+
+    let settle = Duration::from_millis(debounce_ms.max(20));
+    while let Ok(event_res) = rx.recv() {
+        if !is_relevant_event(&event_res, &out_dir, &current_proj, &base_dir) {
+            continue;
+        }
+        // Coalesce ONLY relevant burst events until quiet for `settle`.
+        let mut deadline = Instant::now() + settle;
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining) {
+                Ok(next_res) => {
+                    if is_relevant_event(&next_res, &out_dir, &current_proj, &base_dir) {
+                        deadline = Instant::now() + settle;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+
+        match do_build() {
+            Ok((proj, bd, od)) => {
+                current_proj = proj;
+                base_dir = bd;
+                out_dir = od;
+                if let Err(err) = sync_watches(&mut watcher, &mut watched, &current_proj, &base_dir)
+                {
+                    eprintln!("[WATCH WARN] failed to update watched paths: {err:#}");
+                }
+            }
+            Err(err) => {
+                eprintln!("[WATCH ERROR] {err:#}");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_relevant_event(
+    res: &notify::Result<notify::Event>,
+    out_dir: &Path,
+    proj: &ProjectManifest,
+    base_dir: &Path,
+) -> bool {
+    let Ok(ev) = res else {
+        return false;
+    };
+    if matches!(ev.kind, EventKind::Access(_)) {
+        return false;
+    }
+    let cache_dir = proj.build.cache_dir.as_ref().map(|c| {
+        if c.is_absolute() {
+            c.clone()
+        } else {
+            base_dir.join(c)
+        }
+    });
+    let out_canon = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
+    let cache_canon = cache_dir
+        .as_ref()
+        .map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| c.clone()));
+
+    ev.paths.iter().any(|p| {
+        let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if pc.starts_with(&out_canon) {
+            return false;
+        }
+        if let Some(cc) = &cache_canon
+            && pc.starts_with(cc)
+        {
+            return false;
+        }
+        true
+    })
+}
+
+fn run_inspect(path: &Path, list_sprites: bool, as_json: bool) -> Result<()> {
+    let atlas = load_atlas_json(path)?;
+    let stats = atlas.stats();
+    let total_sprites = stats.num_sprites;
+    let total_regions = stats.num_regions;
+    let gpu_bytes = stats.estimated_gpu_bytes;
+    let total_area = stats.page_area;
+    let used_area = stats.allocation_area;
+    let occupancy = stats.allocation_occupancy * 100.0;
+
+    if as_json {
+        #[derive(Serialize)]
+        struct PageSummary {
+            index: u32,
+            width: u32,
+            height: u32,
+            regions: usize,
+            occupancy_pct: f64,
+        }
+        let pages: Vec<PageSummary> = atlas
+            .pages()
+            .iter()
+            .map(|p| {
+                let pa = p.size.width() as u128 * p.size.height() as u128;
+                let ua: u128 = p
+                    .region_range()
+                    .map(|ri| {
+                        let r = atlas.regions()[ri];
+                        r.allocation.w as u128 * r.allocation.h as u128
+                    })
+                    .sum();
+                PageSummary {
+                    index: p.index,
+                    width: p.size.width(),
+                    height: p.size.height(),
+                    regions: p.region_range().len(),
+                    occupancy_pct: if pa > 0 {
+                        (ua as f64 / pa as f64) * 100.0
+                    } else {
+                        0.0
+                    },
+                }
+            })
+            .collect();
+        let out = serde_json::json!({
+            "version": atlas.meta().version,
+            "spacing": atlas.meta().spacing,
+            "mip_levels": atlas.meta().mip_levels,
+            "alpha_bleed": atlas.meta().alpha_bleed,
+            "premultiplied_alpha": atlas.meta().premultiplied_alpha,
+            "sprites": total_sprites,
+            "unique_regions": total_regions,
+            "dedup_saved": total_sprites.saturating_sub(total_regions),
+            "occupancy_pct": occupancy,
+            "estimated_gpu_bytes": gpu_bytes,
+            "channels": atlas.channels().iter().map(|c| format!("{} ({:?})", c.name, c.format)).collect::<Vec<_>>(),
+            "pages": pages,
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+
+    println!("Atlas: {}", path.display());
+    println!(
+        "  Meta: tex-packer {} | spacing={:?} | mips={} | alpha_bleed={} | premul={}",
+        atlas.meta().version,
+        atlas.meta().spacing,
+        atlas.meta().mip_levels,
+        atlas.meta().alpha_bleed,
+        atlas.meta().premultiplied_alpha
+    );
+    println!(
+        "  Sprites: {} logical ({} unique physical regions, {} deduplicated)",
+        total_sprites,
+        total_regions,
+        total_sprites.saturating_sub(total_regions)
+    );
+    println!(
+        "  Occupancy: {:.2}% ({} / {} px) | Est. GPU: {:.1} KiB",
+        occupancy,
+        used_area,
+        total_area,
+        gpu_bytes as f64 / 1024.0
+    );
+    println!("  Channels:");
+    for ch in atlas.channels() {
+        println!(
+            "    - {} ({:?}, {:?}, default={:?})",
+            ch.name, ch.format, ch.semantic, ch.default_fill
+        );
+    }
+    println!("  Pages ({}):", atlas.pages().len());
+    for p in atlas.pages() {
+        let pa = p.size.width() as u128 * p.size.height() as u128;
+        let ua: u128 = p
+            .region_range()
+            .map(|ri| {
+                let r = atlas.regions()[ri];
+                r.allocation.w as u128 * r.allocation.h as u128
+            })
+            .sum();
+        let occ = if pa > 0 {
+            (ua as f64 / pa as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "    - Page {}: {}x{} ({} regions, {:.1}% fill)",
+            p.index,
+            p.size.width(),
+            p.size.height(),
+            p.region_range().len(),
+            occ
+        );
+    }
+
+    if list_sprites {
+        println!("  Sprites:");
+        for s in atlas.sprites() {
+            println!(
+                "    - {} -> page {} content=({},{},{}x{}) trimmed={} rotated={:?}",
+                s.key(),
+                s.region.page_index,
+                s.region.content.x,
+                s.region.content.y,
+                s.region.content.w,
+                s.region.content.h,
+                s.trimmed(),
+                s.region.orientation
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn run_bench(
+    input: &Path,
+    include_insane: bool,
+    overrides: OverrideArgs,
+    as_json: bool,
+) -> Result<()> {
+    let mut proj = ProjectManifest::ad_hoc(input.to_path_buf(), PathBuf::from("out"));
+    if let Some(preset) = overrides.preset {
+        AtlasPreset::from(preset).apply_to(&mut proj);
+    }
+    proj.apply_overrides(&overrides.into_cli_overrides());
+    proj.validate()?;
+
+    let cwd = std::env::current_dir().context("resolve current directory")?;
+    let decode_start = Instant::now();
+    let discovered = discover_sprites(&proj, &cwd)?;
+    let assets = decode_sprites(
+        &discovered,
+        &proj.channels,
+        proj.atlas.max_buffer_bytes,
+        None,
+    )?;
+    let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+
+    let inputs = assets.as_sprite_inputs();
+    let base_opts = proj.to_core_options()?;
+
+    let mut tiers: Vec<(&'static str, Search)> = vec![
+        ("fast", Search::Fast),
+        ("balanced", Search::Balanced),
+        ("thorough", Search::Thorough),
+    ];
+    if include_insane {
+        tiers.push((
+            "insane",
+            Search::Insane {
+                iterations: proj.atlas.insane_iterations,
+                seed: proj.atlas.insane_seed,
+            },
+        ));
+    }
+
+    #[derive(Serialize)]
+    struct BenchRow {
+        tier: &'static str,
+        pages: usize,
+        total_area_px: u128,
+        occupancy_pct: f64,
+        estimated_gpu_bytes: u128,
+        prepare_ms: f64,
+        layout_ms: f64,
+    }
+
+    let mut rows = Vec::with_capacity(tiers.len());
+    for (name, search) in tiers {
+        let mut opts = base_opts.clone();
+        opts.search = search;
+
+        let t0 = Instant::now();
+        let prepared = Atlas::prepare(&inputs, &opts)?;
+        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let atlas = prepared.layout()?;
+        let layout_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let st = atlas.stats();
+        rows.push(BenchRow {
+            tier: name,
+            pages: st.num_pages,
+            total_area_px: st.page_area,
+            occupancy_pct: st.allocation_occupancy * 100.0,
+            estimated_gpu_bytes: st.estimated_gpu_bytes,
+            prepare_ms,
+            layout_ms,
+        });
+    }
+
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "sprites": assets.sprites.len(),
+                "decode_ms": decode_ms,
+                "results": rows,
+            }))?
+        );
+    } else {
+        println!(
+            "Benchmark ({} sprites decoded in {:.2} ms, excluded from layout timings):",
+            assets.sprites.len(),
+            decode_ms
+        );
+        println!(
+            "{:<10} {:>6} {:>12} {:>10} {:>12} {:>10}",
+            "Tier", "Pages", "Area (px)", "Fill (%)", "Prepare ms", "Layout ms"
+        );
+        for r in &rows {
+            println!(
+                "{:<10} {:>6} {:>12} {:>9.2}% {:>12.2} {:>10.2}",
+                r.tier, r.pages, r.total_area_px, r.occupancy_pct, r.prepare_ms, r.layout_ms
+            );
+        }
+    }
+
+    Ok(())
 }

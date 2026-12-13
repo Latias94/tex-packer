@@ -33,7 +33,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     outputs:
+      layout_checksum: ${{ steps.packages.outputs.layout_checksum }}
       core_checksum: ${{ steps.packages.outputs.core_checksum }}
+      pipeline_checksum: ${{ steps.packages.outputs.pipeline_checksum }}
       cli_checksum: ${{ steps.packages.outputs.cli_checksum }}
       gui_checksum: ${{ steps.packages.outputs.gui_checksum }}
     steps:
@@ -44,9 +46,15 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy,rustfmt
+          targets: wasm32-unknown-unknown
+
+      - name: Install Linux GUI system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev pkg-config
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
@@ -59,7 +67,7 @@ jobs:
           set -euo pipefail
 
           metadata="$(cargo metadata --no-deps --format-version 1)"
-          crates=(tex-packer-core tex-packer-cli tex-packer-gui)
+          crates=(tex-packer-layout tex-packer-core tex-packer-pipeline tex-packer-cli tex-packer-gui)
           for crate in "${crates[@]}"; do
             crate_version="$(jq -r --arg crate "$crate" '.packages[] | select(.name == $crate) | .version' <<< "$metadata")"
             if [[ "$crate_version" != "$VERSION" ]]; then
@@ -68,8 +76,15 @@ jobs:
             fi
           done
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Check formatting and architecture boundaries
+        run: |
+          cargo fmt --all -- --check
+          python3 tools/check_boundaries.py
+
+      - name: Check wasm32 compatibility
+        run: |
+          cargo check -p tex-packer-layout --no-default-features --target wasm32-unknown-unknown --locked
+          cargo check -p tex-packer-core --no-default-features --target wasm32-unknown-unknown --locked
 
       - name: Test workspace
         run: cargo nextest run --workspace --all-features --locked
@@ -88,18 +103,26 @@ jobs:
         run: |
           set -euo pipefail
 
-          crates=(tex-packer-core tex-packer-cli tex-packer-gui)
-          for crate in "${crates[@]}"; do
-            cargo package \
-              --package "$crate" \
-              --locked \
-              --no-verify \
-              --registry crates-io
+          # Package the entire workspace in one batch so interdependent path/version
+          # workspace crates resolve cleanly before initial publication to crates.io.
+          cargo package \
+            --workspace \
+            --locked \
+            --no-verify \
+            --registry crates-io
 
+          crates=(tex-packer-layout tex-packer-core tex-packer-pipeline tex-packer-cli tex-packer-gui)
+          for crate in "${crates[@]}"; do
             archive="target/package/$crate-$VERSION.crate"
+            if [[ ! -f "$archive" ]]; then
+              echo "::error::Missing packaged crate archive: $archive"
+              exit 1
+            fi
             checksum="$(sha256sum "$archive" | cut -d ' ' -f 1)"
             case "$crate" in
+              tex-packer-layout) output_name=layout_checksum ;;
               tex-packer-core) output_name=core_checksum ;;
+              tex-packer-pipeline) output_name=pipeline_checksum ;;
               tex-packer-cli) output_name=cli_checksum ;;
               tex-packer-gui) output_name=gui_checksum ;;
               *) echo "::error::Unexpected release crate: $crate"; exit 1 ;;
@@ -125,7 +148,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@stable
 
       - name: Authenticate with crates.io
         id: auth
@@ -136,7 +159,9 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           VERSION: ${{ needs.release-source.outputs.version }}
+          LAYOUT_CHECKSUM: ${{ needs.preflight.outputs.layout_checksum }}
           CORE_CHECKSUM: ${{ needs.preflight.outputs.core_checksum }}
+          PIPELINE_CHECKSUM: ${{ needs.preflight.outputs.pipeline_checksum }}
           CLI_CHECKSUM: ${{ needs.preflight.outputs.cli_checksum }}
           GUI_CHECKSUM: ${{ needs.preflight.outputs.gui_checksum }}
         run: |
@@ -231,8 +256,8 @@ jobs:
             return "$status"
           }
 
-          crates=(tex-packer-core tex-packer-cli tex-packer-gui)
-          checksums=("$CORE_CHECKSUM" "$CLI_CHECKSUM" "$GUI_CHECKSUM")
+          crates=(tex-packer-layout tex-packer-core tex-packer-pipeline tex-packer-cli tex-packer-gui)
+          checksums=("$LAYOUT_CHECKSUM" "$CORE_CHECKSUM" "$PIPELINE_CHECKSUM" "$CLI_CHECKSUM" "$GUI_CHECKSUM")
           for index in "${!crates[@]}"; do
             publish_crate "${crates[$index]}" "${checksums[$index]}"
           done

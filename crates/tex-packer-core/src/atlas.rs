@@ -1,0 +1,485 @@
+use std::ops::Range;
+
+use tex_packer_layout::{
+    Extent, Objective, Orientation, PageConstraint, Rect, RotationPolicy, Search, Spacing,
+};
+
+use crate::channel::{ChannelSpec, SpriteInput};
+use crate::error::Result;
+use crate::pixel::{DEFAULT_MAX_BUFFER_BYTES, PixelBuffer};
+use crate::polygon::{PolygonOptions, SpritePolygon};
+use crate::prepare::PreparedAtlas;
+use crate::sampling::SamplingOptions;
+
+/// How fully transparent sprites are handled when alpha trimming is enabled.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum EmptySpritePolicy {
+    /// Keep the full original dimensions untrimmed.
+    #[default]
+    Keep,
+    /// Collapse to a genuine 1×1 fully transparent pixel (`[0, 0, 0, 0]`).
+    TransparentPixel,
+    /// Omit the sprite from the packed atlas.
+    Skip,
+}
+
+/// Alpha trimming configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TrimMode {
+    None,
+    Alpha {
+        threshold: u8,
+        empty: EmptySpritePolicy,
+    },
+}
+
+impl Default for TrimMode {
+    fn default() -> Self {
+        Self::Alpha {
+            threshold: 0,
+            empty: EmptySpritePolicy::Keep,
+        }
+    }
+}
+
+/// Policy for duplicate sprite keys during offline packing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DuplicateKeys {
+    /// Reject duplicate sprite keys upfront (recommended for asset pipelines).
+    #[default]
+    Error,
+    /// Preserve duplicate labels in input order (addressed by sprite index).
+    Preserve,
+}
+
+/// Unified, directly-editable options for offline texture atlas packing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Options {
+    pub page: PageConstraint,
+    pub spacing: Spacing,
+    pub rotation: RotationPolicy,
+    pub objective: Objective,
+    pub search: Search,
+    pub trim: TrimMode,
+    pub sampling: SamplingOptions,
+    /// Output channels to pack synchronously under one shared geometric layout.
+    /// Defaults to a single sRGB RGBA8 `"albedo"` channel.
+    pub channels: Vec<ChannelSpec>,
+    pub duplicate_keys: DuplicateKeys,
+    /// Content-based deduplication across all configured channels.
+    pub deduplicate: bool,
+    /// Optional conservative convex-hull polygon extraction per sprite.
+    pub extract_polygons: Option<PolygonOptions>,
+    pub max_pages: Option<u32>,
+    /// Maximum single-buffer allocation ceiling in bytes (OOM safety guard).
+    pub max_buffer_bytes: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            page: PageConstraint::default(),
+            spacing: Spacing::default(),
+            rotation: RotationPolicy::Allowed,
+            objective: Objective::MinimizePages,
+            search: Search::Balanced,
+            trim: TrimMode::default(),
+            sampling: SamplingOptions::default(),
+            channels: vec![ChannelSpec::albedo()],
+            duplicate_keys: DuplicateKeys::Error,
+            deduplicate: true,
+            extract_polygons: None,
+            max_pages: None,
+            max_buffer_bytes: DEFAULT_MAX_BUFFER_BYTES,
+        }
+    }
+}
+
+/// Source reconstruction geometry linking a cropped sprite back to its original canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceGeometry {
+    pub original: Extent,
+    pub crop: Rect,
+}
+
+impl SourceGeometry {
+    /// Returns `true` ONLY when trimming actually removed at least one pixel from `original`.
+    #[inline]
+    pub const fn is_trimmed(self) -> bool {
+        self.crop.x != 0
+            || self.crop.y != 0
+            || self.crop.w != self.original.width()
+            || self.crop.h != self.original.height()
+    }
+}
+
+/// One physical page in an [`Atlas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageInfo {
+    pub index: u32,
+    pub size: Extent,
+    pub(crate) regions_range: Range<usize>,
+}
+
+impl PageInfo {
+    #[inline]
+    pub fn region_range(&self) -> Range<usize> {
+        self.regions_range.clone()
+    }
+}
+
+/// One unique physical placement on a page (shared by all identical-content sprite aliases).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Region {
+    pub page_index: u32,
+    pub content: Rect,
+    pub allocation: Rect,
+    pub orientation: Orientation,
+}
+
+/// One logical sprite record preserving original input order and reconstruction metadata.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpriteInfo {
+    pub key: Box<str>,
+    pub region_index: u32,
+    pub source: SourceGeometry,
+    pub pivot: Option<[f32; 2]>,
+    pub nine_slice: Option<[u32; 4]>,
+    pub polygon: Option<SpritePolygon>,
+}
+
+impl SpriteInfo {
+    #[inline]
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    #[inline]
+    pub const fn trimmed(&self) -> bool {
+        self.source.is_trimmed()
+    }
+}
+
+/// Zero-cost resolved view joining a logical [`SpriteInfo`] with its physical [`Region`] and [`PageInfo`].
+#[derive(Debug, Clone, Copy)]
+pub struct SpriteView<'a> {
+    pub index: usize,
+    pub sprite: &'a SpriteInfo,
+    pub region: &'a Region,
+    pub page: &'a PageInfo,
+}
+
+impl<'a> SpriteView<'a> {
+    #[inline]
+    pub fn key(&self) -> &'a str {
+        self.sprite.key()
+    }
+
+    #[inline]
+    pub const fn page_index(&self) -> u32 {
+        self.page.index
+    }
+
+    #[inline]
+    pub const fn page_size(&self) -> Extent {
+        self.page.size
+    }
+
+    #[inline]
+    pub const fn content(&self) -> Rect {
+        self.region.content
+    }
+
+    #[inline]
+    pub const fn allocation(&self) -> Rect {
+        self.region.allocation
+    }
+
+    #[inline]
+    pub const fn orientation(&self) -> Orientation {
+        self.region.orientation
+    }
+
+    #[inline]
+    pub const fn trimmed(&self) -> bool {
+        self.sprite.trimmed()
+    }
+
+    #[inline]
+    pub const fn source(&self) -> SourceGeometry {
+        self.sprite.source
+    }
+
+    #[inline]
+    pub const fn pivot(&self) -> Option<[f32; 2]> {
+        self.sprite.pivot
+    }
+
+    #[inline]
+    pub const fn nine_slice(&self) -> Option<[u32; 4]> {
+        self.sprite.nine_slice
+    }
+
+    #[inline]
+    pub fn polygon(&self) -> Option<&'a SpritePolygon> {
+        self.sprite.polygon.as_ref()
+    }
+
+    /// Returns normalized GPU UV bounds `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
+    #[inline]
+    pub fn uv_rect(&self) -> [f32; 4] {
+        let pw = self.page.size.width() as f32;
+        let ph = self.page.size.height() as f32;
+        let c = self.region.content;
+        [
+            c.x as f32 / pw,
+            c.y as f32 / ph,
+            (c.x + c.w) as f32 / pw,
+            (c.y + c.h) as f32 / ph,
+        ]
+    }
+}
+
+/// Descriptive run metadata preserved in native v3 atlas documents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct AtlasMeta {
+    pub app: String,
+    pub version: String,
+    pub spacing: [u32; 4], // [border, gap, extrude, align]
+    pub mip_levels: u32,
+    pub alpha_bleed: bool,
+    pub premultiplied_alpha: bool,
+}
+
+impl Default for AtlasMeta {
+    fn default() -> Self {
+        Self {
+            app: "tex-packer".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            spacing: [0, 2, 0, 1],
+            mip_levels: 1,
+            alpha_bleed: false,
+            premultiplied_alpha: false,
+        }
+    }
+}
+
+/// Rich offline atlas metrics separating logical sprites, physical regions, and GPU memory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AtlasStats {
+    pub num_pages: usize,
+    pub num_channels: usize,
+    pub num_sprites: usize,
+    pub num_regions: usize,
+    pub num_aliases: usize,
+    pub num_rotated_regions: usize,
+    pub num_trimmed_sprites: usize,
+    pub page_area: u128,
+    pub content_area: u128,
+    pub allocation_area: u128,
+    pub content_occupancy: f64,
+    pub allocation_occupancy: f64,
+    /// Estimated uncompressed GPU texture bytes across all pages, channels, and mip levels.
+    pub estimated_gpu_bytes: u128,
+}
+
+/// Compact, validated, flat-array texture atlas model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Atlas {
+    pub(crate) pages: Vec<PageInfo>,
+    pub(crate) regions: Vec<Region>,
+    pub(crate) sprites: Vec<SpriteInfo>,
+    pub(crate) channels: Vec<ChannelSpec>,
+    pub(crate) meta: AtlasMeta,
+}
+
+impl Atlas {
+    /// Step 1 of the streaming pipeline: analyzes sprites (trim, multi-channel dedup, polygons)
+    /// while borrowing caller pixel buffers with zero full-image cloning.
+    pub fn prepare<'a>(
+        sprites: &'a [SpriteInput<'a>],
+        options: &'a Options,
+    ) -> Result<PreparedAtlas<'a>> {
+        PreparedAtlas::build(sprites, options)
+    }
+
+    /// Convenience one-shot offline packing returning both the validated [`Atlas`] and all
+    /// rendered channel/mip pages.
+    pub fn pack<'a>(sprites: &'a [SpriteInput<'a>], options: &'a Options) -> Result<PackOutput> {
+        let prepared = Self::prepare(sprites, options)?;
+        let atlas = prepared.layout()?;
+        let rendered = prepared.render_all(&atlas)?;
+        Ok(PackOutput {
+            atlas,
+            pages: rendered,
+        })
+    }
+
+    #[inline]
+    pub fn pages(&self) -> &[PageInfo] {
+        &self.pages
+    }
+
+    #[inline]
+    pub fn regions(&self) -> &[Region] {
+        &self.regions
+    }
+
+    #[inline]
+    pub fn sprite_infos(&self) -> &[SpriteInfo] {
+        &self.sprites
+    }
+
+    #[inline]
+    pub fn channels(&self) -> &[ChannelSpec] {
+        &self.channels
+    }
+
+    #[inline]
+    pub fn meta(&self) -> &AtlasMeta {
+        &self.meta
+    }
+
+    /// Iterates every logical sprite in original input order joined with its physical region.
+    pub fn sprites(&self) -> impl ExactSizeIterator<Item = SpriteView<'_>> + '_ {
+        self.sprites.iter().enumerate().map(|(index, sprite)| {
+            let region = &self.regions[sprite.region_index as usize];
+            let page = &self.pages[region.page_index as usize];
+            SpriteView {
+                index,
+                sprite,
+                region,
+                page,
+            }
+        })
+    }
+
+    /// Looks up the first sprite matching `key`.
+    pub fn sprite(&self, key: &str) -> Option<SpriteView<'_>> {
+        self.sprites().find(|v| v.key() == key)
+    }
+
+    /// Returns all logical sprites aliased to `region_index`.
+    pub fn region_aliases(&self, region_index: usize) -> impl Iterator<Item = SpriteView<'_>> + '_ {
+        self.sprites()
+            .filter(move |v| v.sprite.region_index as usize == region_index)
+    }
+
+    /// Returns all logical sprites residing on `page_index`.
+    pub fn page_sprites(&self, page_index: u32) -> impl Iterator<Item = SpriteView<'_>> + '_ {
+        self.sprites().filter(move |v| v.page_index() == page_index)
+    }
+
+    /// Computes physical, logical, and estimated GPU-memory statistics.
+    pub fn stats(&self) -> AtlasStats {
+        let num_pages = self.pages.len();
+        let num_channels = self.channels.len().max(1);
+        let num_sprites = self.sprites.len();
+        let num_regions = self.regions.len();
+        let num_aliases = num_sprites.saturating_sub(num_regions);
+
+        let page_area: u128 = self.pages.iter().map(|p| p.size.area()).sum();
+        let mut content_area = 0u128;
+        let mut allocation_area = 0u128;
+        let mut num_rotated_regions = 0usize;
+        for r in &self.regions {
+            content_area += r.content.area();
+            allocation_area += r.allocation.area();
+            num_rotated_regions += usize::from(r.orientation.is_rotated());
+        }
+        let num_trimmed_sprites = self.sprites.iter().filter(|s| s.trimmed()).count();
+
+        let bytes_per_pixel_total: u128 = self
+            .channels
+            .iter()
+            .map(|c| c.format.bytes_per_pixel() as u128)
+            .sum();
+        let mip_levels = self.meta.mip_levels.max(1);
+        let mut estimated_gpu_bytes = 0u128;
+        for page in &self.pages {
+            let mut mw = page.size.width();
+            let mut mh = page.size.height();
+            for _ in 0..mip_levels {
+                estimated_gpu_bytes += mw as u128 * mh as u128 * bytes_per_pixel_total;
+                mw = (mw / 2).max(1);
+                mh = (mh / 2).max(1);
+            }
+        }
+
+        let ratio = |num: u128, den: u128| {
+            if den == 0 {
+                0.0
+            } else {
+                num as f64 / den as f64
+            }
+        };
+
+        AtlasStats {
+            num_pages,
+            num_channels,
+            num_sprites,
+            num_regions,
+            num_aliases,
+            num_rotated_regions,
+            num_trimmed_sprites,
+            page_area,
+            content_area,
+            allocation_area,
+            content_occupancy: ratio(content_area, page_area),
+            allocation_occupancy: ratio(allocation_area, page_area),
+            estimated_gpu_bytes,
+        }
+    }
+}
+
+/// Rendered pixel payload for one `(page_index, channel)` including optional mipmap chain.
+#[derive(Debug, Clone)]
+pub struct RenderedPage {
+    pub page_index: u32,
+    pub channel_index: usize,
+    pub channel_name: String,
+    /// True iff pixels in `mips` are stored in premultiplied-alpha form (only applies to `ColorSrgb` with alpha).
+    pub premultiplied_alpha: bool,
+    /// Mip chain where `mips[0]` is the base full-resolution page and `mips[k]` is mip level `k`.
+    pub mips: Vec<PixelBuffer>,
+}
+
+impl RenderedPage {
+    #[inline]
+    pub fn base(&self) -> &PixelBuffer {
+        &self.mips[0]
+    }
+
+    #[inline]
+    pub fn mips(&self) -> &[PixelBuffer] {
+        &self.mips
+    }
+}
+
+/// Complete offline packing output owning the validated [`Atlas`] and rendered pages.
+#[derive(Debug, Clone)]
+pub struct PackOutput {
+    pub atlas: Atlas,
+    pub pages: Vec<RenderedPage>,
+}
+
+impl PackOutput {
+    pub fn page(&self, page_index: u32, channel_name: &str) -> Option<&RenderedPage> {
+        self.pages
+            .iter()
+            .find(|p| p.page_index == page_index && p.channel_name == channel_name)
+    }
+
+    pub fn stats(&self) -> AtlasStats {
+        self.atlas.stats()
+    }
+}

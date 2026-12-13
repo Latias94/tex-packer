@@ -1,0 +1,27 @@
+[package]
+name = "tex-packer-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+description = "Zero-dependency no_std 2D rectangle layout kernel and dynamic GPU-friendly atlas allocators."
+keywords = ["bin-packing", "rectangle-packing", "texture-atlas", "no-std", "allocator"]
+categories = ["algorithms", "graphics", "no-std"]
+
+[dependencies]
+rayon = { version = "1.12", optional = true }
+
+[features]
+default = []
+std = []
+parallel = ["std", "dep:rayon"]
+
+[dev-dependencies]
+criterion = { version = "0.8.2", features = ["html_reports"] }
+
+[[bench]]
+name = "layout_bench"
+harness = false

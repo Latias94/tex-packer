@@ -1,49 +1,38 @@
-//! Core texture-atlas packing library.
-//!
-//! The crate exposes validated offline and runtime workflow facades. Placement,
-//! compositing, and preparation details remain implementation-private.
-//!
-//! ```
-//! use image::{DynamicImage, RgbaImage};
-//! use tex_packer_core::config::OfflineConfig;
-//! use tex_packer_core::error::Result;
-//! use tex_packer_core::offline::{InputImage, OfflinePacker};
-//!
-//! # fn main() -> Result<()> {
-//! let packer = OfflinePacker::new(OfflineConfig::default());
-//! let output = packer.pack_images(vec![InputImage {
-//!     key: "hero".into(),
-//!     image: DynamicImage::ImageRgba8(RgbaImage::new(16, 16)),
-//! }])?;
-//! assert_eq!(output.atlas().stats().num_frames, 1);
-//! # Ok(())
-//! # }
-//! ```
+#![forbid(unsafe_code)]
 
-mod compositing;
-pub mod config;
+//! GPU-aware texture atlas engine built on top of [`tex_packer_layout`].
+//!
+//! Capabilities:
+//! - Zero-copy borrowed [`PixelView`] (`R8`, `Rg8`, `Rgb8`, `Rgba8`, `Bgra8`) with optional `image` adapters.
+//! - Multi-channel PBR [`SpriteInput`] packing (e.g. Albedo + Normal + ORM) under one shared layout with
+//!   automatic tangent-space normal rotation safety.
+//! - GPU sampling safety: alpha bleeding, premultiplied alpha, per-sprite mipmap chains, and block alignment.
+//! - Tight convex-hull sprite polygon extraction (plus optional `polygon-jagua` irregular nesting via `jagua-rs`).
+//! - Independent generational-handle [`runtime::RuntimeAtlas`] emitting GPU [`runtime::AtlasUpdate`] command streams.
+
+pub mod atlas;
+pub mod channel;
+pub mod compositing;
+#[cfg(feature = "serde")]
+pub mod document;
 pub mod error;
-pub mod export;
-mod export_manifest;
-mod export_plist;
-mod free_space;
-mod geometry;
-pub mod model;
-pub mod offline;
-mod packer;
-mod packing_plan;
-mod pipeline;
-mod preparation;
+pub mod pixel;
+pub mod polygon;
+pub mod prepare;
 pub mod runtime;
-mod runtime_atlas;
-mod runtime_placement;
+pub mod sampling;
 
-pub use config::{OfflineConfig, PackingStrategy, PageConfig, RuntimeConfig};
-pub use error::{Result, TexPackerError};
-pub use model::{
-    Atlas, AtlasDocument, Frame, FrameId, Page, PageId, Rect, Region, RegionId, ResolvedFrame,
+pub use atlas::{
+    Atlas, AtlasMeta, AtlasStats, DuplicateKeys, EmptySpritePolicy, Options, PackOutput, PageInfo,
+    Region, RenderedPage, SourceGeometry, SpriteInfo, SpriteView, TrimMode,
 };
-pub use offline::{InputImage, LayoutItem, OfflinePacker, PackOutput, RenderedPage};
-pub use runtime::{
-    AtlasSession, RuntimeAtlas, RuntimeImageUpdate, RuntimePlacement, RuntimeStats, UpdateRegion,
+pub use channel::{ChannelSemantic, ChannelSpec, SpriteInput};
+pub use error::{Result, TexPackerError};
+pub use pixel::{ColorSpace, PixelBuffer, PixelFormat, PixelView};
+pub use polygon::{PolygonOptions, SpritePolygon};
+pub use prepare::PreparedAtlas;
+pub use sampling::{AlphaMode, GutterMode, SamplingOptions};
+pub use tex_packer_layout::{
+    AllocToken, DynamicAllocatorKind, Extent, Objective, Orientation, PageConstraint, PageShape,
+    Rect, RotationPolicy, Search, Spacing,
 };

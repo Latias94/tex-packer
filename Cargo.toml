@@ -1,20 +1,21 @@
 [workspace]
 members = [
+    "crates/tex-packer-layout",
     "crates/tex-packer-core",
+    "crates/tex-packer-pipeline",
     "crates/tex-packer-cli",
     "crates/tex-packer-gui",
 ]
 resolver = "2"
 
 [workspace.package]
+version = "0.4.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Latias94/tex-packer"
-homepage = "https://github.com/Latias94/tex-packer"
 authors = ["Latias94"]
 edition = "2024"
+rust-version = "1.96"
 
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-

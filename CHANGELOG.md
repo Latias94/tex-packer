@@ -2,6 +2,42 @@
 
 All notable changes to `tex-packer` are documented in this file. The project follows `0.x` minor releases.
 
+## v0.5.0 - 2026-12-19
+
+`v0.5.0` hardens filesystem safety, packing correctness, mipmap edge fidelity, dynamic allocator & runtime handle ownership, and multi-page rendering performance.
+
+### Fixed
+
+- **Publish & Cache Safety (`tex-packer-pipeline`, `tex-packer-cli`)**:
+  - Unified `--save-manifest` into `execute_build_with_manifest` so manifest outputs share preflight input-overwrite detection and transactional rollback with atlas outputs (preventing source PNG overwrites).
+  - Subtracted active inputs, planned outputs, and saved manifests from stale-artifact cleanup so a previously generated output reused as an input is never deleted.
+  - Rejected existing directories and non-regular files (including symlinks) at any output or cache target during both preflight (`check`/`--dry-run`) and transactional commit.
+  - Added 32-byte BLAKE3 payload integrity verification to cached page blobs so truncated or corrupt blobs cleanly fall back to re-encoding instead of corrupting outputs.
+  - Scoped cache state files by `(output_dir_key, atlas_name)` (`state-v2-<scope>.json`) so independent projects sharing a `cache_dir` neither contaminate nor evict each other's incremental/layout caches.
+  - Rejected path traversal separators (`/`/`\`/`..`) in channel names and accounted for preset effective spacing/gutters in `advise_decoded_assets` page-size recommendations.
+  - Extended `AtlasDiff` to detect nine-slice and polygon-only metadata changes (`sprite_metadata_changed`).
+- **Offline Packing & Determinism (`tex-packer-layout`)**:
+  - Fixed the exclusive-page fast path (`WorkItem::exclusive_size`) to trigger only when *every* feasible orientation leaves insufficient space for a second item, eliminating rotation-induced false misses (verified against an exhaustive 41,616-pair finite-domain oracle: 0 missed across `Fast`, `Balanced`, and `Thorough`).
+  - Reduced parallel layout candidate selection directly on Rayon without collecting every candidate layout into memory, and computed `SplitMix64::gen_range` modulo in `u64` for bit-identical `Search::Insane` determinism across 32-bit (`wasm32`) and 64-bit targets.
+- **Mipmap Sampling, Reuse Validation & Compaction (`tex-packer-core`)**:
+  - Preserved trailing partial 2×2 texel cells (`div_ceil(2)`) for `ClampEdge` sprite mipmaps so odd-sized opaque sprites do not sample background transparency at higher LODs.
+  - Re-applied `alpha_bleed_rgba` on each straight-alpha `ColorSrgb` mip level so transparent bleed colors survive downsampling.
+  - Validated rotation policy (including unswizzled normal maps) and sampling options (`mip_levels`, `alpha_bleed`, `premultiplied_alpha`) when rendering against a reused `Atlas`.
+  - Guarded `RuntimeAtlas::compact()` against increasing live page count when the dynamic allocator requires more pages than the offline estimate.
+- **GUI & Docs (`tex-packer-gui`, `README.md`)**:
+  - Moved `advise_decoded_assets` off the UI thread into `worker.rs` so large asset folders never stall UI frames.
+  - Fixed the `RuntimeAtlas` snippet in `README.md` and added a CI-compiled `crates/tex-packer-core/examples/runtime_atlas.rs` example.
+
+### Added & Performance
+
+- **`PreparedAtlas::bind(&atlas) -> Result<RenderPlan>` (`tex-packer-core`) & `PageHashIndex` (`tex-packer-pipeline`)**: Validates atlas compatibility and builds reverse region/sprite indices once per job instead of per `(page, channel)`, reducing multi-page small-atlas render time by 16%–40% and skipping page hash computation entirely when caching is disabled.
+
+### Breaking
+
+- **`tex-packer-layout`**: Dynamic allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`) now issue 64-bit range-partitioned tickets (`TicketSource`) deferred until allocation fits; cloning inherits live snapshot tokens while diverging future allocations, and `AllocToken::to_raw()` returns `u128` (was `u64`).
+- **`tex-packer-core`**: `runtime::Handle` now carries a private process-local `owner: u32` preventing cross-atlas resolve/evict misuse (external struct literal construction is no longer allowed), and slots whose `u32` generation exhausts are retired instead of wrapping.
+- **`tex-packer-pipeline`**: `AtlasDiff` adds `pub sprite_metadata_changed: Vec<String>`, and page/layout cache keys bump to v2/v3 with integrity-checked `.blob` payloads.
+
 ## v0.4.0 - 2026-12-13
 
 `v0.4.0` is a ground-up architectural rebirth separating pure `#![no_std]` geometric layout, GPU-aware pixel compositing and runtime atlasing, a declarative cached build pipeline, and thin CLI/GUI frontends. See [ADR-0001](docs/adr/0001-v0-4-rebirth-architecture.md) and the [v0.3 → v0.4 migration guide](docs/migrations/v0.4.md).

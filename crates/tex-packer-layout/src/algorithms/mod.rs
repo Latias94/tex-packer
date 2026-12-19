@@ -24,6 +24,24 @@ pub(crate) struct WorkItem {
 }
 
 impl WorkItem {
+    /// A page can be reserved without searching only if *every* feasible
+    /// orientation leaves too little space along both axes for a second item.
+    fn exclusive_size(self, gw: u32, gh: u32, min_side: u32) -> Option<(u32, u32, bool)> {
+        let upright = self.rw <= gw && self.rh <= gh;
+        let rotated = self.allow_rot && self.rh <= gw && self.rw <= gh;
+        let exclusive = |w, h| gw - w < min_side && gh - h < min_side;
+        if (upright && !exclusive(self.rw, self.rh)) || (rotated && !exclusive(self.rh, self.rw)) {
+            return None;
+        }
+        if upright {
+            Some((self.rw, self.rh, false))
+        } else if rotated {
+            Some((self.rh, self.rw, true))
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub(crate) fn grid_area(self) -> u64 {
         self.rw as u64 * self.rh as u64

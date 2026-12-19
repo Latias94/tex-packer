@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{AllocToken, DynamicAlloc, DynamicStats, bump_generation, next_allocator_instance_id};
+use super::{AllocToken, DynamicAlloc, DynamicStats, TicketSource};
 use crate::geometry::{Extent, Orientation, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,7 +21,7 @@ struct Shelf {
 
 #[derive(Debug, Clone, Copy)]
 struct AllocSlot {
-    generation: u32,
+    generation: u64,
     active: bool,
     shelf_id: u32,
     x: u32,
@@ -40,7 +40,7 @@ struct AllocSlot {
 ///   `free_bands` and coalesced with adjacent vertical free bands.
 #[derive(Debug, Clone)]
 pub struct BucketedShelfAllocator {
-    instance_id: u16,
+    tickets: TicketSource,
     size: Extent,
     free_bands: Vec<FreeBand>,
     shelves: Vec<Option<Shelf>>,
@@ -57,7 +57,7 @@ type NewShelfChoice = ((u32, u32), usize, u32, u32, u32, bool);
 impl BucketedShelfAllocator {
     pub fn new(size: Extent) -> Self {
         Self {
-            instance_id: next_allocator_instance_id(),
+            tickets: TicketSource::default(),
             size,
             free_bands: vec![FreeBand {
                 y: 0,
@@ -85,13 +85,9 @@ impl BucketedShelfAllocator {
         });
         self.shelves.clear();
         self.free_shelf_ids.clear();
-        // Bump generation on active slots so any outstanding tokens stay invalidated.
         self.free_slots.clear();
         for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.active {
-                slot.active = false;
-                slot.generation = bump_generation(slot.generation);
-            }
+            slot.active = false;
             self.free_slots.push(idx as u32);
         }
         self.allocated_area = 0;
@@ -99,6 +95,9 @@ impl BucketedShelfAllocator {
     }
 
     pub fn allocate(&mut self, req: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
+        if self.free_slots.is_empty() && self.slots.len() >= u32::MAX as usize {
+            return None;
+        }
         let rw = req.width();
         let rh = req.height();
         let page_w = self.size.width();
@@ -146,7 +145,8 @@ impl BucketedShelfAllocator {
         }
 
         if let Some((_, shelf_id, span_idx, pw, ph, rot)) = tight_hit {
-            return Some(self.commit_on_shelf(shelf_id, span_idx, pw, ph, rot));
+            let ticket = self.tickets.issue()?;
+            return Some(self.commit_on_shelf(shelf_id, span_idx, pw, ph, rot, ticket));
         }
 
         // Phase 2: Try carving a new quantized shelf from `free_bands` (prefer shorter orientation height).
@@ -170,6 +170,7 @@ impl BucketedShelfAllocator {
         }
 
         if let Some((_, band_idx, shelf_h, pw, ph, rot)) = new_shelf_choice {
+            let ticket = self.tickets.issue()?;
             let band = self.free_bands[band_idx];
             let shelf_y = band.y;
             if band.h == shelf_h {
@@ -192,12 +193,13 @@ impl BucketedShelfAllocator {
                 self.shelves.push(Some(shelf));
                 id
             };
-            return Some(self.commit_on_shelf(shelf_id, 0, pw, ph, rot));
+            return Some(self.commit_on_shelf(shelf_id, 0, pw, ph, rot, ticket));
         }
 
         // Phase 3: Fall back to a looser existing shelf if no vertical band remained.
         if let Some((_, shelf_id, span_idx, pw, ph, rot)) = loose_hit {
-            return Some(self.commit_on_shelf(shelf_id, span_idx, pw, ph, rot));
+            let ticket = self.tickets.issue()?;
+            return Some(self.commit_on_shelf(shelf_id, span_idx, pw, ph, rot, ticket));
         }
 
         None
@@ -210,6 +212,7 @@ impl BucketedShelfAllocator {
         pw: u32,
         ph: u32,
         rot: bool,
+        ticket: u64,
     ) -> DynamicAlloc {
         let shelf = self.shelves[shelf_id].as_mut().expect("active shelf");
         let (sx, sw) = shelf.free_spans[span_idx];
@@ -222,7 +225,7 @@ impl BucketedShelfAllocator {
         shelf.live_count += 1;
         let rect = Rect::new(sx, shelf.y, pw, ph);
 
-        let token = self.register_slot(shelf_id as u32, sx, pw, ph);
+        let token = self.register_slot(shelf_id as u32, sx, pw, ph, ticket);
         self.allocated_area += rect.area();
         self.live_count += 1;
 
@@ -237,33 +240,31 @@ impl BucketedShelfAllocator {
         }
     }
 
-    fn register_slot(&mut self, shelf_id: u32, x: u32, w: u32, h: u32) -> AllocToken {
+    fn register_slot(&mut self, shelf_id: u32, x: u32, w: u32, h: u32, ticket: u64) -> AllocToken {
         if let Some(slot_idx) = self.free_slots.pop() {
             let slot = &mut self.slots[slot_idx as usize];
             slot.active = true;
+            slot.generation = ticket;
             slot.shelf_id = shelf_id;
             slot.x = x;
             slot.w = w;
             slot.h = h;
-            AllocToken::pack(self.instance_id, slot_idx, slot.generation)
+            AllocToken::pack(slot_idx, ticket)
         } else {
             let slot_idx = self.slots.len() as u32;
             self.slots.push(AllocSlot {
-                generation: 1,
+                generation: ticket,
                 active: true,
                 shelf_id,
                 x,
                 w,
                 h,
             });
-            AllocToken::pack(self.instance_id, slot_idx, 1)
+            AllocToken::pack(slot_idx, ticket)
         }
     }
 
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
-        if token.instance() != self.instance_id {
-            return false;
-        }
         let slot_idx = token.slot() as usize;
         let Some(slot) = self.slots.get_mut(slot_idx) else {
             return false;
@@ -273,7 +274,6 @@ impl BucketedShelfAllocator {
         }
         let (shelf_id, x, w, h) = (slot.shelf_id as usize, slot.x, slot.w, slot.h);
         slot.active = false;
-        slot.generation = bump_generation(slot.generation);
         self.free_slots.push(slot_idx as u32);
         self.allocated_area -= w as u128 * h as u128;
         self.live_count -= 1;

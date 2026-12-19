@@ -11,57 +11,73 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::error::Result;
 use crate::geometry::{Extent, Orientation, Rect};
 
-static NEXT_INSTANCE_ID: AtomicU32 = AtomicU32::new(1);
+// Allocate ranges lazily so most allocation requests touch no global state.
+// Prefix exhaustion returns None instead of issuing a previously used ticket.
+static NEXT_RANGE: AtomicU32 = AtomicU32::new(1);
 
-#[inline]
-pub(crate) fn next_allocator_instance_id() -> u16 {
-    let raw = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-    let id = (raw as u16).wrapping_add(u16::from(raw as u16 == 0));
-    if id == 0 { 1 } else { id }
+#[derive(Debug, Default)]
+struct TicketSource {
+    next: u64,
 }
 
-#[inline]
-pub(crate) const fn bump_generation(g: u32) -> u32 {
-    let next = g.wrapping_add(1) & 0x00FF_FFFF;
-    if next == 0 { 1 } else { next }
+impl Clone for TicketSource {
+    fn clone(&self) -> Self {
+        // Live slots are part of the snapshot, future allocations must diverge.
+        Self::default()
+    }
 }
 
-/// Opaque generational token returned by dynamic 2D allocators.
-///
-/// Encodes the allocator instance identity, internal slot, and 24-bit generation so
-/// deallocation never guesses ownership from geometric coordinates, rejects cross-instance
-/// misuse, and safely returns `false` for stale tokens.
+impl TicketSource {
+    fn issue(&mut self) -> Option<u64> {
+        if self.next as u32 == 0 {
+            let mut range = NEXT_RANGE.load(Ordering::Relaxed);
+            loop {
+                match NEXT_RANGE.compare_exchange_weak(
+                    range,
+                    range.checked_add(1)?,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => range = observed,
+                }
+            }
+            self.next = u64::from(range) << 32;
+        }
+        let ticket = self.next;
+        self.next += 1;
+        Some(ticket)
+    }
+}
+
+/// Identity for one dynamic allocation. A clone inherits all live allocations
+/// and their tokens. Allocations issued after cloning have independent identities.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AllocToken(pub(crate) u64);
+pub struct AllocToken {
+    slot: u32,
+    generation: u64,
+}
 
 impl AllocToken {
     #[inline]
-    pub(crate) const fn pack(instance: u16, slot: u32, generation: u32) -> Self {
-        let s = (slot & 0x00FF_FFFF) as u64;
-        let g = (generation & 0x00FF_FFFF) as u64;
-        let inst = instance as u64;
-        Self((inst << 48) | (g << 24) | s)
+    const fn pack(slot: u32, generation: u64) -> Self {
+        Self { slot, generation }
     }
 
     #[inline]
-    pub(crate) const fn slot(self) -> u32 {
-        (self.0 & 0x00FF_FFFF) as u32
+    const fn slot(self) -> u32 {
+        self.slot
     }
 
     #[inline]
-    pub(crate) const fn generation(self) -> u32 {
-        ((self.0 >> 24) & 0x00FF_FFFF) as u32
+    const fn generation(self) -> u64 {
+        self.generation
     }
 
+    /// Process-local representation. Never persist it across runs.
     #[inline]
-    pub(crate) const fn instance(self) -> u16 {
-        (self.0 >> 48) as u16
-    }
-
-    /// Raw opaque representation for serialization or FFI storage.
-    #[inline]
-    pub const fn to_raw(self) -> u64 {
-        self.0
+    pub const fn to_raw(self) -> u128 {
+        ((self.generation as u128) << 32) | self.slot as u128
     }
 }
 

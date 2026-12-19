@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 use tex_packer_pipeline::{
-    BuildReport, BuildRequest, DecodedAssetSet, ProjectManifest, execute_build,
+    AdvisorReport, BuildReport, BuildRequest, DecodedAssetSet, ProjectManifest,
+    advise_decoded_assets, execute_build,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,6 +18,7 @@ pub struct JobOutcome {
     pub revision: u64,
     pub kind: JobKind,
     pub result: Result<BuildReport, String>,
+    pub advisor: Option<AdvisorReport>,
 }
 
 /// Manages background packing/export workers with monotonic revision gating,
@@ -68,6 +70,7 @@ impl JobManager {
         manifest: ProjectManifest,
         base_dir: PathBuf,
         preloaded_assets: Option<Arc<DecodedAssetSet>>,
+        compute_advisor: bool,
     ) {
         self.cancel_all();
         let revision = self.latest_revision;
@@ -89,10 +92,17 @@ impl JobManager {
             })
             .map_err(|e| e.to_string());
 
+            let advisor = if compute_advisor && let Ok(ref report) = res {
+                Some(advise_decoded_assets(&report.assets, &manifest, &base_dir))
+            } else {
+                None
+            };
+
             let _ = tx.send(JobOutcome {
                 revision,
                 kind,
                 result: res,
+                advisor,
             });
             repaint_ctx.request_repaint();
         });

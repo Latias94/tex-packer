@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{AllocToken, DynamicAlloc, DynamicStats, bump_generation, next_allocator_instance_id};
+use super::{AllocToken, DynamicAlloc, DynamicStats, TicketSource};
 use crate::geometry::{Extent, Orientation, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +19,7 @@ struct TreeNode {
     left: Option<u32>,
     right: Option<u32>,
     state: NodeState,
-    generation: u32,
+    generation: u64,
     /// Position inside `free_leaves` when `state == NodeState::Free`, enabling O(1) swap-remove.
     free_list_pos: u32,
 }
@@ -31,7 +31,7 @@ struct TreeNode {
 /// free sibling pairs in `O(tree_depth)` without any global `O(F²)` or `O(F³)` scanning.
 #[derive(Debug, Clone)]
 pub struct SplitTreeGuillotineAllocator {
-    instance_id: u16,
+    tickets: TicketSource,
     size: Extent,
     nodes: Vec<TreeNode>,
     free_leaves: Vec<u32>,
@@ -56,7 +56,7 @@ impl SplitTreeGuillotineAllocator {
             free_list_pos: 0,
         };
         Self {
-            instance_id: next_allocator_instance_id(),
+            tickets: TicketSource::default(),
             size,
             nodes: vec![root],
             free_leaves: vec![0],
@@ -73,11 +73,9 @@ impl SplitTreeGuillotineAllocator {
     }
 
     pub fn clear(&mut self) {
-        // Bump generations on existing slots so stale tokens remain invalid.
         self.free_leaves.clear();
         self.recycled_nodes.clear();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
-            node.generation = bump_generation(node.generation);
             if idx == 0 {
                 node.rect = Rect::from_extent(0, 0, self.size);
                 node.parent = None;
@@ -100,6 +98,10 @@ impl SplitTreeGuillotineAllocator {
     }
 
     pub fn allocate(&mut self, req: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
+        // A two-axis split creates at most four new nodes.
+        if self.nodes.len() > u32::MAX as usize - 4 {
+            return None;
+        }
         let rw = req.width();
         let rh = req.height();
         let req_area = req.area();
@@ -130,6 +132,7 @@ impl SplitTreeGuillotineAllocator {
         }
 
         let (_, chosen_id, pw, ph, rot) = best?;
+        let ticket = self.tickets.issue()?;
         self.remove_from_free_list(chosen_id);
 
         let fr = self.nodes[chosen_id as usize].rect;
@@ -236,8 +239,9 @@ impl SplitTreeGuillotineAllocator {
             }
         };
 
-        let occ_node = &self.nodes[occupied_id as usize];
-        let token = AllocToken::pack(self.instance_id, occupied_id, occ_node.generation);
+        let occ_node = &mut self.nodes[occupied_id as usize];
+        occ_node.generation = ticket;
+        let token = AllocToken::pack(occupied_id, ticket);
         let rect = occ_node.rect;
         self.allocated_area += req_area;
         self.free_area -= req_area;
@@ -255,9 +259,6 @@ impl SplitTreeGuillotineAllocator {
     }
 
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
-        if token.instance() != self.instance_id {
-            return false;
-        }
         let node_id = token.slot();
         let Some(node) = self.nodes.get_mut(node_id as usize) else {
             return false;
@@ -267,7 +268,6 @@ impl SplitTreeGuillotineAllocator {
         }
         let area = node.rect.area();
         node.state = NodeState::Free;
-        node.generation = bump_generation(node.generation);
         self.allocated_area -= area;
         self.free_area += area;
         self.live_count -= 1;
@@ -342,7 +342,6 @@ impl SplitTreeGuillotineAllocator {
         node.left = None;
         node.right = None;
         node.state = NodeState::Recycled;
-        node.generation = node.generation.wrapping_add(1);
         node.free_list_pos = u32::MAX;
         self.recycled_nodes.push(id);
     }

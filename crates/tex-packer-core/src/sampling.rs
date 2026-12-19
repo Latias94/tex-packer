@@ -379,8 +379,28 @@ pub fn downsample_mip(
     alpha_mode: AlphaMode,
     max_bytes: usize,
 ) -> Result<PixelBuffer> {
-    let dst_w = (src.width() / 2).max(1);
-    let dst_h = (src.height() / 2).max(1);
+    downsample_sprite_mip(src, semantic, alpha_mode, max_bytes, false)
+}
+
+// A clamped sub-image occupies a fractional footprint on the page. Keep its
+// last partial 2x2 cell and normalize the contributing samples in that cell.
+// Standalone images retain the original floor-size, full-area resampling.
+pub(crate) fn downsample_sprite_mip(
+    src: PixelView<'_>,
+    semantic: ChannelSemantic,
+    alpha_mode: AlphaMode,
+    max_bytes: usize,
+    clamp_to_grid: bool,
+) -> Result<PixelBuffer> {
+    let size = |v: u32| {
+        if clamp_to_grid {
+            v.div_ceil(2)
+        } else {
+            (v / 2).max(1)
+        }
+    };
+    let dst_w = size(src.width());
+    let dst_h = size(src.height());
     let dst_size = Extent::new(dst_w, dst_h)?;
     let mut dst =
         PixelBuffer::new_zeroed(dst_size, src.format(), semantic.color_space(), max_bytes)?;
@@ -388,8 +408,16 @@ pub fn downsample_mip(
     let sw = src.width();
     let sh = src.height();
     let src_fmt = src.format();
-    let scale_x = sw as f32 / dst_w as f32;
-    let scale_y = sh as f32 / dst_h as f32;
+    let scale_x = if clamp_to_grid {
+        2.0
+    } else {
+        sw as f32 / dst_w as f32
+    };
+    let scale_y = if clamp_to_grid {
+        2.0
+    } else {
+        sh as f32 / dst_h as f32
+    };
 
     for dy in 0..dst_h {
         let y0 = dy as f32 * scale_y;

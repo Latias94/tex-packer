@@ -33,7 +33,9 @@ impl SplitMix64 {
         if upper <= 1 {
             0
         } else {
-            (self.next_u64() as usize) % upper
+            // Compute modulo in u64 before narrowing so 32-bit (wasm32) and 64-bit targets
+            // produce bit-identical sequences for the same seed.
+            (self.next_u64() % (upper as u64)) as usize
         }
     }
 }
@@ -63,22 +65,16 @@ pub(crate) fn decode_sequence_multipage(
         }
         let active = &remaining[start_offset..];
 
-        // O(1) exclusive-page fast path: if item 0 leaves less than `min_item_side` on both axes,
-        // no second item can fit alongside it.
+        // Keep the full-page case linear even when rotations are allowed.
         let first_idx = active[0];
-        let first_item = &items[first_idx];
-        let exclusive_upright = first_item.rw <= gw
-            && first_item.rh <= gh
-            && (gw - first_item.rw) < min_item_side
-            && (gh - first_item.rh) < min_item_side;
-        if exclusive_upright {
+        if let Some((pw, ph, rot)) = items[first_idx].exclusive_size(gw, gh, min_item_side) {
             pages.push(vec![RawPlacement {
                 work_idx: first_idx,
                 gx: 0,
                 gy: 0,
-                gw: first_item.rw,
-                gh: first_item.rh,
-                rotated: false,
+                gw: pw,
+                gh: ph,
+                rotated: rot,
             }]);
             start_offset += 1;
             continue;

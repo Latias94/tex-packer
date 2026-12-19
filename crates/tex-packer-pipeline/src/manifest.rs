@@ -291,6 +291,11 @@ impl ProjectManifest {
         let mut names = HashSet::new();
         let mut suffixes = HashSet::new();
         for (idx, ch) in self.channels.iter().enumerate() {
+            if ch.name.contains(['/', '\\']) || ch.name.contains("..") {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!("channel '{}' requires a simple output name", ch.name),
+                });
+            }
             if ch.name.trim().is_empty() {
                 return Err(PipelineError::InvalidManifest {
                     reason: "channel name must not be empty".into(),
@@ -468,7 +473,7 @@ impl ProjectManifest {
     /// Computes a deterministic BLAKE3 hash of every layout & rendering option (excluding source paths / output dir).
     pub fn layout_options_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tex-packer-layout-opts-v1\0");
+        hasher.update(b"tex-packer-layout-opts-v2\0");
         if let Ok(json) = serde_json::to_vec(&(&self.atlas, &self.channels, &self.sampling)) {
             hasher.update(&json);
         }

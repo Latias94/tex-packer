@@ -11,7 +11,7 @@ use tex_packer_core::document::{
 use tex_packer_core::{Atlas, RenderedPage};
 
 use crate::cache::{
-    BuildCache, BuildCacheState, bytes_blake3_hex, compute_page_render_hash, hex_encode,
+    BuildCache, BuildCacheState, PageHashIndex, bytes_blake3_hex, hex_encode,
     publish_files_transactionally,
 };
 use crate::diff::AtlasDiff;
@@ -64,6 +64,15 @@ pub struct BuildReport {
 /// - Publishes all textures and metadata transactionally with rollback backups; cleans stale artifacts ONLY
 ///   for the same canonical output directory + atlas name when on-disk hashes match what we previously published.
 pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
+    execute_build_with_manifest(req, None)
+}
+
+/// Plans an optional project file relative to the request base. Shares preflight
+/// and rollback with atlas outputs. The project file is never stale-cleaned.
+pub fn execute_build_with_manifest(
+    req: BuildRequest<'_>,
+    save_manifest: Option<&Path>,
+) -> Result<BuildReport> {
     let started = Instant::now();
     req.manifest.validate()?;
     check_cancelled(req.cancel)?;
@@ -78,7 +87,9 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
         .cache_dir
         .as_ref()
         .map(|d| BuildCache::new(resolve_path(req.base_dir, d)));
-    let prev_state = cache.as_ref().and_then(BuildCache::load_state);
+    let prev_state = cache
+        .as_ref()
+        .and_then(|c| c.load_state_scoped(&output_dir_key, &req.manifest.atlas.name));
     let prev_atlas = prev_state
         .as_ref()
         .and_then(|s| Atlas::from_json(&s.atlas_json).ok());
@@ -112,6 +123,7 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
         let can_reuse_exact_layout = state.layout_options_hash == layout_opts_hex
             && state.input_fingerprint == input_fp_hex
             && prev.sprite_infos().len() == sprite_inputs.len()
+            && prev.meta().version == env!("CARGO_PKG_VERSION")
             // Reproducible builds MUST NEVER reuse a layout produced by an earlier Incremental build!
             && (req.manifest.build.mode == BuildMode::Incremental
                 || state.build_mode == BuildMode::Reproducible);
@@ -204,13 +216,32 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
             planned_rel_files.push(metadata_filename(&req.manifest.atlas.name, meta_fmt));
         }
     }
-    let planned_files: Vec<PathBuf> = planned_rel_files
+    let mut planned_files: Vec<PathBuf> = planned_rel_files
         .iter()
         .map(|rel| output_dir.join(rel))
         .collect();
 
     // 5. P0 Safety Guard: Refuse if ANY planned output path collides with ANY discovered input image!
-    check_no_input_overwrite(&planned_files, &assets)?;
+    let extra = if let Some(path) = save_manifest {
+        let path = resolve_path(req.base_dir, path);
+        let dir = path.parent().unwrap_or(req.base_dir);
+        let bytes = req
+            .manifest
+            .rebase_paths(req.base_dir, dir)
+            .to_toml_pretty()?
+            .into_bytes();
+        planned_files.push(path.clone());
+        Some((path, bytes))
+    } else {
+        None
+    };
+    let mut all_targets = planned_files.clone();
+    if let Some(c) = &cache {
+        all_targets.push(c.state_path_for(&output_dir_key, &req.manifest.atlas.name));
+    }
+    let protected = check_no_input_overwrite(&all_targets, &assets)?;
+
+    let plan = prepared.bind(&atlas)?;
 
     // 6. Dry-run fast path: render pages ONLY if GUI explicitly requested preview buffers, ZERO disk writes!
     if req.dry_run {
@@ -219,7 +250,7 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
             for page in atlas.pages() {
                 for ch_idx in 0..atlas.channels().len() {
                     check_cancelled(req.cancel)?;
-                    pages_out.push(prepared.render_page(&atlas, page.index, ch_idx)?);
+                    pages_out.push(plan.render_page(page.index, ch_idx)?);
                 }
             }
             pages_out
@@ -264,12 +295,15 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
         )>,
     }
 
+    let hash_index = cache.as_ref().map(|_| PageHashIndex::new(&atlas, &assets));
     let page_results: Vec<Result<PageArtifacts>> = tasks
         .par_iter()
         .map(|&(p_idx, ch_idx)| {
             check_cancelled(req.cancel)?;
-            let render_hash =
-                compute_page_render_hash(&atlas, &assets, req.manifest, p_idx, ch_idx);
+            let render_hash = hash_index
+                .as_ref()
+                .map(|index| index.compute(req.manifest, p_idx, ch_idx))
+                .unwrap_or_default();
             let ch_name = &atlas.channels()[ch_idx].name;
 
             if !req.retain_rendered_pages
@@ -305,7 +339,7 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
                 }
             }
 
-            let rendered = prepared.render_page(&atlas, p_idx, ch_idx)?;
+            let rendered = plan.render_page(p_idx, ch_idx)?;
             check_cancelled(req.cancel)?;
             let encoded = encode_rendered_page(
                 &rendered,
@@ -356,7 +390,7 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
     let mut rendered_pages = Vec::new();
     let mut reused_pages = 0usize;
     let mut reencoded_pages = 0usize;
-    let mut blobs_to_cache: Vec<(String, String, Vec<u8>)> = Vec::new();
+    let mut blobs_to_cache: Vec<(String, String, usize)> = Vec::new();
 
     for art in artifacts {
         if art.reused {
@@ -368,8 +402,8 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
             rendered_pages.push(rp);
         }
         for (rel, suf, tex) in art.files {
-            if !art.reused {
-                blobs_to_cache.push((art.render_hash.clone(), suf, tex.bytes.clone()));
+            if cache.is_some() && !art.reused {
+                blobs_to_cache.push((art.render_hash.clone(), suf, batch_to_publish.len()));
             }
             published_hashes.insert(rel.clone(), bytes_blake3_hex(&tex.bytes));
             batch_to_publish.push((output_dir.join(&rel), tex.bytes));
@@ -426,8 +460,16 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
         path: output_dir.clone(),
         source,
     })?;
+    if let Some((path, bytes)) = extra {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|source| PipelineError::Io {
+                path: parent.into(),
+                source,
+            })?;
+        }
+        batch_to_publish.push((path, bytes));
+    }
     publish_files_transactionally(&batch_to_publish)?;
-    let written_files: Vec<PathBuf> = batch_to_publish.into_iter().map(|(p, _)| p).collect();
 
     // 10. Clean stale outputs ONLY when previous publish targeted the EXACT SAME canonical output_dir
     //     and atlas_name AND the on-disk file hash still matches what we previously wrote!
@@ -440,6 +482,9 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
         for (old_rel, old_hash) in &prev.published_files {
             if !published_hashes.contains_key(old_rel) {
                 let old_path = output_dir.join(old_rel);
+                if protected.contains(&normalize_path_key(&old_path)) {
+                    continue;
+                }
                 if let Ok(existing_bytes) = std::fs::read(&old_path)
                     && bytes_blake3_hex(&existing_bytes) == *old_hash
                     && std::fs::remove_file(&old_path).is_ok()
@@ -452,8 +497,8 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
 
     // 11. Persist page blobs and updated build cache state AFTER output commit succeeds.
     if let Some(c) = &cache {
-        for (render_hash, suf, bytes) in blobs_to_cache {
-            c.store_page_blob(&render_hash, &suf, ext, &bytes)?;
+        for (render_hash, suf, idx) in blobs_to_cache {
+            c.store_page_blob(&render_hash, &suf, ext, &batch_to_publish[idx].1)?;
         }
         let sprite_hashes: BTreeMap<String, String> = assets
             .sprites
@@ -473,6 +518,7 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
         })?;
     }
 
+    let written_files: Vec<PathBuf> = batch_to_publish.into_iter().map(|(p, _)| p).collect();
     Ok(BuildReport {
         atlas,
         assets,
@@ -490,7 +536,10 @@ pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
     })
 }
 
-fn check_no_input_overwrite(planned_files: &[PathBuf], assets: &DecodedAssetSet) -> Result<()> {
+fn check_no_input_overwrite(
+    planned_files: &[PathBuf],
+    assets: &DecodedAssetSet,
+) -> Result<HashSet<String>> {
     let mut input_map: HashMap<String, &PathBuf> = HashMap::new();
     for sprite in &assets.sprites {
         input_map.insert(
@@ -501,8 +550,15 @@ fn check_no_input_overwrite(planned_files: &[PathBuf], assets: &DecodedAssetSet)
             input_map.insert(normalize_path_key(p), p);
         }
     }
+    let mut protected = HashSet::new();
     for out_path in planned_files {
+        crate::cache::check_target_type(out_path)?;
         let key = normalize_path_key(out_path);
+        if !protected.insert(key.clone()) {
+            return Err(PipelineError::InvalidManifest {
+                reason: format!("duplicate output '{}'", out_path.display()),
+            });
+        }
         if let Some(in_path) = input_map.get(&key) {
             return Err(PipelineError::OutputOverwritesInput {
                 output: out_path.clone(),
@@ -510,7 +566,8 @@ fn check_no_input_overwrite(planned_files: &[PathBuf], assets: &DecodedAssetSet)
             });
         }
     }
-    Ok(())
+    protected.extend(input_map.into_keys());
+    Ok(protected)
 }
 
 fn validate_rendered_buffer_limits(atlas: &Atlas, max_buffer_bytes: usize) -> Result<()> {

@@ -6,6 +6,21 @@
 //! and handle-preserving compaction/defragmentation.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+fn allocate_atlas_id() -> Result<u32> {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let mut id = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = id.checked_add(1).ok_or_else(|| TexPackerError::Runtime {
+            reason: "runtime atlas ID space exhausted".into(),
+        })?;
+        match NEXT.compare_exchange_weak(id, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Ok(id),
+            Err(observed) => id = observed,
+        }
+    }
+}
 
 use tex_packer_layout::{
     AllocToken, DynamicAllocator, DynamicAllocatorKind, Extent, LayoutItem, LayoutOptions,
@@ -23,6 +38,8 @@ use crate::sampling::GutterMode;
 /// [`RuntimeAtlas::compact`] relocations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Handle {
+    // Process-local, scoped to this copy of the library. Never persist a handle.
+    owner: u32,
     pub slot: u32,
     pub generation: u32,
 }
@@ -155,6 +172,7 @@ struct RetiredPage {
 
 /// Generational-handle dynamic GPU texture atlas with command-stream updates and compaction.
 pub struct RuntimeAtlas {
+    owner: u32,
     options: RuntimeAtlasOptions,
     origin_offset: u32,
     content_offset: u32,
@@ -218,6 +236,7 @@ impl RuntimeAtlas {
         let _ = DynamicAllocator::new(options.allocator, usable_grid)?;
 
         Ok(Self {
+            owner: allocate_atlas_id()?,
             options,
             origin_offset,
             content_offset,
@@ -265,6 +284,9 @@ impl RuntimeAtlas {
     /// O(1), zero-allocation lookup of a live entry by generational handle.
     #[inline]
     pub fn resolve(&self, handle: Handle) -> Option<LiveRegion> {
+        if handle.owner != self.owner {
+            return None;
+        }
         let entry = self.entries.get(handle.slot as usize)?;
         if !entry.active || entry.generation != handle.generation {
             return None;
@@ -341,6 +363,8 @@ impl RuntimeAtlas {
 
     /// Repacks all live entries tightly into fresh clean pages, emitting GPU `CreatePage` ->
     /// `Copy` -> `DestroyPage` commands while keeping every existing [`Handle`] valid!
+    ///
+    /// Returns zero without changing the atlas if the proposed layout needs more live pages.
     ///
     /// Guarantees:
     /// - Atomic rollback: builds compacted pages, entry updates, and command streams in temporary
@@ -541,6 +565,10 @@ impl RuntimeAtlas {
             });
         }
 
+        // The dynamic allocator may need more pages than the offline plan predicted.
+        if new_pages.len() > self.pages.len() {
+            return Ok(0);
+        }
         // All allocations & copies succeeded — commit atomically!
         let relocated = staged_relocations.len();
         for rel in staged_relocations {
@@ -623,6 +651,11 @@ impl RuntimeAtlas {
         key: Option<Box<str>>,
         pixels: Option<PixelView<'_>>,
     ) -> Result<Handle> {
+        if self.free_entries.is_empty() && u32::try_from(self.entries.len()).is_err() {
+            return Err(TexPackerError::Runtime {
+                reason: "runtime atlas slot space exhausted".into(),
+            });
+        }
         let allow_rot = matches!(self.options.rotation, RotationPolicy::Allowed);
         let req_grid = self.reserve_grid(content_size)?;
 
@@ -804,6 +837,7 @@ impl RuntimeAtlas {
             slot.orientation = dyn_alloc.orientation;
             slot.key = key.clone();
             Handle {
+                owner: self.owner,
                 slot: slot_idx,
                 generation: slot.generation,
             }
@@ -820,6 +854,7 @@ impl RuntimeAtlas {
                 key: key.clone(),
             });
             Handle {
+                owner: self.owner,
                 slot: slot_idx,
                 generation: 1,
             }
@@ -833,6 +868,9 @@ impl RuntimeAtlas {
     }
 
     fn evict_with_fence(&mut self, handle: Handle, release_fence: Option<u64>) -> bool {
+        if handle.owner != self.owner {
+            return false;
+        }
         let Some(slot) = self.entries.get_mut(handle.slot as usize) else {
             return false;
         };
@@ -842,8 +880,11 @@ impl RuntimeAtlas {
         let (page, token, allocation, key) =
             (slot.page, slot.token, slot.allocation, slot.key.take());
         slot.active = false;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free_entries.push(handle.slot);
+        // Retire a slot permanently rather than reissue its first generation.
+        if let Some(next) = slot.generation.checked_add(1) {
+            slot.generation = next;
+            self.free_entries.push(handle.slot);
+        }
         self.live_count -= 1;
 
         if let Some(k) = key {

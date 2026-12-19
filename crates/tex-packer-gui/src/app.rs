@@ -5,9 +5,7 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions, TextureWrapMode, Vec2};
 use tex_packer_core::{Atlas, RenderedPage};
-use tex_packer_pipeline::{
-    AdvisorReport, AtlasPreset, DecodedAssetSet, ProjectManifest, advise_decoded_assets,
-};
+use tex_packer_pipeline::{AdvisorReport, AtlasPreset, DecodedAssetSet, ProjectManifest};
 
 use crate::ui;
 use crate::worker::{JobKind, JobManager};
@@ -316,12 +314,14 @@ impl TexPackerApp {
             JobKind::Preview => "Packing preview...".into(),
             JobKind::Export => format!("Exporting to {}...", self.manifest.output.dir.display()),
         };
+        let compute_advisor = self.advisor_report.is_none();
         self.jobs.spawn(
             ctx,
             kind,
             self.manifest.clone(),
             self.base_dir.clone(),
             preloaded,
+            compute_advisor,
         );
     }
 
@@ -376,12 +376,8 @@ impl TexPackerApp {
             match outcome.result {
                 Ok(report) => {
                     self.assets = Some(report.assets.clone());
-                    if self.advisor_report.is_none() {
-                        self.advisor_report = Some(advise_decoded_assets(
-                            &report.assets,
-                            &self.manifest,
-                            &self.base_dir,
-                        ));
+                    if let Some(adv) = outcome.advisor {
+                        self.advisor_report = Some(adv);
                     }
                     self.last_elapsed_ms = Some(report.elapsed_ms);
                     self.rendered_pages = report.rendered_pages;

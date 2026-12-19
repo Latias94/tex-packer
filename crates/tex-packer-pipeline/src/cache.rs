@@ -9,7 +9,19 @@ use crate::error::{PipelineError, Result};
 use crate::manifest::{BuildMode, ProjectManifest};
 
 const CACHE_VERSION: u32 = 2;
-const CACHE_STATE_FILE: &str = "state-v2.json";
+const LEGACY_CACHE_STATE_FILE: &str = "state-v2.json";
+
+/// Computes a deterministic 16-hex scope tag isolating cache state per `(output_dir_key, atlas_name)`
+/// so independent projects sharing a single `cache_dir` never evict each other's state.
+pub(crate) fn state_scope_filename(output_dir_key: &str, atlas_name: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"tex-packer-state-scope-v2\0");
+    hasher.update(output_dir_key.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(atlas_name.as_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("state-v2-{}.json", &hex[..16])
+}
 
 /// Persistent BLAKE3 build cache stored in `build.cache_dir`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,9 +54,34 @@ impl BuildCache {
         &self.dir
     }
 
-    /// Loads previous cache state if present and valid; ignores corrupt/incompatible cache files cleanly.
+    /// Returns the scoped state path for a specific `(output_dir_key, atlas_name)` build target.
+    pub fn state_path_for(&self, output_dir_key: &str, atlas_name: &str) -> PathBuf {
+        self.dir
+            .join(state_scope_filename(output_dir_key, atlas_name))
+    }
+
+    /// Loads previous cache state for a specific `(output_dir_key, atlas_name)` if present and valid.
+    /// Ignores corrupt or incompatible cache files cleanly.
+    pub fn load_state_scoped(
+        &self,
+        output_dir_key: &str,
+        atlas_name: &str,
+    ) -> Option<BuildCacheState> {
+        let path = self.state_path_for(output_dir_key, atlas_name);
+        let state = Self::read_state_file(&path)?;
+        if state.output_dir_key == output_dir_key && state.atlas_name == atlas_name {
+            Some(state)
+        } else {
+            None
+        }
+    }
+
+    /// Loads legacy unscoped cache state if present and valid.
     pub fn load_state(&self) -> Option<BuildCacheState> {
-        let path = self.dir.join(CACHE_STATE_FILE);
+        Self::read_state_file(&self.dir.join(LEGACY_CACHE_STATE_FILE))
+    }
+
+    fn read_state_file(path: &Path) -> Option<BuildCacheState> {
         let text = std::fs::read_to_string(path).ok()?;
         let state: BuildCacheState = serde_json::from_str(&text).ok()?;
         if state.version != CACHE_VERSION {
@@ -61,7 +98,14 @@ impl BuildCache {
         ext: &str,
     ) -> Option<Vec<u8>> {
         let path = self.blob_path(render_hash_hex, suffix, ext);
-        std::fs::read(path).ok()
+        // The path identifies a render recipe. Check encoded bytes independently.
+        let mut data = std::fs::read(path).ok()?;
+        let n = data.len().checked_sub(32)?;
+        if n == 0 || blake3::hash(&data[..n]).as_bytes() != &data[n..] {
+            return None;
+        }
+        data.truncate(n);
+        Some(data)
     }
 
     /// Writes a cached encoded texture blob atomically.
@@ -78,16 +122,19 @@ impl BuildCache {
             source,
         })?;
         let target = self.blob_path(render_hash_hex, suffix, ext);
-        write_atomic(&target, bytes)
+        let mut data = Vec::with_capacity(bytes.len() + 32);
+        data.extend_from_slice(bytes);
+        data.extend_from_slice(blake3::hash(bytes).as_bytes());
+        publish_files_transactionally(&[(target, data)])
     }
 
-    /// Saves the updated build cache state atomically.
+    /// Saves the updated build cache state atomically under its `(output_dir_key, atlas_name)` scope.
     pub fn save_state(&self, state: &BuildCacheState) -> Result<()> {
         std::fs::create_dir_all(&self.dir).map_err(|source| PipelineError::Io {
             path: self.dir.clone(),
             source,
         })?;
-        let target = self.dir.join(CACHE_STATE_FILE);
+        let target = self.state_path_for(&state.output_dir_key, &state.atlas_name);
         let bytes = serde_json::to_vec_pretty(state)?;
         write_atomic(&target, &bytes)
     }
@@ -110,70 +157,96 @@ pub fn compute_page_render_hash(
     page_index: u32,
     channel_index: usize,
 ) -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"tex-packer-page-render-v2\0");
-    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
-    hasher.update(&[0u8]);
+    PageHashIndex::new(atlas, assets).compute(manifest, page_index, channel_index)
+}
 
-    let page = &atlas.pages()[page_index as usize];
-    let ch = &atlas.channels()[channel_index];
-    hasher.update(&page.size.width().to_le_bytes());
-    hasher.update(&page.size.height().to_le_bytes());
-    if let Ok(json) = serde_json::to_vec(&(
-        ch,
-        atlas.meta(),
-        manifest.atlas.trim,
-        manifest.atlas.trim_threshold,
-        manifest.atlas.empty_sprite,
-        &manifest.sampling,
-        &manifest.output.texture,
-        &manifest.output.png_compression,
-    )) {
-        hasher.update(&json);
-    }
+/// Pre-index the logical input and its representative physical region once per build.
+pub(crate) struct PageHashIndex<'a> {
+    atlas: &'a Atlas,
+    region_canonical: HashMap<u32, (&'a tex_packer_core::SpriteInfo, [u8; 32])>,
+}
 
-    // Lookup decoded assets strictly by sprite key (never by positional index, since `EmptySpritePolicy::Skip`
-    // can omit sprites between `assets.sprites` and `atlas.sprite_infos()`!).
-    let asset_by_key: HashMap<&str, &DecodedSprite> =
-        assets.sprites.iter().map(|s| (s.key.as_str(), s)).collect();
+impl<'a> PageHashIndex<'a> {
+    pub(crate) fn new(atlas: &'a Atlas, assets: &DecodedAssetSet) -> Self {
+        // Lookup decoded assets strictly by sprite key (never by positional index, since `EmptySpritePolicy::Skip`
+        // can omit sprites between `assets.sprites` and `atlas.sprite_infos()`!).
+        let asset_by_key: HashMap<&str, &DecodedSprite> =
+            assets.sprites.iter().map(|s| (s.key.as_str(), s)).collect();
 
-    let mut region_canonical: HashMap<u32, (&tex_packer_core::SpriteInfo, [u8; 32])> =
-        HashMap::new();
-    for info in atlas.sprite_infos() {
-        region_canonical
-            .entry(info.region_index)
-            .or_insert_with(|| {
-                let h = asset_by_key
-                    .get(info.key())
-                    .map(|s| s.content_hash)
-                    .unwrap_or([0u8; 32]);
-                (info, h)
-            });
-    }
+        let mut region_canonical: HashMap<u32, (&tex_packer_core::SpriteInfo, [u8; 32])> =
+            HashMap::new();
+        for info in atlas.sprite_infos() {
+            region_canonical
+                .entry(info.region_index)
+                .or_insert_with(|| {
+                    let h = asset_by_key
+                        .get(info.key())
+                        .map(|s| s.content_hash)
+                        .unwrap_or([0u8; 32]);
+                    (info, h)
+                });
+        }
 
-    for r_idx in page.region_range() {
-        let reg = atlas.regions()[r_idx];
-        hasher.update(&reg.content.x.to_le_bytes());
-        hasher.update(&reg.content.y.to_le_bytes());
-        hasher.update(&reg.content.w.to_le_bytes());
-        hasher.update(&reg.content.h.to_le_bytes());
-        hasher.update(&reg.allocation.x.to_le_bytes());
-        hasher.update(&reg.allocation.y.to_le_bytes());
-        hasher.update(&reg.allocation.w.to_le_bytes());
-        hasher.update(&reg.allocation.h.to_le_bytes());
-        hasher.update(&[reg.orientation as u8]);
-        if let Some((info, chash)) = region_canonical.get(&(r_idx as u32)) {
-            hasher.update(&info.source.original.width().to_le_bytes());
-            hasher.update(&info.source.original.height().to_le_bytes());
-            hasher.update(&info.source.crop.x.to_le_bytes());
-            hasher.update(&info.source.crop.y.to_le_bytes());
-            hasher.update(&info.source.crop.w.to_le_bytes());
-            hasher.update(&info.source.crop.h.to_le_bytes());
-            hasher.update(chash);
+        Self {
+            atlas,
+            region_canonical,
         }
     }
 
-    hasher.finalize().to_hex().to_string()
+    pub(crate) fn compute(
+        &self,
+        manifest: &ProjectManifest,
+        page_index: u32,
+        channel_index: usize,
+    ) -> String {
+        let atlas = self.atlas;
+        let region_canonical = &self.region_canonical;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tex-packer-page-render-v3\0");
+        hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+        hasher.update(&[0u8]);
+
+        let page = &atlas.pages()[page_index as usize];
+        let ch = &atlas.channels()[channel_index];
+        hasher.update(&page.size.width().to_le_bytes());
+        hasher.update(&page.size.height().to_le_bytes());
+        if let Ok(json) = serde_json::to_vec(&(
+            ch,
+            atlas.meta(),
+            manifest.atlas.trim,
+            manifest.atlas.trim_threshold,
+            manifest.atlas.empty_sprite,
+            &manifest.sampling,
+            &manifest.output.texture,
+            &manifest.output.png_compression,
+        )) {
+            hasher.update(&json);
+        }
+
+        for r_idx in page.region_range() {
+            let reg = atlas.regions()[r_idx];
+            hasher.update(&reg.content.x.to_le_bytes());
+            hasher.update(&reg.content.y.to_le_bytes());
+            hasher.update(&reg.content.w.to_le_bytes());
+            hasher.update(&reg.content.h.to_le_bytes());
+            hasher.update(&reg.allocation.x.to_le_bytes());
+            hasher.update(&reg.allocation.y.to_le_bytes());
+            hasher.update(&reg.allocation.w.to_le_bytes());
+            hasher.update(&reg.allocation.h.to_le_bytes());
+            hasher.update(&[reg.orientation as u8]);
+            if let Some((info, chash)) = region_canonical.get(&(r_idx as u32)) {
+                hasher.update(&info.source.original.width().to_le_bytes());
+                hasher.update(&info.source.original.height().to_le_bytes());
+                hasher.update(&info.source.crop.x.to_le_bytes());
+                hasher.update(&info.source.crop.y.to_le_bytes());
+                hasher.update(&info.source.crop.w.to_le_bytes());
+                hasher.update(&info.source.crop.h.to_le_bytes());
+                hasher.update(chash);
+            }
+        }
+
+        hasher.finalize().to_hex().to_string()
+    }
 }
 
 pub fn hex_encode(bytes: &[u8; 32]) -> String {
@@ -184,12 +257,32 @@ pub fn bytes_blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+pub(crate) fn check_target_type(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Ok(()),
+        Ok(_) => Err(PipelineError::InvalidManifest {
+            reason: format!(
+                "output '{}' exists and is not a regular file",
+                path.display()
+            ),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(PipelineError::Io {
+            path: path.into(),
+            source,
+        }),
+    }
+}
+
 /// Publishes a batch of `(target_path, bytes)` files transactionally:
 /// 1. Stages EVERY file to a sibling temporary path first (if any write fails, zero targets are modified).
 /// 2. Moves existing live targets aside to sibling `.bak` paths before renaming staged files into place.
 /// 3. If ANY rename fails mid-commit, rolls back all replaced targets from their backups and removes all staged temps.
 /// 4. Deletes backup files only after every file in the batch is live.
 pub fn publish_files_transactionally(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    for (target, _) in files {
+        check_target_type(target)?;
+    }
     let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
 

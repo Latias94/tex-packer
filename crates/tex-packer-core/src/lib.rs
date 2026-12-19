@@ -30,7 +30,7 @@ pub use channel::{ChannelSemantic, ChannelSpec, SpriteInput};
 pub use error::{Result, TexPackerError};
 pub use pixel::{ColorSpace, PixelBuffer, PixelFormat, PixelView};
 pub use polygon::{PolygonOptions, SpritePolygon};
-pub use prepare::PreparedAtlas;
+pub use prepare::{PreparedAtlas, RenderPlan};
 pub use sampling::{AlphaMode, GutterMode, SamplingOptions};
 pub use tex_packer_layout::{
     AllocToken, DynamicAllocatorKind, Extent, Objective, Orientation, PageConstraint, PageShape,

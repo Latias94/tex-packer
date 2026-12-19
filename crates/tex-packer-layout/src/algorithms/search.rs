@@ -160,8 +160,6 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
         jobs.par_iter()
             .enumerate()
             .filter_map(|(idx, job)| eval_job(job).map(|(score, pages)| (score, idx, pages)))
-            .collect::<Vec<_>>()
-            .into_iter()
             .min_by_key(|(score, idx, _)| (*score, *idx))
     };
 
@@ -485,27 +483,9 @@ fn run_strategy(
         }
         let active = &remaining[start_offset..];
 
-        // O(1) exclusive-page fast path: if item 0 leaves `< min_item_side` on both axes
-        // (even after rotation check), no second item can share this page — avoids Θ(N²)
-        // scans and capacity allocations on full-page / half-page+1 inputs across ALL strategies.
+        // Keep the full-page case linear even when rotations are allowed.
         let first_idx = active[0];
-        let first = &items[first_idx];
-        let exclusive_upright = first.rw <= gw
-            && first.rh <= gh
-            && (gw - first.rw) < min_item_side
-            && (gh - first.rh) < min_item_side;
-        let exclusive_rot = !exclusive_upright
-            && first.allow_rot
-            && first.rh <= gw
-            && first.rw <= gh
-            && (gw - first.rh) < min_item_side
-            && (gh - first.rw) < min_item_side;
-        if exclusive_upright || exclusive_rot {
-            let (pw, ph, rot) = if exclusive_upright {
-                (first.rw, first.rh, false)
-            } else {
-                (first.rh, first.rw, true)
-            };
+        if let Some((pw, ph, rot)) = items[first_idx].exclusive_size(gw, gh, min_item_side) {
             pages.push(vec![RawPlacement {
                 work_idx: first_idx,
                 gx: 0,

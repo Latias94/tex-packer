@@ -15,8 +15,8 @@ use crate::error::{Result, TexPackerError};
 use crate::pixel::{PixelBuffer, PixelFormat, PixelView};
 use crate::polygon::{SpritePolygon, extract_tight_polygon};
 use crate::sampling::{
-    AlphaMode, GutterMode, SamplingOptions, alpha_bleed_rgba, downsample_mip, premultiply_color,
-    premultiply_rgba,
+    AlphaMode, GutterMode, SamplingOptions, alpha_bleed_rgba, downsample_sprite_mip,
+    premultiply_color, premultiply_rgba,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -56,6 +56,26 @@ pub struct PreparedAtlas<'a> {
     channels: Vec<ChannelSpec>,
     sprites: Vec<PreparedSprite<'a>>,
     groups: Vec<ContentGroup>,
+}
+
+/// Validated atlas and its reverse index. Borrowing both inputs prevents stale
+/// lookups when either the layout or the prepared sprites change.
+pub struct RenderPlan<'job, 'pixels> {
+    prepared: &'job PreparedAtlas<'pixels>,
+    atlas: &'job Atlas,
+    region_to_sprite: Vec<Option<usize>>,
+}
+
+impl RenderPlan<'_, '_> {
+    /// Renders one page using the index shared by the entire job.
+    pub fn render_page(&self, page_index: u32, channel_index: usize) -> Result<RenderedPage> {
+        self.prepared.render_indexed(
+            self.atlas,
+            &self.region_to_sprite,
+            page_index,
+            channel_index,
+        )
+    }
 }
 
 impl<'a> PreparedAtlas<'a> {
@@ -755,18 +775,11 @@ impl<'a> PreparedAtlas<'a> {
         page_index: u32,
         channel_index: usize,
     ) -> Result<RenderedPage> {
-        let page = atlas.pages.get(page_index as usize).ok_or_else(|| {
-            TexPackerError::InvalidDocument {
-                reason: format!("page index {page_index} out of bounds"),
-            }
-        })?;
-        let ch_spec =
-            self.channels
-                .get(channel_index)
-                .ok_or_else(|| TexPackerError::InvalidChannel {
-                    reason: format!("channel index {channel_index} out of bounds"),
-                })?;
+        self.bind(atlas)?.render_page(page_index, channel_index)
+    }
 
+    /// Checks compatibility once for all page/channel tasks, including cached layouts.
+    pub fn bind<'job>(&'job self, atlas: &'job Atlas) -> Result<RenderPlan<'job, 'a>> {
         // Strictly validate compatibility between `atlas` and `self` (prevents silent swapped pixels).
         let sp = self.effective_spacing;
         if atlas.channels != self.channels {
@@ -777,6 +790,15 @@ impl<'a> PreparedAtlas<'a> {
         if atlas.meta.spacing != [sp.border, sp.gap, sp.extrude, sp.align] {
             return Err(TexPackerError::InvalidDocument {
                 reason: "atlas spacing does not match prepared job spacing".into(),
+            });
+        }
+        let sampling = self.options.sampling;
+        if atlas.meta.mip_levels != sampling.mip_levels
+            || atlas.meta.alpha_bleed != sampling.alpha_bleed
+            || atlas.meta.premultiplied_alpha != (sampling.alpha_mode == AlphaMode::Premultiplied)
+        {
+            return Err(TexPackerError::InvalidDocument {
+                reason: "atlas sampling metadata does not match prepared options".into(),
             });
         }
         if atlas.sprites.len() != self.sprites.len() {
@@ -819,7 +841,15 @@ impl<'a> PreparedAtlas<'a> {
                     ),
                 });
             }
-            let canon = self.groups[prep.group_index].canonical_sprite;
+            let group = &self.groups[prep.group_index];
+            if reg.orientation.is_rotated()
+                && (!group.allow_rotation || self.options.rotation == RotationPolicy::Disallowed)
+            {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("sprite '{}' cannot use this rotated region", info.key),
+                });
+            }
+            let canon = group.canonical_sprite;
             let slot = &mut region_to_sprite[info.region_index as usize];
             match *slot {
                 None => *slot = Some(canon),
@@ -834,6 +864,32 @@ impl<'a> PreparedAtlas<'a> {
                 Some(_) => {}
             }
         }
+
+        Ok(RenderPlan {
+            prepared: self,
+            atlas,
+            region_to_sprite,
+        })
+    }
+
+    fn render_indexed(
+        &self,
+        atlas: &Atlas,
+        region_to_sprite: &[Option<usize>],
+        page_index: u32,
+        channel_index: usize,
+    ) -> Result<RenderedPage> {
+        let page = atlas.pages.get(page_index as usize).ok_or_else(|| {
+            TexPackerError::InvalidDocument {
+                reason: format!("page index {page_index} out of bounds"),
+            }
+        })?;
+        let ch_spec =
+            self.channels
+                .get(channel_index)
+                .ok_or_else(|| TexPackerError::InvalidChannel {
+                    reason: format!("channel index {channel_index} out of bounds"),
+                })?;
 
         let mip_levels = self.options.sampling.mip_levels.max(1);
         let mut mips = Vec::with_capacity(mip_levels as usize);
@@ -989,7 +1045,7 @@ impl<'a> PreparedAtlas<'a> {
                 let mut next_sprites = Vec::with_capacity(current_sprites.len());
 
                 for (region, prev_buf) in current_sprites {
-                    let down = downsample_mip(
+                    let mut down = downsample_sprite_mip(
                         prev_buf.as_view(),
                         ch_spec.semantic,
                         if do_premul {
@@ -998,7 +1054,11 @@ impl<'a> PreparedAtlas<'a> {
                             AlphaMode::Straight
                         },
                         self.options.max_buffer_bytes,
+                        gutter_mode == GutterMode::ClampEdge,
                     )?;
+                    if do_alpha_bleed && !do_premul {
+                        alpha_bleed_rgba(&mut down, 0);
+                    }
                     let dst_x = (region.content.x >> shift).min(cur_w.saturating_sub(1));
                     let dst_y = (region.content.y >> shift).min(cur_h.saturating_sub(1));
                     let (rw, rh) = match region.orientation {
@@ -1045,6 +1105,7 @@ impl<'a> PreparedAtlas<'a> {
     /// Renders all `(page, channel)` combinations. Parallelizes across `(page, channel)` pairs
     /// when compiled with `feature = "parallel"`.
     pub fn render_all(&self, atlas: &Atlas) -> Result<Vec<RenderedPage>> {
+        let plan = self.bind(atlas)?;
         let mut tasks = Vec::with_capacity(atlas.pages.len() * self.channels.len());
         for page in &atlas.pages {
             for ch_idx in 0..self.channels.len() {
@@ -1057,7 +1118,7 @@ impl<'a> PreparedAtlas<'a> {
             use rayon::prelude::*;
             tasks
                 .par_iter()
-                .map(|&(p, c)| self.render_page(atlas, p, c))
+                .map(|&(p, c)| plan.render_page(p, c))
                 .collect()
         }
 
@@ -1065,7 +1126,7 @@ impl<'a> PreparedAtlas<'a> {
         {
             tasks
                 .into_iter()
-                .map(|(p, c)| self.render_page(atlas, p, c))
+                .map(|(p, c)| plan.render_page(p, c))
                 .collect()
         }
     }

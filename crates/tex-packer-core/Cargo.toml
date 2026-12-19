@@ -12,7 +12,7 @@ keywords = ["texture", "atlas", "packer", "pbr", "gamedev"]
 categories = ["algorithms", "multimedia::images", "graphics"]
 
 [dependencies]
-tex-packer-layout = { path = "../tex-packer-layout", version = "0.4.0" }
+tex-packer-layout = { path = "../tex-packer-layout", version = "0.5.0" }
 thiserror = "2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 serde = { version = "1", features = ["derive"], optional = true }

@@ -351,8 +351,6 @@ pub fn advise_decoded_assets(
         && (pixel_art_votes as f64 / sprite_count as f64) >= 0.70
         && (semi_transparent_edge_sprites as f64 / sprite_count as f64) < 0.15;
 
-    let recommended_max_dim = recommend_page_dimension(max_w.max(max_h), total_trimmed_area);
-
     // Choose the cleanest honest preset without silently guessing PMA or mip requirements.
     let has_pbr = detected_pbr.len() > 1;
     let recommended_preset = if has_pbr {
@@ -367,6 +365,23 @@ pub fn advise_decoded_assets(
 
     let mut recommended_manifest = current_manifest.clone();
     recommended_preset.apply_to(&mut recommended_manifest);
+    // Use the preset's effective reservation, including mip gutters. Take the
+    // original extent as a conservative upper bound even when trimming is on.
+    let max_side = max_w.max(max_h);
+    let reserved_side = recommended_manifest
+        .to_core_options()
+        .ok()
+        .and_then(|o| o.sampling.effective_spacing(o.spacing).ok())
+        .and_then(|s| {
+            let origin = s.border.checked_next_multiple_of(s.align)?;
+            let size = max_side
+                .checked_add(s.extrude.checked_mul(2)?)?
+                .checked_add(s.gap)?
+                .checked_next_multiple_of(s.align)?;
+            origin.checked_add(size)?.checked_add(s.border)
+        })
+        .unwrap_or(max_side);
+    let recommended_max_dim = recommend_page_dimension(reserved_side, total_trimmed_area);
     recommended_manifest.atlas.max_width = recommended_max_dim;
     recommended_manifest.atlas.max_height = recommended_max_dim;
     if has_pbr {
@@ -621,6 +636,9 @@ fn recommend_page_dimension(max_sprite_dim: u32, total_trimmed_area: u128) -> u3
     if max_sprite_dim <= 4096 {
         4096
     } else {
-        max_sprite_dim.next_power_of_two().min(16384)
+        max_sprite_dim
+            .checked_next_power_of_two()
+            .unwrap_or(u32::MAX)
+            .min(16384)
     }
 }

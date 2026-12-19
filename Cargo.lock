@@ -3945,7 +3945,7 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3961,7 +3961,7 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "image",
  "jagua-rs",
@@ -3975,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3987,7 +3987,7 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-layout"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "rayon",
@@ -3995,7 +3995,7 @@ dependencies = [
 
 [[package]]
 name = "tex-packer-pipeline"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "blake3",
  "globset",

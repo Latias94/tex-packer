@@ -598,37 +598,17 @@ fn run(cli: Cli) -> Result<i32> {
             proj.validate()?;
 
             let cwd = std::env::current_dir().context("resolve current directory")?;
-            let report = execute_build(BuildRequest {
-                manifest: &proj,
-                base_dir: &cwd,
-                dry_run,
-                cancel: None,
-                preloaded_assets: None,
-                retain_rendered_pages: false,
-            })?;
-
-            if !dry_run && let Some(manifest_path) = save_manifest {
-                let target_dir = manifest_path
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| {
-                        if p.is_absolute() {
-                            p.to_path_buf()
-                        } else {
-                            cwd.join(p)
-                        }
-                    })
-                    .unwrap_or_else(|| cwd.clone());
-                if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                    std::fs::create_dir_all(parent).with_context(|| {
-                        format!("create parent directory for '{}'", manifest_path.display())
-                    })?;
-                }
-                let rebased = proj.rebase_paths(&cwd, &target_dir);
-                let toml_text = rebased.to_toml_pretty()?;
-                std::fs::write(&manifest_path, toml_text)
-                    .with_context(|| format!("write manifest to '{}'", manifest_path.display()))?;
-            }
+            let report = tex_packer_pipeline::publish::execute_build_with_manifest(
+                BuildRequest {
+                    manifest: &proj,
+                    base_dir: &cwd,
+                    dry_run,
+                    cancel: None,
+                    preloaded_assets: None,
+                    retain_rendered_pages: false,
+                },
+                save_manifest.as_deref(),
+            )?;
 
             print_build_report(&report, as_json)?;
             Ok(0)

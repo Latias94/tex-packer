@@ -1,6 +1,6 @@
 # tex-packer
 
-A deterministic, GPU-aware texture atlas compiler, zero-dependency `#![no_std]` 2D packing kernel, dynamic runtime GPU atlas allocator, CLI, and desktop Inspector for Rust (`0.4.x` architecture).
+A deterministic, GPU-aware texture atlas compiler, zero-dependency `#![no_std]` 2D packing kernel, dynamic runtime GPU atlas allocator, CLI, and desktop Inspector for Rust (`0.5.x` architecture).
 
 ![tex-packer Desktop Inspector packing 120 sprites at 94.92% fill efficiency in 47 ms](screenshots/gui-overview.png)
 
@@ -161,7 +161,8 @@ let opts = Options {
 
 let prepared = Atlas::prepare(&inputs, &opts)?;
 let atlas = prepared.layout()?;
-let albedo_page = prepared.render_page(&atlas, 0, 0)?; // includes mip 0..3
+let plan = prepared.bind(&atlas)?;
+let albedo_page = plan.render_page(0, 0)?; // validated once, reused across pages/channels
 ```
 
 #### Dynamic GPU Runtime Atlas (`tex-packer-core::runtime`)
@@ -170,24 +171,35 @@ let albedo_page = prepared.render_page(&atlas, 0, 0)?; // includes mip 0..3
 use tex_packer_core::runtime::{AtlasUpdate, RuntimeAtlas, RuntimeAtlasOptions};
 use tex_packer_core::{DynamicAllocatorKind, Extent, PixelView};
 
-let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
-    page_size: Extent::new(1024, 1024)?,
-    allocator: DynamicAllocatorKind::BucketedShelf,
-    ..Default::default()
-})?;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+        page_size: Extent::new(1024, 1024)?,
+        allocator: DynamicAllocatorKind::BucketedShelf,
+        ..Default::default()
+    })?;
 
-let handle = rt.insert("glyph_A", PixelView::from_rgba8(32, 32, &glyph_rgba)?)?;
-for cmd in rt.drain_updates() {
-    match cmd {
-        AtlasUpdate::CreatePage { page_index, size, .. } => { /* create GPU texture */ }
-        AtlasUpdate::Upload { page_index, dst_rect, data, .. } => { /* queue.write_texture */ }
-        AtlasUpdate::CopyRegion { .. }
-        | AtlasUpdate::ClearPage { .. }
-        | AtlasUpdate::DestroyPage { .. } => {}
+    let rgba = [255u8; 32 * 32 * 4];
+    let handle = rt.insert_keyed("glyph_A", PixelView::from_rgba8(32, 32, &rgba)?)?;
+    for cmd in rt.drain_updates() {
+        match cmd {
+            AtlasUpdate::CreatePage { page, size, .. } => println!("create {page:?} {size:?}"),
+            AtlasUpdate::Upload { page, rect, pixels } => {
+                println!("upload {page:?} {rect:?} {:?}", pixels.size());
+            }
+            AtlasUpdate::Copy { .. }
+            | AtlasUpdate::Clear { .. }
+            | AtlasUpdate::DestroyPage { .. } => {
+                // A GPU backend should apply these in order too.
+            }
+        }
     }
+    // Simulate a submission that reads this entry and completes at fence 7.
+    assert!(rt.evict(handle, 7));
+    assert!(rt.resolve(handle).is_none());
+    assert_eq!(rt.advance_fence(6), 0);
+    assert_eq!(rt.advance_fence(7), 1);
+    Ok(())
 }
-rt.release_deferred(handle, current_frame)?;
-rt.reclaim_completed(completed_gpu_frame);
 ```
 
 ## Documentation & Schemas

@@ -11,6 +11,7 @@ pub struct AtlasDiff {
     pub removed: Vec<String>,
     pub moved: Vec<MovedSprite>,
     pub resized: Vec<ResizedSprite>,
+    pub sprite_metadata_changed: Vec<String>,
     pub unchanged: usize,
     pub pages_changed: bool,
     pub channels_changed: bool,
@@ -46,18 +47,37 @@ impl AtlasDiff {
     pub fn compute(old: &Atlas, new: &Atlas) -> Self {
         let mut old_map = BTreeMap::new();
         for s in old.sprites() {
-            old_map.insert(s.key(), (s.sprite.source, s.sprite.pivot, *s.region));
+            old_map.insert(
+                s.key(),
+                (
+                    s.sprite.source,
+                    s.sprite.pivot,
+                    *s.region,
+                    s.nine_slice(),
+                    s.polygon(),
+                ),
+            );
         }
 
         let mut new_map = BTreeMap::new();
         for s in new.sprites() {
-            new_map.insert(s.key(), (s.sprite.source, s.sprite.pivot, *s.region));
+            new_map.insert(
+                s.key(),
+                (
+                    s.sprite.source,
+                    s.sprite.pivot,
+                    *s.region,
+                    s.nine_slice(),
+                    s.polygon(),
+                ),
+            );
         }
 
         let mut added = Vec::new();
         let mut removed = Vec::new();
         let mut moved = Vec::new();
         let mut resized = Vec::new();
+        let mut sprite_metadata_changed = Vec::new();
         let mut unchanged = 0usize;
 
         for key in old_map.keys() {
@@ -66,10 +86,10 @@ impl AtlasDiff {
             }
         }
 
-        for (&key, &(new_src, new_pivot, new_reg)) in &new_map {
+        for (&key, &(new_src, new_pivot, new_reg, new_insets, new_polygon)) in &new_map {
             match old_map.get(key) {
                 None => added.push(key.to_string()),
-                Some(&(old_src, old_pivot, old_reg)) => {
+                Some(&(old_src, old_pivot, old_reg, old_insets, old_polygon)) => {
                     let is_resized = old_src != new_src;
                     let is_moved = old_reg.page_index != new_reg.page_index
                         || old_reg.content != new_reg.content
@@ -93,7 +113,9 @@ impl AtlasDiff {
                             new_rotated: new_reg.orientation == Orientation::Rotated90Cw,
                         });
                     }
-                    if !is_resized && !is_moved {
+                    if new_insets != old_insets || new_polygon != old_polygon {
+                        sprite_metadata_changed.push(key.to_string());
+                    } else if !is_resized && !is_moved {
                         unchanged += 1;
                     }
                 }
@@ -116,6 +138,7 @@ impl AtlasDiff {
             removed,
             moved,
             resized,
+            sprite_metadata_changed,
             unchanged,
             pages_changed,
             channels_changed,
@@ -134,6 +157,7 @@ impl AtlasDiff {
             && self.removed.is_empty()
             && self.moved.is_empty()
             && self.resized.is_empty()
+            && self.sprite_metadata_changed.is_empty()
             && !self.pages_changed
             && !self.channels_changed
             && !self.meta_changed
@@ -163,6 +187,9 @@ impl fmt::Display for AtlasDiff {
             self.resized.len(),
             self.unchanged
         )?;
+        for k in &self.sprite_metadata_changed {
+            writeln!(f, "  * {k} (nine-slice or polygon changed)")?;
+        }
         for k in &self.added {
             writeln!(f, "  + {k}")?;
         }

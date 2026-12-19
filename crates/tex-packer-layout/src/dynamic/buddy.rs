@@ -1,7 +1,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{AllocToken, DynamicAlloc, DynamicStats, bump_generation, next_allocator_instance_id};
+use super::{AllocToken, DynamicAlloc, DynamicStats, TicketSource};
 use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
 use crate::options::prev_power_of_two;
@@ -22,7 +22,7 @@ struct QuadNode {
     state: QuadState,
     parent: Option<u32>,
     children: [u32; 4],
-    generation: u32,
+    generation: u64,
     free_pos: u32,
 }
 
@@ -36,7 +36,7 @@ struct QuadNode {
 ///   power-of-two square quadtree roots inside `size`.
 #[derive(Debug, Clone)]
 pub struct QuadtreeBuddyAllocator {
-    instance_id: u16,
+    tickets: TicketSource,
     size: Extent,
     min_tile: u32,
     max_level: u8,
@@ -73,6 +73,11 @@ impl QuadtreeBuddyAllocator {
             });
         }
 
+        if root_rects.len() > u32::MAX as usize {
+            return Err(LayoutError::InvalidPageConstraint {
+                reason: "too many buddy roots",
+            });
+        }
         let max_side = root_rects.iter().map(|r| r.w).max().unwrap_or(min_tile);
         let max_level = (max_side / min_tile).trailing_zeros() as u8;
         let mut free_by_level = vec![Vec::new(); max_level as usize + 1];
@@ -98,7 +103,7 @@ impl QuadtreeBuddyAllocator {
         }
 
         Ok(Self {
-            instance_id: next_allocator_instance_id(),
+            tickets: TicketSource::default(),
             size,
             min_tile,
             max_level,
@@ -142,7 +147,6 @@ impl QuadtreeBuddyAllocator {
         }
         self.recycled.clear();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
-            node.generation = bump_generation(node.generation);
             if idx < root_rects.len() {
                 let r = root_rects[idx];
                 let level = (r.w / self.min_tile).trailing_zeros() as u8;
@@ -189,6 +193,11 @@ impl QuadtreeBuddyAllocator {
             }
         }
         let mut cur_level = found_level?;
+        let additional = 4 * usize::from(cur_level - target_level);
+        if self.nodes.len() > u32::MAX as usize - additional {
+            return None;
+        }
+        let ticket = self.tickets.issue()?;
         let mut cur_id = self.pop_free(cur_level);
 
         // Split down to `target_level` in O(log N).
@@ -217,7 +226,8 @@ impl QuadtreeBuddyAllocator {
         let node = &mut self.nodes[cur_id as usize];
         node.state = QuadState::Occupied;
         let rect = Rect::new(node.x, node.y, side, side);
-        let token = AllocToken::pack(self.instance_id, cur_id, node.generation);
+        node.generation = ticket;
+        let token = AllocToken::pack(cur_id, ticket);
 
         let block_area = rect.area();
         self.allocated_area += block_area;
@@ -232,9 +242,6 @@ impl QuadtreeBuddyAllocator {
     }
 
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
-        if token.instance() != self.instance_id {
-            return false;
-        }
         let id = token.slot();
         let Some(node) = self.nodes.get_mut(id as usize) else {
             return false;
@@ -247,7 +254,6 @@ impl QuadtreeBuddyAllocator {
         let block_area = side as u128 * side as u128;
 
         node.state = QuadState::Free;
-        node.generation = bump_generation(node.generation);
         self.allocated_area -= block_area;
         self.free_area += block_area;
         self.live_count -= 1;
@@ -315,7 +321,6 @@ impl QuadtreeBuddyAllocator {
         node.state = QuadState::Recycled;
         node.parent = None;
         node.children = [u32::MAX; 4];
-        node.generation = node.generation.wrapping_add(1);
         node.free_pos = u32::MAX;
         self.recycled.push(id);
     }

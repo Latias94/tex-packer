@@ -1,6 +1,17 @@
 # tex-packer-core
 
-GPU-aware texture atlas core over `tex-packer-layout` (MSRV Rust 1.96): zero-copy borrowed `PixelView<'a>` across 8-bit, 16-bit (`R16`, `Rgba16`), and HDR half-float (`Rgba16F`), synchronized multi-channel PBR sets, linear-light alpha bleeding & secondary-channel silhouette masking, DirectX/OpenGL/Preserve tangent-normal rotation conventions, `SpriteView` UV/pivot/polygon-mesh helpers, first-class `AnimationClip`s, Native Schema v4 JSON, zero-dependency compact binary **`TPAT` v1**, and a generational multi-channel LRU `RuntimeAtlas` with in-place growth & `wgpu` 256-byte alignment.
+[![crates.io](https://img.shields.io/crates/v/tex-packer-core.svg)](https://crates.io/crates/tex-packer-core)
+[![docs.rs](https://docs.rs/tex-packer-core/badge.svg)](https://docs.rs/tex-packer-core)
+
+GPU-aware texture atlas core over [`tex-packer-layout`](https://crates.io/crates/tex-packer-layout) (MSRV Rust `1.96`, `#![forbid(unsafe_code)]`).
+
+## Highlights
+
+- **Borrowed zero-copy `PixelView<'a>` across 8-bit, 16-bit & HDR**: Supports `R8`, `Rg8`, `Rgb8`, `Rgba8`, `Bgra8`, `R16`, `Rgba16`, and `Rgba16F` (pure-Rust IEEE-754 binary16 `f16_to_f32` / `f32_to_f16`).
+- **Engine-grade PBR sampling**: Linear-light alpha bleeding with configurable threshold, secondary PBR channel silhouette dilation & primary-alpha-weighted mipmap chains (`mask_secondary_channels`), premultiplied alpha, LCM GPU block alignment, and explicit `NormalRotation::{Disallow, SwizzleDirectX, SwizzleOpenGl, Preserve}` conventions with exact `128`/`32768` flat-center symmetry.
+- **Ready-to-render geometry & animation metadata**: `SpriteView::{uv_quad, trimmed_pivot, trimmed_nine_slice, polygon_mesh}`, tight convex-hull polygon extraction (`PolygonOptions::inflate_px`), first-class `AnimationClip`s, and `ChannelTextureBinding` + `GpuTextureFormat` for exact block-compressed VRAM reporting.
+- **Zero-dependency compact binary `TPAT` v1**: `Atlas::to_bytes` / `Atlas::from_bytes` works even under `--no-default-features --target wasm32-unknown-unknown`, alongside optional Native Schema v4 JSON and TexturePacker Hash/Array exporters (`serde` feature).
+- **Dynamic GPU `RuntimeAtlas`**: Generational `Handle`, `AtlasUpdate` GPU command stream, lazy in-place `grow_page` (`ResizePage`), frame-clock LRU eviction, synchronized multi-channel PBR pages, and `WGPU_COPY_BYTES_PER_ROW_ALIGNMENT` row-padding helpers.
 
 ## Example
 
@@ -35,7 +46,7 @@ let atlas = prepared.layout()?;
 let bin_bytes = atlas.to_bytes()?; // zero-dependency TPAT v1 binary
 let _quad = atlas.sprite("hero").unwrap().uv_quad(UvOrigin::TopLeft);
 let plan = prepared.bind(&atlas)?;
-let albedo_page = plan.render_page(0, 0)?;
+let _albedo_page = plan.render_page(0, 0)?;
 ```
 
 ## Cargo Features

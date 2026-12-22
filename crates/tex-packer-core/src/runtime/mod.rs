@@ -1,9 +1,13 @@
-//! Independent GPU-friendly dynamic runtime atlas.
+//! A live texture cache with synchronized channels and generational handles.
 //!
-//! Designed around generational handles, token-owned dynamic 2D allocators
-//! (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`), zero-allocation hot-path
-//! lookups, GPU command-stream updates (`AtlasUpdate`), frame-fenced deferred reclamation,
-//! and handle-preserving compaction/defragmentation.
+//! Insert or allocate entries through [`RuntimeAtlas`], then process the commands
+//! from [`RuntimeAtlas::drain_updates`] in order. The caller owns the GPU textures.
+//! Re-resolve handles after growth or compaction. Growth preserves pixel rectangles
+//! but changes normalized UVs, while compaction can move the rectangles too.
+//!
+//! Call [`RuntimeAtlas::begin_frame`] and [`RuntimeAtlas::touch`] to track recency.
+//! [`RuntimeAtlas::evict_lru`] invalidates handles immediately. Advance the fence
+//! with [`RuntimeAtlas::advance_fence`] once the GPU has finished using those pixels.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -38,9 +42,19 @@ use crate::sampling::GutterMode;
 pub const WGPU_COPY_BYTES_PER_ROW_ALIGNMENT: usize = 256;
 
 /// Pads tightly-packed upload pixels so every row begins on a multiple of `row_align` bytes
-/// (e.g. [`WGPU_COPY_BYTES_PER_ROW_ALIGNMENT`] for `wgpu::Queue::write_texture`).
+/// (use [`WGPU_COPY_BYTES_PER_ROW_ALIGNMENT`] for `wgpu` buffer-to-texture copies).
 ///
-/// Returns `(aligned_bytes, bytes_per_row)`.
+/// Returns zero-padded bytes and the row pitch in bytes. Rejects zero parameters,
+/// short input, size overflow and failed allocations. `bpp` is bytes per pixel.
+///
+/// ```
+/// use tex_packer_core::runtime::{align_upload_rows, WGPU_COPY_BYTES_PER_ROW_ALIGNMENT};
+///
+/// let (data, pitch) = align_upload_rows(&[1, 2, 3, 4], 2, 2, 1, WGPU_COPY_BYTES_PER_ROW_ALIGNMENT)?;
+/// assert_eq!(pitch, 256);
+/// assert_eq!(&data[256..258], &[3, 4]);
+/// # Ok::<(), tex_packer_core::TexPackerError>(())
+/// ```
 pub fn align_upload_rows(
     pixels: &[u8],
     width: u32,
@@ -136,7 +150,9 @@ pub fn align_upload_rows(
 pub struct Handle {
     // Process-local, scoped to this copy of the library. Never persist a handle.
     owner: u32,
+    /// Index in the owning atlas entry table. Slots may be reused after eviction.
     pub slot: u32,
+    /// Slot generation that distinguishes this entry from earlier occupants.
     pub generation: u32,
 }
 
@@ -147,11 +163,17 @@ pub struct PageHandle(pub u32);
 /// Zero-allocation resolved placement returned by [`RuntimeAtlas::resolve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveRegion {
+    /// Texture page shared by all channels of the entry.
     pub page: PageHandle,
+    /// Full page dimensions in pixels at lookup time.
     pub page_size: Extent,
+    /// Page resize revision at lookup time. Refresh cached UVs when it changes.
     pub page_revision: u64,
+    /// Oriented content rectangle in page pixels, excluding spacing.
     pub content: Rect,
+    /// Reserved page pixels including gutters, padding and allocator rounding.
     pub allocation: Rect,
+    /// Rotation applied to the source on upload.
     pub orientation: Orientation,
     /// Normalized GPU UV bounds `[u0, v0, u1, v1]` (`UvOrigin::TopLeft`).
     pub uv: [f32; 4],
@@ -177,11 +199,17 @@ impl LiveRegion {
 /// GPU command-stream mutation emitted by [`RuntimeAtlas`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtlasUpdate {
+    /// Create a texture per channel using [`RuntimeAtlas::channels`] for individual formats and fills.
     CreatePage {
+        /// Identity to bind to the new texture set.
         page: PageHandle,
+        /// Initial dimensions of each texture in pixels.
         size: Extent,
+        /// Storage format of the primary channel.
         format: PixelFormat,
+        /// Transfer space of the primary channel.
         color_space: ColorSpace,
+        /// Primary channel background as RGBA8.
         background: [u8; 4],
         /// Number of synchronized channel textures belonging to `page` (`1` for single-channel,
         /// matching [`RuntimeAtlas::channels`] for multi-channel PBR atlases).
@@ -194,47 +222,79 @@ pub enum AtlasUpdate {
     /// `(0, 0, old_size.w, old_size.h)` to `(0, 0)` of each new texture, and bind them under the
     /// same `page` handle. All existing pixel `Rect`s and [`Handle`]s remain valid without repack.
     ResizePage {
+        /// Existing identity to retain after replacing the textures.
         page: PageHandle,
+        /// Dimensions of the top-left area to copy, in pixels.
         old_size: Extent,
+        /// Expanded dimensions of each texture in pixels.
         new_size: Extent,
+        /// Storage format of the primary channel.
         format: PixelFormat,
+        /// Transfer space of the primary channel.
         color_space: ColorSpace,
+        /// Primary channel background as RGBA8.
         background: [u8; 4],
+        /// Number of channel textures to resize together.
         channel_count: usize,
     },
+    /// Write a packed pixel patch into one channel texture.
     Upload {
+        /// Target texture page.
         page: PageHandle,
+        /// Zero-based index in [`RuntimeAtlas::channels`].
         channel_index: usize,
+        /// Destination rectangle in page pixels.
         rect: Rect,
+        /// Row-major patch matching the destination dimensions.
         pixels: PixelBuffer,
     },
     /// Copies `src_rect` from `src_page` into `dst_rect` on `dst_page` across ALL synchronized channels.
     Copy {
+        /// Page to read before releasing the old textures.
         src_page: PageHandle,
+        /// Source rectangle in pixels on `src_page`.
         src_rect: Rect,
+        /// Page receiving the relocated pixels.
         dst_page: PageHandle,
+        /// Destination rectangle in pixels on `dst_page`.
         dst_rect: Rect,
     },
+    /// Fill a rectangle with the channel background, for example after eviction.
     Clear {
+        /// Page containing the released allocation.
         page: PageHandle,
+        /// Zero-based index in [`RuntimeAtlas::channels`].
         channel_index: usize,
+        /// Area to fill in page pixels.
         rect: Rect,
+        /// Background fill in RGBA8, converted to the channel format.
         color: [u8; 4],
     },
     /// Destroys all channel GPU textures belonging to `page`.
-    DestroyPage { page: PageHandle },
+    DestroyPage {
+        /// Page whose textures may be released.
+        page: PageHandle,
+    },
 }
 
 /// Live telemetry for a [`RuntimeAtlas`].
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct RuntimeStats {
+    /// Current page count, excluding retired pages.
     pub num_pages: usize,
+    /// Number of entries still resolvable by handle.
     pub live_entries: usize,
+    /// Evicted entries awaiting fence completion.
     pub deferred_evictions: usize,
+    /// Total pixels across current pages, including borders.
     pub capacity_area: u128,
+    /// Pixels held by allocations, including space awaiting reclamation.
     pub allocated_area: u128,
+    /// Pixels in free allocator blocks, excluding unusable margins.
     pub free_area: u128,
+    /// Number of free blocks across the current page allocators.
     pub free_blocks: usize,
+    /// Estimated texture bytes for all active pages and channels, excluding CPU mirrors.
     pub estimated_gpu_bytes: u128,
 }
 
@@ -247,8 +307,11 @@ pub struct RuntimeAtlasOptions {
     /// spawning additional pages (e.g. CJK dynamic glyph atlas `512×512 -> 1024×1024 -> 2048×2048`).
     /// When `None`, pages stay fixed at `page_size` unless explicitly expanded via [`RuntimeAtlas::grow_page`].
     pub max_page_size: Option<Extent>,
+    /// Per-page strategy, defaulting to bucketed shelves. Buddy tile sizes count alignment units.
     pub allocator: DynamicAllocatorKind,
+    /// Pixel border, gap, extrusion and alignment around live entries.
     pub spacing: Spacing,
+    /// Allows quarter turns by default. A channel that forbids rotation disables it for all entries.
     pub rotation: RotationPolicy,
     /// Primary channel format (used when `channels` is empty).
     pub format: PixelFormat,
@@ -257,12 +320,15 @@ pub struct RuntimeAtlasOptions {
     /// Optional synchronized multi-channel specifications (e.g. Albedo + Normal + ORM).
     /// When empty, defaults to a single `"albedo"` channel derived from `format`, `color_space`, and `background`.
     pub channels: Vec<ChannelSpec>,
+    /// Maximum active page count, unlimited by default.
     pub max_pages: Option<u32>,
     /// Keep optional CPU pixel backing mirrors per page/channel (disabled by default to save RAM).
     pub cpu_mirror: bool,
     /// Emit `AtlasUpdate::Clear` on evicted regions when reclaimed.
     pub clear_on_evict: bool,
+    /// RGBA8 fill for the implicit channel, transparent black by default.
     pub background: [u8; 4],
+    /// Byte ceiling for an individual pixel buffer, initially 512 MiB.
     pub max_buffer_bytes: usize,
 }
 
@@ -402,6 +468,32 @@ pub struct RuntimeAtlas {
 }
 
 impl RuntimeAtlas {
+    /// Creates an empty cache. Pages are created on demand. Drain the updates
+    /// before drawing newly inserted entries.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid channel definitions, unusable page geometry, growth limits
+    /// below the initial size and unsupported allocator settings.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tex_packer_core::{Extent, PixelView};
+    /// use tex_packer_core::runtime::{AtlasUpdate, RuntimeAtlas, RuntimeAtlasOptions};
+    ///
+    /// let options = RuntimeAtlasOptions::glyph_atlas(Extent::new(16, 16)?, Extent::new(32, 32)?);
+    /// let mut cache = RuntimeAtlas::new(options)?;
+    /// let glyph = cache.insert(PixelView::from_r8(2, 2, &[0, 255, 255, 0])?)?;
+    /// let before = cache.resolve(glyph).unwrap();
+    /// cache.grow_page(before.page, Extent::new(32, 32)?)?;
+    /// let after = cache.resolve(glyph).unwrap();
+    /// assert_eq!(before.content, after.content);
+    /// assert_ne!(before.uv, after.uv);
+    /// let commands = cache.drain_updates();
+    /// assert!(matches!(commands.last(), Some(AtlasUpdate::ResizePage { .. })));
+    /// # Ok::<(), tex_packer_core::TexPackerError>(())
+    /// ```
     pub fn new(mut options: RuntimeAtlasOptions) -> Result<Self> {
         let channels = if options.channels.is_empty() {
             let semantic = match options.color_space {
@@ -805,8 +897,7 @@ impl RuntimeAtlas {
         self.update_channel(handle, 0, pixels)
     }
 
-    /// Overwrites one channel (`channel_index`) of an existing live `handle` in-place
-    /// Side-effect-free validation and patch construction for updating one channel of `handle`.
+    /// Validates a channel update and builds its patch without mutating the atlas.
     fn prepare_channel_patch(
         &self,
         handle: Handle,
@@ -882,7 +973,8 @@ impl RuntimeAtlas {
         ))
     }
 
-    /// (respecting tangent-space normal rotation when applicable) and emits [`AtlasUpdate::Upload`].
+    /// Replaces one channel of a live entry and emits [`AtlasUpdate::Upload`].
+    /// The patch uses the existing placement and the channel’s normal rotation policy.
     pub fn update_channel(
         &mut self,
         handle: Handle,
@@ -1443,6 +1535,7 @@ impl RuntimeAtlas {
         self.pages[idx].cpu_mirrors.get(channel_index)
     }
 
+    /// Sums current page capacity, allocation counts and estimated texture storage.
     pub fn stats(&self) -> RuntimeStats {
         let mut capacity_area = 0u128;
         let mut allocated_area = 0u128;

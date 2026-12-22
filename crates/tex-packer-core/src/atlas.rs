@@ -1,3 +1,7 @@
+//! Offline packing options, atlas metadata and rendered textures. Resolve a logical
+//! key with [`Atlas::sprite`] to join its source geometry with a physical region
+//! and page. [`PackOutput`] also owns the pixel buffers for each channel.
+
 use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
@@ -29,9 +33,13 @@ pub enum EmptySpritePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TrimMode {
+    /// Retain the entire original canvas.
     None,
+    /// Crop to the bounding box of primary pixels above an alpha threshold.
     Alpha {
+        /// Exclusive alpha cutoff on a 0–255 scale, zero by default.
         threshold: u8,
+        /// Fallback when no pixel passes the cutoff. Defaults to keeping the canvas.
         empty: EmptySpritePolicy,
     },
 }
@@ -59,21 +67,30 @@ pub enum DuplicateKeys {
 /// Unified, directly-editable options for offline texture atlas packing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
+    /// Page shape and hard limits, initially up to 2048 × 2048 pixels.
     pub page: PageConstraint,
+    /// Base pixel reservations before sampling requirements increase alignment or gutters.
     pub spacing: Spacing,
+    /// Global quarter-turn permission, enabled by default and subject to channel constraints.
     pub rotation: RotationPolicy,
+    /// Candidate ranking, minimizing page count first by default.
     pub objective: Objective,
+    /// Deterministic layout effort, initially [`Search::Balanced`].
     pub search: Search,
+    /// Primary alpha crop policy. Defaults to trimming zero-alpha borders.
     pub trim: TrimMode,
+    /// Filtering, mipmap and texture block settings applied across channels.
     pub sampling: SamplingOptions,
     /// Output channels to pack synchronously under one shared geometric layout.
     /// Defaults to a single sRGB RGBA8 `"albedo"` channel.
     pub channels: Vec<ChannelSpec>,
+    /// How to handle repeated logical keys. Defaults to rejection.
     pub duplicate_keys: DuplicateKeys,
     /// Content-based deduplication across all configured channels.
     pub deduplicate: bool,
     /// Optional conservative convex-hull polygon extraction per sprite.
     pub extract_polygons: Option<PolygonOptions>,
+    /// Maximum page count, or `None` for no limit (the default).
     pub max_pages: Option<u32>,
     /// Maximum single-buffer allocation ceiling in bytes (OOM safety guard).
     pub max_buffer_bytes: usize,
@@ -102,7 +119,9 @@ impl Default for Options {
 /// Source reconstruction geometry linking a cropped sprite back to its original canvas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceGeometry {
+    /// Width and height of the untrimmed source in pixels.
     pub original: Extent,
+    /// Half-open rectangle retained from the original canvas, before atlas rotation.
     pub crop: Rect,
 }
 
@@ -120,12 +139,15 @@ impl SourceGeometry {
 /// One physical page in an [`Atlas`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageInfo {
+    /// Zero-based position in [`Atlas::pages`].
     pub index: u32,
+    /// Full-resolution dimensions shared by every channel, in pixels.
     pub size: Extent,
     pub(crate) regions_range: Range<usize>,
 }
 
 impl PageInfo {
+    /// Returns the half-open range of this page in [`Atlas::regions`].
     #[inline]
     pub fn region_range(&self) -> Range<usize> {
         self.regions_range.clone()
@@ -135,29 +157,41 @@ impl PageInfo {
 /// One unique physical placement on a page (shared by all identical-content sprite aliases).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Region {
+    /// Zero-based index of the containing page.
     pub page_index: u32,
+    /// Oriented sprite pixels in page coordinates, excluding the gutter.
     pub content: Rect,
+    /// Reserved page rectangle including extrusion, gap and alignment padding.
     pub allocation: Rect,
+    /// Transform from the upright crop to the stored content.
     pub orientation: Orientation,
 }
 
 /// One logical sprite record preserving original input order and reconstruction metadata.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpriteInfo {
+    /// Logical name supplied by the caller.
     pub key: Box<str>,
+    /// Zero-based position in [`Atlas::regions`], shared by aliases.
     pub region_index: u32,
+    /// Unrotated canvas and crop for reconstructing the source sprite.
     pub source: SourceGeometry,
+    /// Optional pivot normalized against the untrimmed canvas.
     pub pivot: Option<[f32; 2]>,
+    /// Optional `[left, top, right, bottom]` insets in original source pixels.
     pub nine_slice: Option<[u32; 4]>,
+    /// Optional hull in upright, crop-local pixel coordinates.
     pub polygon: Option<SpritePolygon>,
 }
 
 impl SpriteInfo {
+    /// Borrows the logical sprite name.
     #[inline]
     pub fn key(&self) -> &str {
         &self.key
     }
 
+    /// Returns whether the crop differs from the full source canvas.
     #[inline]
     pub const fn trimmed(&self) -> bool {
         self.source.is_trimmed()
@@ -187,70 +221,87 @@ pub struct SpriteMeshVertex {
 /// Ready-to-render triangle-fan mesh generated from a sprite's tight convex polygon (or quad fallback).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpritePolygonMesh {
+    /// Boundary vertices with pivot-relative positions and normalized UVs.
     pub vertices: Vec<SpriteMeshVertex>,
+    /// Zero-based vertex indices, three per triangle.
     pub indices: Vec<u16>,
 }
 
 /// Zero-cost resolved view joining a logical [`SpriteInfo`] with its physical [`Region`] and [`PageInfo`].
 #[derive(Debug, Clone, Copy)]
 pub struct SpriteView<'a> {
+    /// Zero-based logical index in [`Atlas::sprite_infos`].
     pub index: usize,
+    /// Logical record, including the source crop and pivot.
     pub sprite: &'a SpriteInfo,
+    /// Physical placement, possibly shared with other sprites.
     pub region: &'a Region,
+    /// Containing page, used to normalize texture coordinates.
     pub page: &'a PageInfo,
 }
 
 impl<'a> SpriteView<'a> {
+    /// Returns the logical sprite name.
     #[inline]
     pub fn key(&self) -> &'a str {
         self.sprite.key()
     }
 
+    /// Returns the zero-based page number for all channels.
     #[inline]
     pub const fn page_index(&self) -> u32 {
         self.page.index
     }
 
+    /// Returns full-resolution page dimensions in pixels.
     #[inline]
     pub const fn page_size(&self) -> Extent {
         self.page.size
     }
 
+    /// Returns the oriented page rectangle to sample, excluding padding.
     #[inline]
     pub const fn content(&self) -> Rect {
         self.region.content
     }
 
+    /// Returns the entire reserved rectangle in page pixels.
     #[inline]
     pub const fn allocation(&self) -> Rect {
         self.region.allocation
     }
 
+    /// Returns the rotation from upright source to page.
     #[inline]
     pub const fn orientation(&self) -> Orientation {
         self.region.orientation
     }
 
+    /// Returns whether the source crop excludes any part of the canvas.
     #[inline]
     pub const fn trimmed(&self) -> bool {
         self.sprite.trimmed()
     }
 
+    /// Returns original dimensions and the upright source-space crop.
     #[inline]
     pub const fn source(&self) -> SourceGeometry {
         self.sprite.source
     }
 
+    /// Returns the optional pivot normalized to the original canvas.
     #[inline]
     pub const fn pivot(&self) -> Option<[f32; 2]> {
         self.sprite.pivot
     }
 
+    /// Returns the original `[left, top, right, bottom]` pixel insets, if supplied.
     #[inline]
     pub const fn nine_slice(&self) -> Option<[u32; 4]> {
         self.sprite.nine_slice
     }
 
+    /// Borrows the optional polygon in upright crop-local pixels.
     #[inline]
     pub fn polygon(&self) -> Option<&'a SpritePolygon> {
         self.sprite.polygon.as_ref()
@@ -434,13 +485,21 @@ impl<'a> SpriteView<'a> {
     serde(deny_unknown_fields)
 )]
 pub struct AtlasMeta {
+    /// Name of the application that produced this atlas.
     pub app: String,
+    /// Producer version, independent of the persistence schema version.
     pub version: String,
+    /// Effective `[border, gap, extrude, align]` in pixels after sampling adjustments.
     pub spacing: [u32; 4], // [border, gap, extrude, align]
+    /// Number of mip levels including the full-resolution base.
     pub mip_levels: u32,
+    /// Whether to propagate colors into transparent texels.
     pub alpha_bleed: bool,
+    /// Resolved alpha cutoff on a 0–255 scale for bleeding and masking.
     pub bleed_threshold: u8,
+    /// Whether primary alpha guides secondary dilation and mip filtering.
     pub mask_secondary_channels: bool,
+    /// Whether eligible color textures store premultiplied alpha.
     pub premultiplied_alpha: bool,
 }
 
@@ -463,17 +522,29 @@ impl Default for AtlasMeta {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AtlasStats {
+    /// Physical page count, independent of channel count.
     pub num_pages: usize,
+    /// Number of synchronized texture channels per page.
     pub num_channels: usize,
+    /// Logical sprites retained after filtering.
     pub num_sprites: usize,
+    /// Distinct physical placements after deduplication.
     pub num_regions: usize,
+    /// Extra logical sprites sharing regions, equal to sprite count minus region count.
     pub num_aliases: usize,
+    /// Physical placements stored with a clockwise quarter turn.
     pub num_rotated_regions: usize,
+    /// Logical sprites whose crop differs from the original canvas.
     pub num_trimmed_sprites: usize,
+    /// Base-level pixels across all pages, counted once per page.
     pub page_area: u128,
+    /// Base-level content pixels, counted once per physical region.
     pub content_area: u128,
+    /// Base-level pixels reserved by regions, including spacing.
     pub allocation_area: u128,
+    /// Content area divided by page area, as a fraction.
     pub content_occupancy: f64,
+    /// Reserved area divided by page area, as a fraction.
     pub allocation_occupancy: f64,
     /// Estimated GPU texture bytes across all pages, channels, and mip levels.
     ///
@@ -491,12 +562,16 @@ pub struct AtlasStats {
     serde(rename_all = "snake_case")
 )]
 pub enum TextureContainer {
+    /// PNG image for an individual page.
     Png,
+    /// WebP image for an individual page.
     Webp,
+    /// KTX 2 container for a page or texture array.
     Ktx2,
 }
 
 impl TextureContainer {
+    /// Returns the lowercase container name used as a file extension.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -515,27 +590,49 @@ impl TextureContainer {
     serde(rename_all = "snake_case")
 )]
 pub enum GpuTextureFormat {
+    /// One 8-bit normalized red component.
     R8Unorm,
+    /// One 8-bit component with sRGB encoding.
     R8Srgb,
+    /// Two 8-bit normalized components in RG order.
     Rg8Unorm,
+    /// Two 8-bit components in RG order with sRGB encoding.
     Rg8Srgb,
+    /// Three 8-bit normalized RGB components.
     Rgb8Unorm,
+    /// Three 8-bit sRGB components.
     Rgb8Srgb,
+    /// Four 8-bit normalized components in RGBA order.
     Rgba8Unorm,
+    /// 8-bit sRGB color with linear alpha in RGBA order.
     Rgba8Srgb,
+    /// Four 8-bit normalized components in BGRA order.
     Bgra8Unorm,
+    /// 8-bit sRGB color with linear alpha in BGRA order.
     Bgra8Srgb,
+    /// One 16-bit normalized red component.
     R16Unorm,
+    /// Four 16-bit normalized components in RGBA order.
     Rgba16Unorm,
+    /// 16-bit sRGB color with linear alpha in RGBA order.
     Rgba16Srgb,
+    /// Four linear binary16 components for HDR textures.
     Rgba16Float,
+    /// BC4 single-channel normalized 4 × 4 blocks.
     Bc4Unorm,
+    /// BC5 two-channel normalized 4 × 4 blocks, often used for normal maps.
     Bc5Unorm,
+    /// BC6H unsigned floating-point RGB blocks for HDR color.
     Bc6hUfloat,
+    /// BC7 linear RGBA blocks.
     Bc7Unorm,
+    /// BC7 blocks with sRGB color and linear alpha.
     Bc7Srgb,
+    /// Basis Universal UASTC 4 × 4 blocks for transcoding.
     Uastc,
+    /// ASTC linear RGBA with a 4 × 4 footprint.
     Astc4x4Unorm,
+    /// ASTC sRGB color with a 4 × 4 footprint.
     Astc4x4Srgb,
 }
 
@@ -561,6 +658,7 @@ impl GpuTextureFormat {
         }
     }
 
+    /// Returns whether storage is measured in compressed 4 × 4 blocks.
     #[inline]
     pub const fn is_block_compressed(self) -> bool {
         matches!(
@@ -605,6 +703,7 @@ impl GpuTextureFormat {
         }
     }
 
+    /// Returns the uppercase format label for diagnostics, such as `BC7_SRGB`.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -684,10 +783,14 @@ pub struct ChannelTextureBinding {
     serde(rename_all = "snake_case")
 )]
 pub enum AnimationDirection {
+    /// Play frames in listed order (the default).
     #[default]
     Forward,
+    /// Play from the last frame to the first.
     Reverse,
+    /// Alternate forward and reverse playback, starting at the first frame.
     PingPong,
+    /// Alternate reverse and forward playback, starting at the last frame.
     PingPongReverse,
 }
 
@@ -699,7 +802,9 @@ pub enum AnimationDirection {
     serde(deny_unknown_fields)
 )]
 pub struct AnimationFrame {
+    /// Zero-based logical index in [`Atlas::sprite_infos`].
     pub sprite_index: u32,
+    /// Display time of this frame in milliseconds.
     pub duration_ms: u32,
 }
 
@@ -711,8 +816,11 @@ pub struct AnimationFrame {
     serde(deny_unknown_fields)
 )]
 pub struct AnimationClip {
+    /// Unique nonempty clip name for [`Atlas::animation`] lookup.
     pub name: Box<str>,
+    /// Nonempty sequence of logical sprite references in forward playback order.
     pub frames: Vec<AnimationFrame>,
+    /// How a player should traverse the frame list.
     #[cfg_attr(feature = "serde", serde(default))]
     pub direction: AnimationDirection,
     /// `None` means loop indefinitely; `Some(n)` repeats `n` times.
@@ -738,6 +846,30 @@ pub struct Atlas {
 impl Atlas {
     /// Step 1 of the streaming pipeline: analyzes sprites (trim, multi-channel dedup, polygons)
     /// while borrowing caller pixel buffers with zero full-image cloning.
+    ///
+    /// Call [`PreparedAtlas::layout`] to inspect placements before rendering. Both
+    /// inputs must stay alive until the last use of the prepared data.
+    ///
+    /// # Errors
+    ///
+    /// Fails for empty or fully filtered inputs, invalid channel sets, inconsistent
+    /// sprite metadata, forbidden duplicate keys or invalid sampling options.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tex_packer_core::{Atlas, Options, PixelView, SpriteInput};
+    ///
+    /// let pixels = PixelView::from_rgba8(1, 1, &[255; 4])?;
+    /// let sprites = [SpriteInput::single("a", pixels), SpriteInput::single("b", pixels)];
+    /// let options = Options::default();
+    /// let prepared = Atlas::prepare(&sprites, &options)?;
+    /// let atlas = prepared.layout()?;
+    /// assert_eq!(atlas.stats().num_aliases, 1);
+    /// let page = prepared.bind(&atlas)?.render_page(0, 0)?;
+    /// assert_eq!(page.base().size(), atlas.pages()[0].size);
+    /// # Ok::<(), tex_packer_core::TexPackerError>(())
+    /// ```
     pub fn prepare<'a>(
         sprites: &'a [SpriteInput<'a>],
         options: &'a Options,
@@ -747,6 +879,30 @@ impl Atlas {
 
     /// Convenience one-shot offline packing returning both the validated [`Atlas`] and all
     /// rendered channel/mip pages.
+    ///
+    /// # Errors
+    ///
+    /// Propagates preparation and layout errors. Rendering can also fail if a pixel
+    /// buffer would exceed [`Options::max_buffer_bytes`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tex_packer_core::{Atlas, ChannelSpec, Options, PixelView, SpriteInput};
+    ///
+    /// let options = Options {
+    ///     channels: vec![ChannelSpec::albedo(), ChannelSpec::orm()],
+    ///     ..Default::default()
+    /// };
+    /// let color = PixelView::from_rgba8(1, 1, &[255; 4])?;
+    /// let output = Atlas::pack(&[SpriteInput::single("tile", color)], &options)?;
+    /// let tile = output.atlas.sprite("tile").unwrap();
+    /// let orm = output.page(tile.page_index(), "orm").unwrap();
+    /// let rect = tile.content();
+    /// // The omitted ORM map uses the channel's default material values.
+    /// assert_eq!(orm.base().as_view().pixel_rgba(rect.x, rect.y), [255, 255, 0, 255]);
+    /// # Ok::<(), tex_packer_core::TexPackerError>(())
+    /// ```
     pub fn pack<'a>(sprites: &'a [SpriteInput<'a>], options: &'a Options) -> Result<PackOutput> {
         let prepared = Self::prepare(sprites, options)?;
         let atlas = prepared.layout()?;
@@ -757,31 +913,37 @@ impl Atlas {
         })
     }
 
+    /// Returns physical pages in index order.
     #[inline]
     pub fn pages(&self) -> &[PageInfo] {
         &self.pages
     }
 
+    /// Returns unique placements grouped by page, with one entry per physical region.
     #[inline]
     pub fn regions(&self) -> &[Region] {
         &self.regions
     }
 
+    /// Returns logical sprites in retained input order, including aliases.
     #[inline]
     pub fn sprite_infos(&self) -> &[SpriteInfo] {
         &self.sprites
     }
 
+    /// Returns channel specifications in rendering order, primary first.
     #[inline]
     pub fn channels(&self) -> &[ChannelSpec] {
         &self.channels
     }
 
+    /// Returns producer information and effective sampling settings.
     #[inline]
     pub fn meta(&self) -> &AtlasMeta {
         &self.meta
     }
 
+    /// Returns all recorded animation clips, possibly empty.
     #[inline]
     pub fn animations(&self) -> &[AnimationClip] {
         &self.animations
@@ -1202,8 +1364,11 @@ impl Atlas {
 /// Rendered pixel payload for one `(page_index, channel)` including optional mipmap chain.
 #[derive(Debug, Clone)]
 pub struct RenderedPage {
+    /// Index of the physical page in [`Atlas::pages`].
     pub page_index: u32,
+    /// Index of the rendered channel in [`Atlas::channels`].
     pub channel_index: usize,
+    /// Name of the channel represented by this mip chain.
     pub channel_name: String,
     /// True iff pixels in `mips` are stored in premultiplied-alpha form (only applies to `ColorSrgb` with alpha).
     pub premultiplied_alpha: bool,
@@ -1212,11 +1377,13 @@ pub struct RenderedPage {
 }
 
 impl RenderedPage {
+    /// Returns the full-resolution buffer. Panics if `mips` is empty.
     #[inline]
     pub fn base(&self) -> &PixelBuffer {
         &self.mips[0]
     }
 
+    /// Returns all levels starting with the full-resolution base.
     #[inline]
     pub fn mips(&self) -> &[PixelBuffer] {
         &self.mips
@@ -1226,17 +1393,21 @@ impl RenderedPage {
 /// Complete offline packing output owning the validated [`Atlas`] and rendered pages.
 #[derive(Debug, Clone)]
 pub struct PackOutput {
+    /// Validated geometry and metadata shared across channels.
     pub atlas: Atlas,
+    /// One mip chain for each page and channel pair.
     pub pages: Vec<RenderedPage>,
 }
 
 impl PackOutput {
+    /// Finds a rendered mip chain by zero-based page index and exact channel name.
     pub fn page(&self, page_index: u32, channel_name: &str) -> Option<&RenderedPage> {
         self.pages
             .iter()
             .find(|p| p.page_index == page_index && p.channel_name == channel_name)
     }
 
+    /// Returns layout and GPU storage statistics for the packed atlas.
     pub fn stats(&self) -> AtlasStats {
         self.atlas.stats()
     }

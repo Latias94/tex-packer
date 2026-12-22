@@ -1,3 +1,8 @@
+//! Borrowed and owned row-major pixel surfaces. The origin is the top left, with
+//! X increasing right and Y down. Strides and offsets count bytes. Each 16-bit
+//! component is stored little-endian. Keep coordinates within the image when
+//! accessing individual rows and samples.
+
 use tex_packer_layout::{Extent, Rect};
 
 use crate::error::{Result, TexPackerError};
@@ -9,11 +14,16 @@ pub const DEFAULT_MAX_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PixelFormat {
+    /// One 8-bit channel, replicated to RGB on read with opaque alpha.
     R8,
+    /// Red and green bytes, read with zero blue and opaque alpha.
     Rg8,
+    /// Red, green and blue bytes, read with opaque alpha.
     Rgb8,
+    /// Red, green, blue and alpha bytes (the default).
     #[default]
     Rgba8,
+    /// Blue, green, red and alpha bytes in memory order.
     Bgra8,
     /// 16-bit unsigned normalized single-channel linear data (heightmaps, masks).
     R16,
@@ -24,6 +34,7 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
+    /// Returns the packed byte count for a single pixel.
     #[inline]
     pub const fn bytes_per_pixel(self) -> usize {
         match self {
@@ -35,6 +46,7 @@ impl PixelFormat {
         }
     }
 
+    /// Returns whether the stored components include alpha.
     #[inline]
     pub const fn has_alpha(self) -> bool {
         matches!(
@@ -55,6 +67,7 @@ impl PixelFormat {
         matches!(self, Self::Rgba16F)
     }
 
+    /// Returns the uppercase layout label, such as `RGBA16F`.
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -424,8 +437,10 @@ pub fn f32_to_f16(v: f32) -> u16 {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorSpace {
+    /// sRGB-encoded color, decoded to linear light for filtering.
     #[default]
     Srgb,
+    /// Linear samples, including masks, normals and HDR lighting.
     Linear,
 }
 
@@ -441,6 +456,10 @@ pub struct PixelView<'a> {
 
 impl<'a> PixelView<'a> {
     /// Constructs a validated strided pixel view.
+    ///
+    /// `stride` is the distance in bytes between successive row starts. Rejects
+    /// short strides, arithmetic overflow and slices that cannot hold the last
+    /// row. Trailing padding after that row is optional.
     pub fn from_strided(
         size: Extent,
         stride: usize,
@@ -491,6 +510,8 @@ impl<'a> PixelView<'a> {
         })
     }
 
+    /// Borrows tightly packed rows. RGB8, RGBA8 and BGRA8 default to sRGB. All other
+    /// formats default to linear. Zero dimensions, overflow or short slices fail.
     pub fn from_packed(
         width: u32,
         height: u32,
@@ -508,6 +529,8 @@ impl<'a> PixelView<'a> {
         Self::from_packed_with_color_space(width, height, format, default_color_space, bytes)
     }
 
+    /// Borrows contiguous rows with an explicit transfer space. Returns an error
+    /// for zero dimensions, row size overflow or insufficient bytes.
     pub fn from_packed_with_color_space(
         width: u32,
         height: u32,
@@ -524,89 +547,119 @@ impl<'a> PixelView<'a> {
         Self::from_strided(size, stride, format, color_space, bytes)
     }
 
+    /// Borrows tightly packed sRGB RGBA bytes with eight bits per component.
     pub fn from_rgba8(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::Rgba8, bytes)
     }
 
+    /// Borrows tightly packed sRGB triples with implicit opaque alpha.
     pub fn from_rgb8(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::Rgb8, bytes)
     }
 
+    /// Borrows one linear byte per pixel, suitable for coverage masks.
     pub fn from_r8(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::R8, bytes)
     }
 
+    /// Borrows pairs of linear red and green bytes.
     pub fn from_rg8(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::Rg8, bytes)
     }
 
+    /// Borrows tightly packed sRGB bytes in blue, green, red, alpha order.
     pub fn from_bgra8(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::Bgra8, bytes)
     }
 
+    /// Borrows one little-endian linear UNORM16 sample per pixel.
     pub fn from_r16(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::R16, bytes)
     }
 
+    /// Borrows four little-endian linear UNORM16 components per pixel.
     pub fn from_rgba16(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::Rgba16, bytes)
     }
 
+    /// Borrows linear HDR pixels, each stored as four little-endian binary16 values.
+    ///
+    /// ```
+    /// use tex_packer_core::{PixelView, f32_to_f16};
+    ///
+    /// let bytes: Vec<_> = [2.0, 0.5, 0.0, 1.0].into_iter()
+    ///     .flat_map(|v| f32_to_f16(v).to_le_bytes())
+    ///     .collect();
+    /// let light = PixelView::from_rgba16f(1, 1, &bytes)?;
+    /// assert_eq!(light.pixel_rgba_f32(0, 0)[0], 2.0);
+    /// # Ok::<(), tex_packer_core::TexPackerError>(())
+    /// ```
     pub fn from_rgba16f(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {
         Self::from_packed(width, height, PixelFormat::Rgba16F, bytes)
     }
 
+    /// Changes the color-space label without converting pixel values.
     #[inline]
     pub const fn with_color_space(mut self, color_space: ColorSpace) -> Self {
         self.color_space = color_space;
         self
     }
 
+    /// Borrows an RGBA image as sRGB without copying its pixels.
     #[cfg(feature = "image")]
     pub fn from_rgba_image(img: &'a image::RgbaImage) -> Result<Self> {
         Self::from_rgba8(img.width(), img.height(), img.as_raw())
     }
 
+    /// Borrows an RGB image as sRGB without copying its pixels.
     #[cfg(feature = "image")]
     pub fn from_rgb_image(img: &'a image::RgbImage) -> Result<Self> {
         Self::from_rgb8(img.width(), img.height(), img.as_raw())
     }
 
+    /// Borrows a grayscale image as a linear R8 surface.
     #[cfg(feature = "image")]
     pub fn from_gray_image(img: &'a image::GrayImage) -> Result<Self> {
         Self::from_r8(img.width(), img.height(), img.as_raw())
     }
 
+    /// Returns the surface dimensions in pixels.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Returns the number of pixels per row.
     #[inline]
     pub const fn width(&self) -> u32 {
         self.size.width()
     }
 
+    /// Returns the number of pixel rows.
     #[inline]
     pub const fn height(&self) -> u32 {
         self.size.height()
     }
 
+    /// Returns the byte distance between row starts, including any padding.
     #[inline]
     pub const fn stride(&self) -> usize {
         self.stride
     }
 
+    /// Returns the component order and precision in memory.
     #[inline]
     pub const fn format(&self) -> PixelFormat {
         self.format
     }
 
+    /// Returns the transfer space associated with these samples.
     #[inline]
     pub const fn color_space(&self) -> ColorSpace {
         self.color_space
     }
 
+    /// Returns the original slice, including padding and any trailing bytes.
     #[inline]
     pub const fn bytes(&self) -> &'a [u8] {
         self.bytes
@@ -763,6 +816,8 @@ impl PixelBuffer {
         Ok(buf)
     }
 
+    /// Takes ownership of packed rows. The byte length must exactly equal
+    /// `width * height * format.bytes_per_pixel()` without overflow.
     pub fn from_raw(
         size: Extent,
         format: PixelFormat,
@@ -788,6 +843,8 @@ impl PixelBuffer {
         })
     }
 
+    /// Copies an image into packed storage, converting float input to linear binary16
+    /// and preserving 16-bit integer precision. Rejects zero-sized images.
     #[cfg(feature = "image")]
     pub fn from_dynamic_image(img: &image::DynamicImage, color_space: ColorSpace) -> Result<Self> {
         let size = Extent::new(img.width(), img.height())?;
@@ -862,6 +919,7 @@ impl PixelBuffer {
         }
     }
 
+    /// Copies into RGBA8, quantizing high-precision samples and clamping HDR values.
     #[cfg(feature = "image")]
     pub fn to_rgba_image(&self) -> image::RgbaImage {
         if self.format == PixelFormat::Rgba8 {
@@ -881,6 +939,7 @@ impl PixelBuffer {
         }
     }
 
+    /// Overwrites every pixel with the supplied RGBA8 value converted to this format.
     pub fn fill_rgba(&mut self, fill: [u8; 4]) {
         if self.format == PixelFormat::R8 {
             self.bytes.fill(fill[0]);
@@ -958,6 +1017,7 @@ impl PixelBuffer {
         }
     }
 
+    /// Borrows the packed pixels as a view without copying.
     #[inline]
     pub fn as_view(&self) -> PixelView<'_> {
         let stride = self.size.width() as usize * self.format.bytes_per_pixel();
@@ -970,51 +1030,61 @@ impl PixelBuffer {
         }
     }
 
+    /// Returns the surface dimensions in pixels.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Returns the number of pixels per row.
     #[inline]
     pub const fn width(&self) -> u32 {
         self.size.width()
     }
 
+    /// Returns the number of pixel rows.
     #[inline]
     pub const fn height(&self) -> u32 {
         self.size.height()
     }
 
+    /// Returns the component order and precision in memory.
     #[inline]
     pub const fn format(&self) -> PixelFormat {
         self.format
     }
 
+    /// Returns the transfer space associated with these samples.
     #[inline]
     pub const fn color_space(&self) -> ColorSpace {
         self.color_space
     }
 
+    /// Returns the packed row length in bytes.
     #[inline]
     pub fn stride(&self) -> usize {
         self.size.width() as usize * self.format.bytes_per_pixel()
     }
 
+    /// Borrows all packed pixel bytes in row-major order.
     #[inline]
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 
+    /// Borrows the packed bytes for in-place editing in the current format.
     #[inline]
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.bytes
     }
 
+    /// Consumes the surface and returns its packed storage without copying.
     #[inline]
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
     }
 
+    /// Returns the packed bytes of row `y`. Panics if `y` is outside the image.
     #[inline]
     pub fn row_mut(&mut self, y: u32) -> &mut [u8] {
         let stride = self.stride();

@@ -1,10 +1,54 @@
-//! Workspace-internal build pipeline shared by `tex-packer-cli` and `tex-packer-gui`.
+//! Build, compare, and unpack texture atlases with the pipeline shared by the CLI and GUI.
 //!
-//! Owns `atlas.toml` parsing & CLI override merging, deterministic asset discovery,
-//! parallel multi-channel decoding, BLAKE3 build caching, incremental UV-stable layout,
-//! PNG/WebP/KTX2 encoding, atlas diffing, and atomic output publishing.
+//! Start with a strict `atlas.toml` [`ProjectManifest`] or choose one of six [`AtlasPreset`]
+//! profiles to match your renderer. For example, a quad renderer that only knows
+//! page rectangles needs upright sprites with their original canvas sizes.
+//!
+//! ```
+//! use tex_packer_pipeline::AtlasPreset;
+//!
+//! let project = AtlasPreset::Quad2d.build_manifest("sprites".into(), "out".into());
+//! project.validate()?;
+//! assert!(!project.atlas.allow_rotation);
+//! assert!(!project.atlas.trim);
+//! assert!(project.sampling.alpha_bleed);
+//! # Ok::<(), tex_packer_pipeline::PipelineError>(())
+//! ```
+//!
+//! # From source files to textures
+//!
+//! 1. Use [`advise_directory`] or [`advise_decoded_assets`] for deterministic
+//!    diagnostics on channel pairing, transparency, duplicates, and page size.
+//!    Check the suggested preset against the renderer's UV and blending support.
+//! 2. [`discover_sprites`] filters sources and pairs PBR maps by suffix. Its internal
+//!    `SourceFilePartition` accounts for every matched file as a primary or a paired
+//!    channel. [`normalize_path_key`] and [`path_is_within`] support path comparisons
+//!    for directory pruning and overwrite checks.
+//! 3. [`decode_sprites`] decodes in parallel, reads Android `.9.png` guides, slices
+//!    uniform grids, and expands frames and tags with a pure-Rust [Aseprite reader](aseprite).
+//!    Ordered `[[sprite_rules]]` apply to sprite keys. A `<stem>.meta.toml` sidecar
+//!    takes precedence for the fields it supplies.
+//! 4. [`execute_build`] runs these stages and packs all channels into a shared layout.
+//!    An optional BLAKE3 content-addressed [cache] reuses encoded textures and
+//!    compatible layouts. [`BuildMode::Incremental`] uses previous placements to
+//!    keep unchanged sprites' UVs stable where possible.
+//! 5. [Encode](encode) PNG or lossless WebP files per mip, or store mip chains in
+//!    KTX2 v2.0. KTX2 supports fixed-size `Texture2DArray` layers and pure-Rust
+//!    BC4, BC5, BC6H, and BC7 compression. Per-page KTX2 also supports UASTC and
+//!    ASTC 4×4 via the optional external `toktx` tool.
+//!
+//! # Publishing and reuse
+//!
+//! A [`BuildRequest`] with `dry_run` checks the layout, buffer limits, and output
+//! paths without writing files. A full build protects inputs from overwrite and
+//! publishes textures and metadata transactionally with rollback backups.
+//! Compare snapshots with [`AtlasDiff`], generate typed sprite and animation IDs
+//! with [`generate_rust_bindings`], or use [`unpack_atlas`] for lossless extraction
+//! from supported page formats. Unpacking cannot recover pixels discarded during
+//! trimming or precision lost to earlier processing.
 
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 pub mod advise;
 pub mod aseprite;

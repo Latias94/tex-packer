@@ -1,3 +1,13 @@
+//! Build orchestration, output naming, and transactional publishing.
+//!
+//! [`execute_build`] validates the manifest, obtains decoded inputs, packs the
+//! atlas, and checks planned paths and page buffer limits. Use [`BuildRequest::dry_run`]
+//! for a write-free preflight or [`execute_build_with_manifest`] to include the
+//! project file in the same staged batch as the textures and metadata.
+//!
+//! Stale-file cleanup and cache persistence follow the output transaction.
+//! A cache write error can therefore be returned after the new atlas is live.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +44,7 @@ use crate::manifest::{
 
 /// Execution request for a complete pipeline build or dry-run check.
 pub struct BuildRequest<'a> {
+    /// Effective project configuration after overrides. Each build validates it before discovery.
     pub manifest: &'a ProjectManifest,
     /// Directory against which relative source, output, and cache paths are resolved.
     pub base_dir: &'a Path,
@@ -41,7 +52,8 @@ pub struct BuildRequest<'a> {
     pub dry_run: bool,
     /// Optional cooperative cancellation flag (used by GUI background jobs).
     pub cancel: Option<&'a AtomicBool>,
-    /// Optional pre-decoded asset set (avoids re-reading/re-decoding disk images during GUI repacks).
+    /// Reuse these pixels when discovery settings and channel definitions match.
+    /// Clear this after source files change, since reuse skips disk discovery.
     pub preloaded_assets: Option<Arc<DecodedAssetSet>>,
     /// When `true`, renders and retains all [`RenderedPage`] pixel buffers in [`BuildReport`].
     pub retain_rendered_pages: bool,
@@ -50,29 +62,44 @@ pub struct BuildRequest<'a> {
 /// Summary report produced by [`execute_build`].
 #[derive(Debug)]
 pub struct BuildReport {
+    /// Packed layout and sprite metadata, with texture bindings after encoding.
     pub atlas: Atlas,
+    /// Decoded inputs shared with the caller for subsequent repacks.
     pub assets: Arc<DecodedAssetSet>,
+    /// Unencoded page and channel buffers, empty unless retention was requested.
     pub rendered_pages: Vec<RenderedPage>,
+    /// Texture and metadata directory resolved against the request base.
     pub output_dir: PathBuf,
+    /// Destinations checked for this build, including any requested project file but excluding cache files.
     pub planned_files: Vec<PathBuf>,
+    /// Published batch paths. Empty for a dry run.
     pub written_files: Vec<PathBuf>,
+    /// Obsolete outputs successfully removed after checking ownership and content hashes.
     pub removed_stale_files: Vec<PathBuf>,
+    /// True for exact layout reuse. Incremental placement alone counts as a miss.
     pub cache_hit_layout: bool,
+    /// Page and channel pairs served from encoded blobs. Each array layer counts separately.
     pub reused_pages: usize,
+    /// Page and channel pairs encoded during this build, counting each array layer separately.
     pub reencoded_pages: usize,
+    /// Comparison with the previous cached atlas, if available. Dry runs omit texture bindings.
     pub diff_from_previous: Option<AtlasDiff>,
+    /// Elapsed wall-clock time for this request in milliseconds.
     pub elapsed_ms: u64,
+    /// Whether the request stopped before encoding and publishing.
     pub dry_run: bool,
 }
 
-/// Executes the unified `validate -> discover -> decode -> layout -> preflight -> render/encode -> transactional publish` pipeline.
+/// Build an atlas or check that its layout and output plan are valid.
 ///
-/// Guarantees:
-/// - Refuses to overwrite any input source image (checked during both `dry_run` and real builds).
-/// - Validates per-page buffer memory budgets before `dry_run` succeeds (parity between `check` and `build`).
-/// - When `req.dry_run == true`, performs ZERO filesystem writes.
-/// - Publishes all textures and metadata transactionally with rollback backups; cleans stale artifacts ONLY
-///   for the same canonical output directory + atlas name when on-disk hashes match what we previously published.
+/// Both modes reject duplicate destinations, non-file targets, and paths that
+/// would overwrite inputs, including sidecars and skipped sheets. A dry run
+/// checks buffer limits without writing files or invoking encoders like `toktx`.
+/// It renders previews only when [`BuildRequest::retain_rendered_pages`] is set.
+///
+/// A full build stages files before replacement and attempts rollback if a
+/// rename fails. Cleanup only removes unprotected stale files whose hashes
+/// match the last publish for the same output directory and atlas name.
 pub fn execute_build(req: BuildRequest<'_>) -> Result<BuildReport> {
     execute_build_with_manifest(req, None)
 }
@@ -849,6 +876,16 @@ fn validate_rendered_buffer_limits(atlas: &Atlas, max_buffer_bytes: usize) -> Re
 }
 
 /// Deterministic texture filename for `(channel_index, page_index, mip_suffix)`.
+///
+/// The primary channel omits its name. Pass an empty suffix for the base level
+/// and an extension without the leading dot.
+///
+/// ```
+/// use tex_packer_pipeline::page_filename;
+///
+/// assert_eq!(page_filename("ui", 0, "albedo", 2, "", "png"), "ui_2.png");
+/// assert_eq!(page_filename("ui", 1, "mask", 2, "_mip1", "png"), "ui_mask_2_mip1.png");
+/// ```
 pub fn page_filename(
     atlas_name: &str,
     channel_index: usize,

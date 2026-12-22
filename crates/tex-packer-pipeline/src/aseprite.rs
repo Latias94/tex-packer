@@ -39,30 +39,45 @@ const MAX_FRAMES: usize = 4096;
 /// One composited frame extracted from an Aseprite document, with frame-resolved slice metadata.
 #[derive(Debug, Clone)]
 pub struct AsepriteFrame {
+    /// Frame display time in milliseconds after applying the header fallback.
     pub duration_ms: u32,
+    /// Visible layers composited onto a full-canvas RGBA8 image.
     pub buffer: PixelBuffer,
+    /// Slice anchor normalized by canvas width and height for this frame.
     pub pivot: Option<[f32; 2]>,
+    /// Fixed margins `[left, top, right, bottom]` in canvas pixels for this frame.
     pub nine_slice: Option<[u32; 4]>,
 }
 
 /// One animation tag extracted from an Aseprite document.
 #[derive(Debug, Clone)]
 pub struct AsepriteTag {
+    /// Tag name used to derive the animation clip name.
     pub name: String,
+    /// Zero-based index of the first frame, inclusive.
     pub from_frame: usize,
+    /// Zero-based index of the last frame, inclusive.
     pub to_frame: usize,
+    /// Playback order within the tagged range.
     pub direction: AnimationDirection,
+    /// Explicit repeat count, or `None` for an Aseprite repeat field of zero.
     pub repeat: Option<u32>,
 }
 
 /// Decoded Aseprite document with composited RGBA8 frames, tags, and document-level first slice fallback.
 #[derive(Debug, Clone)]
 pub struct AsepriteDocument {
+    /// Canvas width in pixels shared by all frames.
     pub width: u32,
+    /// Canvas height in pixels shared by all frames.
     pub height: u32,
+    /// Composited frames in timeline order.
     pub frames: Vec<AsepriteFrame>,
+    /// Named playback ranges referring to indices in [`Self::frames`].
     pub tags: Vec<AsepriteTag>,
+    /// Normalized pivot resolved for the first frame.
     pub pivot: Option<[f32; 2]>,
+    /// Nine-slice insets resolved for the first frame.
     pub nine_slice: Option<[u32; 4]>,
 }
 
@@ -111,6 +126,9 @@ struct FrameData {
 
 /// Parses an Aseprite `.ase`/`.aseprite` file from raw bytes, enforcing strict structural bounds
 /// and `max_buffer_bytes` memory budgets before allocating frame or cel buffers.
+///
+/// `path` supplies context for diagnostics. Malformed chunks, unsupported
+/// visible layer features, and buffer budget violations fail the parse.
 pub fn parse_aseprite(
     raw: &[u8],
     path: &Path,

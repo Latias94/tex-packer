@@ -1,3 +1,16 @@
+//! Deterministic source discovery, PBR pairing, and parallel frame decoding.
+//!
+//! [`discover_sprites`] filters directory entries before pairing secondary maps.
+//! The internal `SourceFilePartition` retains all files sharing a normalized stem.
+//! For example, with suffix `_n`, `hero_n.png` pairs with `hero.png` in the same
+//! directory. Without a matching primary it remains a sprite. Ambiguous candidates
+//! and unassigned matches are errors.
+//!
+//! [`decode_sprites`] expands sheets and animations in discovery order. Later
+//! `[[sprite_rules]]` override earlier fields for matching base or frame keys,
+//! then `<stem>.meta.toml` supplies final overrides. [`DecodedAssetSet::input_files`]
+//! keeps even fully skipped sheets protected from output writes.
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -38,19 +51,26 @@ pub(crate) struct SpriteSidecar {
 /// Discovered animation clip referencing sprite keys prior to final atlas sprite-index resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredAnimation {
+    /// Clip identifier derived from the source key and optional tag.
     pub name: String,
     /// `(sprite_key, duration_ms)` pairs in clip order.
     pub frames: Vec<(String, u32)>,
+    /// Order in which a player traverses the frame list.
     pub direction: AnimationDirection,
+    /// Explicit repeat count when supplied by the source tag.
     pub repeat: Option<u32>,
 }
 
 /// One discovered sprite on disk (primary image + optional matched secondary channels).
 #[derive(Debug, Clone)]
 pub struct DiscoveredSprite {
+    /// Logical key before adding any frame or tile suffix.
     pub key: String,
+    /// Path to the source image, sprite sheet, or Aseprite document.
     pub primary_path: PathBuf,
+    /// Paths in manifest channel order. Slot zero is the primary and missing secondary maps are `None`.
     pub channel_paths: Vec<Option<PathBuf>>,
+    /// Stable identifier for sprites that must share a page, when grouped.
     pub page_group: Option<u32>,
     /// Canonical order-independent group label used to derive [`Self::page_group`] and
     /// invalidate layout caches when grouping semantics change.
@@ -85,14 +105,14 @@ pub struct DiscoveredSprite {
 /// One decoded sprite with `Arc`-shared pixel buffers (zero pixel cloning across GUI repacks).
 #[derive(Debug, Clone)]
 pub struct DecodedSprite {
+    /// Unique logical key after frame or grid expansion.
     pub key: String,
+    /// Original primary file, shared by frames from the same sheet.
     pub primary_path: PathBuf,
     /// All disk paths read for this sprite across primary + secondary channels (used for overwrite safety).
     pub source_paths: Vec<PathBuf>,
-    /// BLAKE3 fingerprint of primary + all paired channel files and their decoded dimensions/formats.
-    ///
-    /// Strictly reflects pixel/file content (independent of co-page grouping) so incremental
-    /// builds preserve UV stability when unrelated directories or groups are added.
+    /// BLAKE3 fingerprint of the frame kind, key, and decoded channel content.
+    /// Co-page groups are excluded so unrelated grouping changes do not invalidate unchanged pixels.
     pub content_hash: [u8; 32],
     /// Exact per-channel decoded pixel hashes (`None` when this sprite omits the channel),
     /// ensuring page render cache invalidation is sound across channel reordering and transforms.
@@ -103,15 +123,20 @@ pub struct DecodedSprite {
     pub page_group: Option<u32>,
     /// Canonical order-independent co-page group label, if grouped.
     pub page_group_label: Option<String>,
+    /// Resolved anchor in normalized source coordinates.
     pub pivot: Option<[f32; 2]>,
+    /// Resolved `[left, top, right, bottom]` insets in source pixels.
     pub nine_slice: Option<[u32; 4]>,
+    /// Per-sprite rotation permission, subject to atlas and channel restrictions.
     pub allow_rotation: Option<bool>,
 }
 
-/// Deterministically sorted, decoded sprite collection ready for zero-copy `Atlas::prepare`.
+/// Decoded sprites ready for zero-copy `Atlas::prepare` in deterministic discovery order.
 #[derive(Debug, Clone)]
 pub struct DecodedAssetSet {
+    /// Logical sprites in discovery order, with frames in source order.
     pub sprites: Vec<DecodedSprite>,
+    /// Channel definitions in the same order as [`DecodedSprite::channels`].
     pub channel_specs: Vec<ChannelSpec>,
     /// Every input file path read during discovery/decoding (primary, secondary, sidecar),
     /// including files whose grid tiles were all skipped as empty — used for overwrite & stale protection.
@@ -254,6 +279,7 @@ fn stable_page_group_id(label: &str) -> u32 {
 
 impl DecodedAssetSet {
     /// Borrows all decoded buffers as zero-copy [`SpriteInput`] descriptors for `tex-packer-core`.
+    /// Borrow the decoded buffers as core inputs, preserving grouping and sprite metadata.
     pub fn as_sprite_inputs(&self) -> Vec<SpriteInput<'_>> {
         self.sprites
             .iter()
@@ -285,13 +311,12 @@ impl DecodedAssetSet {
 
 /// Deterministically discovers all matching sprites across configured `[[sources]]`.
 ///
-/// Guarantees:
-/// - Automatically prunes nested `output.dir` and `build.cache_dir` subdirectories so repeated builds
-///   never re-ingest their own previously exported atlas images.
-/// - Applies `include` and `exclude` globs BEFORE pairing secondary channels, and only treats a
-///   suffixed file as a secondary channel when its matching primary sprite exists in the same
-///   directory (orphan suffixed files stay primary sprites; non-matching/excluded files are ignored).
-/// - Fails loudly on any traversal error or duplicate sprite key.
+/// Directory walks skip nested output and cache directories distinct from
+/// the source root. Include and exclude globs run before pairing. Explicit
+/// file roots bypass filtering. Results are ordered by logical sprite key.
+///
+/// Returns an error for traversal failures, invalid globs or sidecars, ambiguous
+/// secondary maps, duplicate keys, or a project with no matching inputs.
 pub fn discover_sprites(
     manifest: &ProjectManifest,
     base_dir: &Path,
@@ -538,9 +563,14 @@ pub fn discover_sprites(
     Ok(by_key.into_values().collect())
 }
 
-/// Decodes all discovered sprites in parallel into `Arc<PixelBuffer>` channels and computes
-/// deterministic BLAKE3 fingerprints. Validates image dimensions against `max_buffer_bytes`
-/// BEFORE decoding full pixels and handles extension-based formats like TGA cleanly.
+/// Decode sources in parallel and fingerprint the resulting pixels with BLAKE3.
+///
+/// Pass the same channel configuration used for discovery. An empty slice
+/// selects the default albedo channel. The decoder checks image dimensions
+/// against `max_buffer_bytes` before allocating full pixel buffers.
+///
+/// Returns an error on cancellation, incompatible channel dimensions, duplicate
+/// expanded keys, or when no sprites remain after empty tiles are skipped.
 pub fn decode_sprites(
     discovered: &[DiscoveredSprite],
     channel_configs: &[ChannelConfig],
@@ -1734,8 +1764,10 @@ fn normalized_stem(path: &Path, parse_nine_patch: bool) -> Option<String> {
     }
 }
 
-/// Produces a normalized, canonicalized path comparison key (handling Windows case-insensitivity,
-/// verbatim `\\?\` prefixes, and nonexistent leaf paths by canonicalizing their nearest existing ancestor).
+/// Builds a comparison key using best-effort canonicalization of the path or
+/// its nearest existing ancestor. Uses forward slashes, strips the verbatim
+/// prefix, and folds ASCII case on Windows. Lossy Unicode conversion makes
+/// this key unsuitable for reconstructing the original filesystem path.
 pub fn normalize_path_key(path: &Path) -> String {
     let resolved = canonicalize_best_effort(path);
     let mut s = resolved.to_string_lossy().replace('\\', "/");
@@ -1755,6 +1787,16 @@ pub fn normalize_path_key(path: &Path) -> String {
 /// Returns `true` when `path` equals `dir` or resides strictly underneath `dir`, using
 /// [`normalize_path_key`] so Windows `\\?\` verbatim prefixes, case differences, and
 /// nonexistent/deleted leaf files compare accurately without sibling-prefix false positives.
+///
+/// ```
+/// use std::path::Path;
+/// use tex_packer_pipeline::path_is_within;
+///
+/// let pages = Path::new("atlas-output");
+/// assert!(path_is_within(pages, pages));
+/// assert!(path_is_within(&pages.join("ui_0.png"), pages));
+/// assert!(!path_is_within(Path::new("atlas-output-old"), pages));
+/// ```
 pub fn path_is_within(path: &Path, dir: &Path) -> bool {
     let p = normalize_path_key(path);
     let d = normalize_path_key(dir);

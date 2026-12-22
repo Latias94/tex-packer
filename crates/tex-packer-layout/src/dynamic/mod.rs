@@ -1,3 +1,7 @@
+//! Online allocation within a single pixel page. Keep each [`DynamicAlloc::token`]
+//! for deallocation. A rectangle can be reused after release, so coordinates alone
+//! cannot identify its current owner.
+
 mod buddy;
 mod guillotine;
 mod shelf;
@@ -84,18 +88,26 @@ impl AllocToken {
 /// Successful allocation from a dynamic 2D allocator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DynamicAlloc {
+    /// Opaque identity to pass back when freeing this allocation.
     pub token: AllocToken,
+    /// Allocated page pixels. Buddy tiles may exceed the requested dimensions.
     pub rect: Rect,
+    /// How to orient the requested content inside the rectangle.
     pub orientation: Orientation,
 }
 
 /// Live occupancy and fragmentation telemetry for a dynamic 2D allocator.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DynamicStats {
+    /// Usable page area in pixels, excluding untileable buddy margins.
     pub capacity_area: u128,
+    /// Pixels in live rectangles, including any buddy tile rounding.
     pub allocated_area: u128,
+    /// Pixels in free blocks. Fragmentation can prevent a request of this area from fitting.
     pub free_area: u128,
+    /// Number of free bands, spans or tree blocks tracked by the strategy.
     pub free_blocks: usize,
+    /// Number of outstanding allocations.
     pub live_count: usize,
 }
 
@@ -111,18 +123,39 @@ pub enum DynamicAllocatorKind {
     SplitTreeGuillotine,
     /// `O(log N)` 2D quadtree binary buddy allocator with instant 4-way coalescing.
     /// Best for power-of-two/quantized tiles (shadow maps, virtual texturing, decals).
-    QuadtreeBuddy { min_tile: u32 },
+    QuadtreeBuddy {
+        /// Minimum square side in pixels. Use a power of two. Zero selects one pixel.
+        min_tile: u32,
+    },
 }
 
 /// Unified enum facade over the three `no_std` dynamic 2D allocators.
+///
+/// ```
+/// use tex_packer_layout::{DynamicAllocator, DynamicAllocatorKind, Extent};
+///
+/// let mut page = DynamicAllocator::new(
+///     DynamicAllocatorKind::BucketedShelf, Extent::new(32, 32)?,
+/// )?;
+/// let glyph = page.allocate(Extent::new(8, 12)?, false).unwrap();
+/// page.grow(Extent::new(64, 32)?)?;
+/// assert!(page.deallocate(glyph.token));
+/// assert!(!page.deallocate(glyph.token)); // Already freed.
+/// assert!(page.is_empty());
+/// # Ok::<(), tex_packer_layout::LayoutError>(())
+/// ```
 #[derive(Debug, Clone)]
 pub enum DynamicAllocator {
+    /// Height buckets for similarly sized items.
     BucketedShelf(BucketedShelfAllocator),
+    /// Binary splits for mixed rectangular sizes.
     SplitTreeGuillotine(SplitTreeGuillotineAllocator),
+    /// Power-of-two square tiles with four-way merging.
     QuadtreeBuddy(QuadtreeBuddyAllocator),
 }
 
 impl DynamicAllocator {
+    /// Creates an empty page. Invalid buddy tile sizes or excessive root counts fail.
     pub fn new(kind: DynamicAllocatorKind, size: Extent) -> Result<Self> {
         Ok(match kind {
             DynamicAllocatorKind::BucketedShelf => {
@@ -137,6 +170,7 @@ impl DynamicAllocator {
         })
     }
 
+    /// Returns the current page dimensions in pixels.
     pub fn size(&self) -> Extent {
         match self {
             Self::BucketedShelf(a) => a.size(),
@@ -147,6 +181,7 @@ impl DynamicAllocator {
 
     /// Expands the allocator in-place to `new_size` (`new_size.w >= old.w && new_size.h >= old.h`)
     /// without invalidating or moving any existing [`AllocToken`] or allocated [`Rect`].
+    /// Returns an error on shrinkage or if a buddy expansion exceeds its root budget.
     pub fn grow(&mut self, new_size: Extent) -> Result<()> {
         match self {
             Self::BucketedShelf(a) => a.grow(new_size),
@@ -155,6 +190,8 @@ impl DynamicAllocator {
         }
     }
 
+    /// Reserves space or returns `None` if allocation fails. When permitted, shelf
+    /// and guillotine strategies may swap the requested dimensions.
     pub fn allocate(&mut self, size: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
         match self {
             Self::BucketedShelf(a) => a.allocate(size, allow_rotation),
@@ -163,6 +200,7 @@ impl DynamicAllocator {
         }
     }
 
+    /// Releases a live allocation. Returns `false` for a stale or unrelated token.
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
         match self {
             Self::BucketedShelf(a) => a.deallocate(token),
@@ -171,6 +209,7 @@ impl DynamicAllocator {
         }
     }
 
+    /// Releases all allocations and invalidates their tokens, retaining the page size.
     pub fn clear(&mut self) {
         match self {
             Self::BucketedShelf(a) => a.clear(),
@@ -179,10 +218,12 @@ impl DynamicAllocator {
         }
     }
 
+    /// Returns whether the page has no live allocations.
     pub fn is_empty(&self) -> bool {
         self.stats().live_count == 0
     }
 
+    /// Reports live allocations, capacity and free space in pixels.
     pub fn stats(&self) -> DynamicStats {
         match self {
             Self::BucketedShelf(a) => a.stats(),

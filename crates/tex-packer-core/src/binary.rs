@@ -30,6 +30,22 @@ impl Atlas {
     ///
     /// Verifies the same cumulative decode allocation budget (`256 MiB`) enforced by
     /// [`Self::from_bytes`] so emitted binaries are guaranteed to decode cleanly.
+    ///
+    /// The bytes describe the layout and metadata. Store the rendered texture data separately.
+    ///
+    /// ```
+    /// use tex_packer_core::{Atlas, Options, PixelView, SpriteInput};
+    ///
+    /// let view = PixelView::from_rgba8(1, 1, &[255, 255, 255, 255])?;
+    /// let sprites = [SpriteInput::single("dot", view)];
+    /// let options = Options::default();
+    /// let atlas = Atlas::prepare(&sprites, &options)?.layout()?;
+    /// let bytes = atlas.to_bytes()?;
+    /// assert!(bytes.starts_with(b"TPAT"));
+    /// let loaded = Atlas::from_bytes(&bytes)?;
+    /// assert_eq!(loaded.sprite("dot").unwrap().content(), atlas.regions()[0].content);
+    /// # Ok::<(), tex_packer_core::TexPackerError>(())
+    /// ```
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
         self.check_binary_decode_budget()?;
         let mut out = Vec::with_capacity(

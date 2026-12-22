@@ -1,3 +1,14 @@
+//! Encode rendered page pixels as PNG, lossless WebP, or KTX2 v2.0.
+//!
+//! [`encode_rendered_page`] returns one file per mip for PNG and WebP and one
+//! file for the whole chain with KTX2. For GPU formats, use
+//! [`encode_rendered_page_with_options`] or [`encode_ktx2_array`]. Built-in BC4,
+//! BC5, BC6H, and BC7 encoders run in Rust. UASTC and ASTC 4×4 require `toktx`
+//! on `PATH` and temporary files, and support only per-page KTX2.
+//!
+//! The premultiplied-alpha flag describes pixels already rendered in that mode.
+//! It does not apply a second multiplication.
+
 use std::io::Cursor;
 use std::process::Command;
 
@@ -20,7 +31,9 @@ use crate::manifest::{CompressionEffort, GpuCompression, PngCompression, Texture
 /// Encoded texture payload ready to be written to disk or cached.
 #[derive(Debug, Clone)]
 pub struct EncodedTexture {
+    /// Complete file bytes, including the container header.
     pub bytes: Vec<u8>,
+    /// GPU format represented by this payload after any conversion or block compression.
     pub gpu_format: GpuTextureFormat,
 }
 
@@ -72,6 +85,9 @@ pub(crate) fn infer_encoded_gpu_format(
 }
 
 /// Encodes a single `PixelBuffer` into PNG bytes using the configured compression level.
+///
+/// Integer 16-bit inputs retain their precision. Half floats are clamped to
+/// `0..=1` and quantized to 16-bit integers. Use KTX2 for HDR values.
 pub fn encode_png(buf: &PixelBuffer, compression: PngCompression) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, buf.width(), buf.height());
@@ -229,6 +245,9 @@ pub fn encode_png(buf: &PixelBuffer, compression: PngCompression) -> Result<Vec<
 }
 
 /// Encodes a single `PixelBuffer` into lossless WebP bytes.
+///
+/// The encoder stores 8-bit samples. Direct calls convert higher precision
+/// inputs to RGBA8. Manifest validation rejects those combinations.
 pub fn encode_webp(buf: &PixelBuffer) -> Result<Vec<u8>> {
     let mut out = Cursor::new(Vec::new());
     let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut out);
@@ -346,6 +365,10 @@ pub fn encode_ktx2(page: &RenderedPage, premultiplied_alpha: bool) -> Result<Vec
 
 /// Encodes a single [`RenderedPage`] into KTX2 v2.0 with optional GPU block compression
 /// (`BC4`, `BC5`, `BC6H`, `BC7`, `Auto`, or external `toktx` `UASTC` / `ASTC 4×4`).
+///
+/// Incompatible channel and codec choices fail. Explicit BC6H also rejects
+/// non-opaque alpha because it stores RGB only. Automatic compression preserves
+/// non-opaque HDR color by keeping the channel uncompressed.
 pub fn encode_ktx2_with_compression(
     page: &RenderedPage,
     semantic: ChannelSemantic,
@@ -367,6 +390,9 @@ pub fn encode_ktx2_with_compression(
 /// Packs one or more uniformly sized [`RenderedPage`] layers (one channel across all atlas pages)
 /// into a single KTX2 v2.0 `Texture2DArray` (`layerCount = pages.len()`), supporting both
 /// uncompressed formats (`R8`..`Rgba16F`) and GPU block compression (`BC4`/`BC5`/`BC6H`/`BC7`).
+///
+/// Returns an encoding error for empty input, incompatible formats or color
+/// spaces, inconsistent mip counts or dimensions, and external codecs.
 pub fn encode_ktx2_array(
     pages: &[&RenderedPage],
     semantic: ChannelSemantic,

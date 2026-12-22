@@ -1,3 +1,6 @@
+//! Copy cropped pixels into atlas pages with orientation, normal-map conversion
+//! and optional edge extrusion. [`blit`] checks bounds before writing any pixels.
+
 use tex_packer_layout::{Orientation, Rect};
 
 use crate::channel::NormalRotation;
@@ -8,11 +11,17 @@ use crate::sampling::GutterMode;
 /// Parameters controlling one validated blit into a target [`PixelBuffer`].
 #[derive(Debug, Clone, Copy)]
 pub struct BlitParams {
+    /// Half-open crop in unrotated source pixels.
     pub src_rect: Rect,
+    /// Left edge of the destination content in page pixels, excluding the gutter.
     pub dst_x: u32,
+    /// Top edge of the destination content in page pixels, excluding the gutter.
     pub dst_y: u32,
+    /// Rotation applied when copying the crop to the destination.
     pub orientation: Orientation,
+    /// Gutter width in destination pixels on each side of the content.
     pub extrude: u32,
+    /// How to populate the extrusion gutter.
     pub gutter_mode: GutterMode,
     /// Optional tangent-space normal rotation handling when `orientation == Rotated90Cw`.
     /// `None`, `Disallow`, or `Preserve` copy pixel values unchanged; `SwizzleDirectX` maps

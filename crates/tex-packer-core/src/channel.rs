@@ -1,3 +1,6 @@
+//! Named material channels for a shared sprite layout. Supply the first configured
+//! channel for every sprite. Other channels may use [`ChannelSpec::default_fill`].
+
 use crate::pixel::{ColorSpace, PixelFormat, PixelView};
 
 /// How 90° clockwise atlas rotation handles tangent-space normal maps.
@@ -34,12 +37,14 @@ pub enum ChannelSemantic {
     LinearData,
     /// Tangent-space normal map (`[128, 128, 255, 255]` = flat `+Z`).
     TangentNormal {
+        /// Policy for a clockwise quarter turn of the shared sprite placement.
         #[cfg_attr(feature = "serde", serde(default))]
         rotation: NormalRotation,
     },
 }
 
 impl ChannelSemantic {
+    /// Returns sRGB for color and linear sampling for data and normals.
     #[inline]
     pub const fn color_space(self) -> ColorSpace {
         match self {
@@ -48,6 +53,7 @@ impl ChannelSemantic {
         }
     }
 
+    /// Returns whether this channel requires upright placement.
     #[inline]
     pub const fn forbids_rotation(self) -> bool {
         matches!(
@@ -58,6 +64,7 @@ impl ChannelSemantic {
         )
     }
 
+    /// Returns the tangent-space policy, or `None` for color and data channels.
     #[inline]
     pub const fn normal_rotation(self) -> Option<NormalRotation> {
         match self {
@@ -75,14 +82,18 @@ impl ChannelSemantic {
     serde(deny_unknown_fields)
 )]
 pub struct ChannelSpec {
+    /// Unique channel name used to match input views and published textures.
     pub name: String,
+    /// Pixel representation used when rendering this channel.
     pub format: PixelFormat,
+    /// Interpretation used for filtering, color space and normal rotation.
     pub semantic: ChannelSemantic,
     /// Default RGBA8 fill used when a sprite omits this optional channel.
     pub default_fill: [u8; 4],
 }
 
 impl ChannelSpec {
+    /// Creates the default sRGB RGBA8 `albedo` channel with transparent black fill.
     pub fn albedo() -> Self {
         Self {
             name: "albedo".into(),
@@ -92,6 +103,7 @@ impl ChannelSpec {
         }
     }
 
+    /// Creates a linear RGBA8 `normal` channel with a flat +Z default.
     pub fn normal(rotation: NormalRotation) -> Self {
         Self {
             name: "normal".into(),
@@ -101,6 +113,7 @@ impl ChannelSpec {
         }
     }
 
+    /// Packs occlusion, roughness and metallic into linear RGB, defaulting to `(1, 1, 0)`.
     pub fn orm() -> Self {
         Self {
             name: "orm".into(),
@@ -111,6 +124,7 @@ impl ChannelSpec {
         }
     }
 
+    /// Creates an sRGB RGBA8 `emissive` channel with opaque black fill.
     pub fn emissive() -> Self {
         Self {
             name: "emissive".into(),
@@ -120,6 +134,7 @@ impl ChannelSpec {
         }
     }
 
+    /// Creates a named linear R8 mask with zero coverage by default.
     pub fn mask_r8(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -153,6 +168,7 @@ impl ChannelSpec {
 /// Borrowed logical sprite input supporting single-channel or multi-channel PBR sets.
 #[derive(Debug, Clone)]
 pub struct SpriteInput<'a> {
+    /// Nonempty logical name used for atlas lookup and duplicate detection.
     pub key: String,
     /// Named channels `(channel_name, pixel_view)`. The first configured channel (typically `"albedo"`)
     /// serves as the primary channel for alpha trimming, masking, and polygon extraction.
@@ -193,26 +209,31 @@ impl<'a> SpriteInput<'a> {
         }
     }
 
+    /// Adds a named view. All supplied channels must have matching pixel dimensions.
     pub fn channel(mut self, name: impl Into<String>, pixels: PixelView<'a>) -> Self {
         self.channels.push((name.into(), pixels));
         self
     }
 
+    /// Sets the pivot in normalized coordinates of the original untrimmed canvas.
     pub fn pivot(mut self, x: f32, y: f32) -> Self {
         self.pivot = Some([x, y]);
         self
     }
 
+    /// Sets stretchable border insets in original source pixels.
     pub fn nine_slice(mut self, left: u32, top: u32, right: u32, bottom: u32) -> Self {
         self.nine_slice = Some([left, top, right, bottom]);
         self
     }
 
+    /// Allows a quarter turn only when the layout and supplied channels also permit it.
     pub fn allow_rotation(mut self, allow: bool) -> Self {
         self.allow_rotation = Some(allow);
         self
     }
 
+    /// Requires this sprite to share a page with others in the same affinity group.
     pub fn page_group(mut self, group: u32) -> Self {
         self.page_group = Some(group);
         self

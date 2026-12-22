@@ -1,3 +1,8 @@
+//! Native Schema v4 JSON and TexturePacker exports, available with `serde`.
+//! Use [`Atlas::to_json_pretty`] and [`Atlas::from_json`] for round trips. A parsed
+//! [`AtlasDocument`] still needs [`AtlasDocument::try_into_atlas`] to validate page
+//! ranges, geometry and references. Texture pixels are stored separately.
+
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
@@ -17,14 +22,22 @@ pub const NATIVE_SCHEMA_VERSION: u32 = 4;
 /// Borrowed zero-copy serialization view for an [`Atlas`] (no String cloning on export).
 #[derive(Debug, Serialize)]
 pub struct AtlasDocumentRef<'a> {
+    /// Wire format revision, which must equal [`NATIVE_SCHEMA_VERSION`].
     pub schema_version: u32,
+    /// Producer identity and effective sampling settings.
     pub meta: &'a AtlasMeta,
+    /// Synchronized channel descriptions in primary-first order.
     pub channels: &'a [ChannelSpec],
+    /// Page dimensions and ranges into the region table.
     pub pages: Vec<PageDocRef>,
+    /// Physical placements grouped by page.
     pub regions: Vec<RegionDoc>,
+    /// Logical sprites in atlas order, including aliases.
     pub sprites: Vec<SpriteDocRef<'a>>,
+    /// Optional clips referencing the logical sprite table.
     #[serde(skip_serializing_if = "slice_is_empty")]
     pub animations: &'a [AnimationClip],
+    /// Optional published file and GPU format bindings by channel.
     #[serde(skip_serializing_if = "slice_is_empty")]
     pub textures: &'a [ChannelTextureBinding],
 }
@@ -33,21 +46,32 @@ fn slice_is_empty<T>(s: &[T]) -> bool {
     s.is_empty()
 }
 
+/// Page record for export, indexing the flat region array.
 #[derive(Debug, Serialize)]
 pub struct PageDocRef {
+    /// Zero-based position in the page table.
     pub index: u32,
+    /// Full-resolution page width in pixels.
     pub width: u32,
+    /// Full-resolution page height in pixels.
     pub height: u32,
+    /// Inclusive index of the first region on this page.
     pub region_start: usize,
+    /// Exclusive end of this page’s range in the region table.
     pub region_end: usize,
 }
 
+/// Half-open pixel rectangle, relative to the page or source canvas containing it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RectDoc {
+    /// Inclusive left edge in pixels.
     pub x: u32,
+    /// Inclusive top edge in pixels.
     pub y: u32,
+    /// Width in pixels.
     pub w: u32,
+    /// Height in pixels.
     pub h: u32,
 }
 
@@ -68,10 +92,13 @@ impl From<RectDoc> for Rect {
     }
 }
 
+/// Serialized rotation from the source crop to the atlas content.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OrientationDoc {
+    /// Source axes are unchanged.
     Upright,
+    /// The crop is stored a quarter turn clockwise.
     Rotated90Cw,
 }
 
@@ -93,25 +120,38 @@ impl From<OrientationDoc> for Orientation {
     }
 }
 
+/// Physical page placement referenced by one or more logical sprites.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RegionDoc {
+    /// Zero-based index into the page table.
     pub page_index: u32,
+    /// Oriented content in page pixels, excluding gutters.
     pub content: RectDoc,
+    /// Full reservation in page pixels, including spacing and alignment.
     pub allocation: RectDoc,
+    /// Rotation applied to the crop on this page.
     pub orientation: OrientationDoc,
 }
 
+/// Export record borrowing the sprite key and optional polygon.
 #[derive(Debug, Serialize)]
 pub struct SpriteDocRef<'a> {
+    /// Logical name used for lookup.
     pub key: &'a str,
+    /// Zero-based index into the shared physical region table.
     pub region_index: u32,
+    /// Original `[width, height]` in pixels before trimming.
     pub source_size: [u32; 2],
+    /// Retained rectangle in the unrotated source canvas.
     pub crop: RectDoc,
+    /// Pivot normalized against the full source dimensions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pivot: Option<[f32; 2]>,
+    /// Original `[left, top, right, bottom]` border insets in pixels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nine_slice: Option<[u32; 4]>,
+    /// Optional outline in unrotated crop-local pixel coordinates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polygon: Option<&'a SpritePolygon>,
 }
@@ -120,39 +160,61 @@ pub struct SpriteDocRef<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasDocument {
+    /// Wire format revision, which must equal [`NATIVE_SCHEMA_VERSION`].
     pub schema_version: u32,
+    /// Producer identity and effective sampling settings.
     pub meta: AtlasMeta,
+    /// Synchronized channel descriptions in primary-first order.
     pub channels: Vec<ChannelSpec>,
+    /// Page dimensions and ranges into the region table.
     pub pages: Vec<PageDoc>,
+    /// Physical placements grouped by page.
     pub regions: Vec<RegionDoc>,
+    /// Logical sprites in atlas order, including aliases.
     pub sprites: Vec<SpriteDoc>,
+    /// Optional clips referencing the logical sprite table.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animations: Vec<AnimationClip>,
+    /// Optional published file and GPU format bindings by channel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<ChannelTextureBinding>,
 }
 
+/// Page dimensions and region range read from a native document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PageDoc {
+    /// Zero-based position in the page table.
     pub index: u32,
+    /// Full-resolution page width in pixels.
     pub width: u32,
+    /// Full-resolution page height in pixels.
     pub height: u32,
+    /// Inclusive index of the first region on this page.
     pub region_start: usize,
+    /// Exclusive end of this page’s range in the region table.
     pub region_end: usize,
 }
 
+/// Owned reconstruction data for a logical sprite in a native document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SpriteDoc {
+    /// Logical name used for lookup.
     pub key: String,
+    /// Zero-based index into the shared physical region table.
     pub region_index: u32,
+    /// Original `[width, height]` in pixels before trimming.
     pub source_size: [u32; 2],
+    /// Retained rectangle in the unrotated source canvas.
     pub crop: RectDoc,
+    /// Pivot normalized against the full source dimensions.
     #[serde(default)]
     pub pivot: Option<[f32; 2]>,
+    /// Original `[left, top, right, bottom]` border insets in pixels.
     #[serde(default)]
     pub nine_slice: Option<[u32; 4]>,
+    /// Optional outline in unrotated crop-local pixel coordinates.
     #[serde(default)]
     pub polygon: Option<SpritePolygon>,
 }
@@ -203,6 +265,8 @@ impl Atlas {
         }
     }
 
+    /// Serializes atlas metadata as indented Native Schema v4 JSON.
+    /// Serialization failures are reported as [`TexPackerError::InvalidDocument`].
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(&self.as_document()).map_err(|e| {
             TexPackerError::InvalidDocument {
@@ -211,6 +275,8 @@ impl Atlas {
         })
     }
 
+    /// Parses a native JSON document and validates it before returning an atlas.
+    /// Rejects malformed JSON, unsupported versions and inconsistent atlas records.
     pub fn from_json(json: &str) -> Result<Self> {
         let doc: AtlasDocument =
             serde_json::from_str(json).map_err(|e| TexPackerError::InvalidDocument {

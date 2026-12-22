@@ -14,6 +14,9 @@ categories = ["algorithms", "graphics", "no-std"]
 [dependencies]
 rayon = { workspace = true, optional = true }
 
+[package.metadata.docs.rs]
+all-features = true
+
 [features]
 default = []
 std = []

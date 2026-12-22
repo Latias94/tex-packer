@@ -1,3 +1,7 @@
+//! Filtering and gutter policies for atlas textures. Compute [`SamplingOptions::effective_spacing`]
+//! before layout so each mip level retains a separate border around each sprite.
+//! By default only the base level is rendered, with straight alpha and clamped edges.
+
 use std::sync::LazyLock;
 
 use tex_packer_layout::{Extent, Spacing};
@@ -81,8 +85,10 @@ static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AlphaMode {
+    /// Store color independently of alpha (the default).
     #[default]
     Straight,
+    /// Multiply eligible color components by alpha before storage.
     Premultiplied,
 }
 
@@ -144,6 +150,8 @@ impl Default for SamplingOptions {
 }
 
 impl SamplingOptions {
+    /// Starts with default settings and requests `levels` including the base.
+    /// Zero selects one level. Validation rejects more than 16 or an overlong page chain.
     pub fn mipmapped(levels: u32) -> Self {
         Self {
             mip_levels: levels.max(1),
@@ -151,31 +159,37 @@ impl SamplingOptions {
         }
     }
 
+    /// Enables or disables color propagation into low-alpha texels.
     pub const fn with_alpha_bleed(mut self, enabled: bool) -> Self {
         self.alpha_bleed = enabled;
         self
     }
 
+    /// Sets the exclusive opacity cutoff on a 0–255 scale. `None` follows trimming.
     pub const fn with_bleed_threshold(mut self, threshold: Option<u8>) -> Self {
         self.bleed_threshold = threshold;
         self
     }
 
+    /// Uses primary alpha for secondary dilation and mip weights when enabled.
     pub const fn with_mask_secondary_channels(mut self, enabled: bool) -> Self {
         self.mask_secondary_channels = enabled;
         self
     }
 
+    /// Selects the output alpha convention for eligible color channels.
     pub const fn with_alpha_mode(mut self, mode: AlphaMode) -> Self {
         self.alpha_mode = mode;
         self
     }
 
+    /// Sets the positive block alignment in pixels for both axes.
     pub const fn with_block_align(mut self, align: u32) -> Self {
         self.block_align = align;
         self
     }
 
+    /// Selects how extruded edge and corner texels are filled.
     pub const fn with_gutter_mode(mut self, mode: GutterMode) -> Self {
         self.gutter_mode = mode;
         self
@@ -287,6 +301,7 @@ pub struct BleedScratch {
 }
 
 impl BleedScratch {
+    /// Creates empty scratch storage that grows on first use.
     pub fn new() -> Self {
         Self::default()
     }
@@ -306,7 +321,7 @@ impl BleedScratch {
 /// Propagates RGB from opaque pixels into adjacent `alpha <= threshold` pixels using
 /// multi-ring BFS dilation in linear light space (for `ColorSpace::Srgb` buffers) so
 /// transparent pixels retain their original alpha while carrying halo-free boundary colors.
-/// Supports `Rgba8` and `Bgra8`.
+/// Supports `Rgba8`, `Bgra8`, `Rgba16` and `Rgba16F`. Other formats are unchanged.
 pub fn alpha_bleed_rgba(buf: &mut PixelBuffer, threshold: u8) {
     let mut scratch = BleedScratch::new();
     alpha_bleed_rgba_with_scratch(buf, threshold, &mut scratch);
@@ -415,7 +430,7 @@ pub fn alpha_bleed_rgba_with_scratch(
     }
 }
 
-/// Performs silhouette-masked BFS dilation on any pixel format (`R8`, `Rg8`, `Rgb8`, `Rgba8`, `Bgra8`)
+/// Performs silhouette-masked dilation on integer or floating-point surfaces
 /// using an external 1-byte-per-pixel `alpha_mask` (typically the primary albedo channel's alpha).
 ///
 /// - `ColorSrgb` (e.g. emissive maps): averages neighbor RGB in linear light space and preserves own alpha.
@@ -955,6 +970,22 @@ pub fn downsample_mip(
 /// `LinearData`, or secondary `ColorSrgb` such as emissive) by an external primary-channel
 /// 1-byte-per-pixel `alpha_mask`, preventing transparent silhouette background colors from
 /// bleeding into sprite edges across mip levels.
+///
+/// The mask must contain exactly one byte per source pixel in row-major order.
+/// Returns an error for an incorrectly sized mask or an output larger than `max_bytes`.
+///
+/// ```
+/// use tex_packer_core::{AlphaMode, ChannelSemantic, PixelView};
+/// use tex_packer_core::sampling::downsample_mip_masked;
+///
+/// // Only the first height sample lies inside the albedo silhouette.
+/// let heights = PixelView::from_r8(2, 1, &[200, 0])?;
+/// let mip = downsample_mip_masked(
+///     heights, ChannelSemantic::LinearData, AlphaMode::Straight, &[255, 0], 1024,
+/// )?;
+/// assert_eq!(mip.bytes(), &[200]);
+/// # Ok::<(), tex_packer_core::TexPackerError>(())
+/// ```
 pub fn downsample_mip_masked(
     src: PixelView<'_>,
     semantic: ChannelSemantic,

@@ -18,6 +18,31 @@ type ScoredPages = (ScoreKey, MaterializedPages);
 type BestCandidate = (ScoreKey, usize, MaterializedPages);
 
 /// Runs deterministic offline 2D rectangle layout under the given options.
+///
+/// The result groups placements by page. Use the item ID to recover the source
+/// and the content rectangle for sampling. The allocation includes all spacing.
+///
+/// # Errors
+///
+/// Returns an error for empty input, duplicate IDs, invalid constraints or spacing,
+/// or if an item, co-page group or the full batch cannot fit the page budget.
+///
+/// # Examples
+///
+/// ```
+/// use tex_packer_layout::{pack, LayoutItem, LayoutOptions, Spacing};
+///
+/// let items = [LayoutItem::new(42, 9, 5)?.with_rotation(false)];
+/// let options = LayoutOptions {
+///     spacing: Spacing { align: 4, ..Spacing::ZERO },
+///     ..Default::default()
+/// };
+/// let plan = pack(&items, &options)?;
+/// let p = &plan.placements()[0];
+/// assert_eq!((p.content.w, p.content.h), (9, 5));
+/// assert_eq!((p.allocation.w, p.allocation.h), (12, 8));
+/// # Ok::<(), tex_packer_layout::LayoutError>(())
+/// ```
 pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan> {
     if items.is_empty() {
         return Err(LayoutError::EmptyInput);

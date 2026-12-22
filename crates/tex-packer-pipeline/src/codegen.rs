@@ -47,6 +47,22 @@ pub fn write_rust_bindings_file(
 
 /// Generates a self-contained, rustfmt-friendly Rust module containing strongly typed
 /// `SpriteId` (and `AnimationId`, when animations exist) enums for `atlas`.
+///
+/// Variant indices follow the order of the atlas tables. Regenerate the bindings
+/// when the atlas changes. The original key remains available through `key()`.
+///
+/// ```
+/// use tex_packer_core::{Atlas, Options, PixelView, SpriteInput};
+/// use tex_packer_pipeline::generate_rust_bindings;
+///
+/// let pixels = [255; 4 * 4 * 4];
+/// let view = PixelView::from_rgba8(4, 4, &pixels)?;
+/// let packed = Atlas::pack(&[SpriteInput::single("play", view)], &Options::default())?;
+/// let source = generate_rust_bindings(&packed.atlas, "ui");
+/// assert!(source.contains("Play = 0,"));
+/// assert!(!source.contains("pub enum AnimationId"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn generate_rust_bindings(atlas: &Atlas, atlas_name: &str) -> String {
     let mut out = String::with_capacity(1024 + atlas.sprite_infos().len() * 64);
 

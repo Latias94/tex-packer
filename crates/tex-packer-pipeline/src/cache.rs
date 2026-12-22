@@ -1,3 +1,11 @@
+//! BLAKE3 cache keys, scoped layout snapshots, and staged file replacement.
+//!
+//! [`BuildCache`] scopes layout state to a normalized output directory and atlas
+//! name. Encoded blobs can be shared across scopes. Their names identify the
+//! render settings and inputs, while a separate digest checks the bytes on read.
+//! Keep blob name components free of path separators. The low-level file helpers
+//! expect callers to check input collisions and create parent directories.
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -25,13 +33,19 @@ pub(crate) fn state_scope_filename(output_dir_key: &str, atlas_name: &str) -> St
 /// Persistent BLAKE3 build cache stored in `build.cache_dir`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildCacheState {
+    /// Cache schema revision. Readers ignore snapshots from incompatible versions.
     pub version: u32,
+    /// Mode that produced this layout. Reproducible builds exclude incremental layouts.
     pub build_mode: BuildMode,
+    /// Hex digest of the atlas, channels, sprite rules, and sampling settings.
     pub layout_options_hash: String,
+    /// Hex digest of the decoded asset set, including grouping and animation metadata.
     pub input_fingerprint: String,
     /// Canonical normalized output directory key that owns `published_files` (prevents cross-dir deletion!).
     pub output_dir_key: String,
+    /// Atlas base name that shares ownership of this snapshot with `output_dir_key`.
     pub atlas_name: String,
+    /// Serialized native atlas used for layout reuse, incremental placement, and diffs.
     pub atlas_json: String,
     /// Per-sprite BLAKE3 content hashes from the previous build (enables accurate incremental alias preservation).
     pub sprite_hashes: BTreeMap<String, String>,
@@ -45,10 +59,12 @@ pub struct BuildCache {
 }
 
 impl BuildCache {
+    /// Select a cache root without creating it or loading any state.
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
 
+    /// Return the configured cache root for state files and the `blobs` directory.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -84,7 +100,8 @@ impl BuildCache {
         Some(state)
     }
 
-    /// Reads a cached encoded texture blob if its BLAKE3 page render key exists on disk.
+    /// Return the encoded payload without its digest. Missing, unreadable, empty,
+    /// truncated, or corrupt blobs count as cache misses.
     pub fn load_page_blob(
         &self,
         render_hash_hex: &str,
@@ -144,6 +161,10 @@ impl BuildCache {
 ///
 /// Includes full `ChannelSpec` (semantic, format, default_fill), trim/empty policy, sampling/encoding
 /// options, encoder version, AND per-region canonical sprite key-matched content hash + source geometry.
+///
+/// # Panics
+///
+/// Panics if either index is outside the corresponding atlas table.
 pub fn compute_page_render_hash(
     atlas: &Atlas,
     assets: &DecodedAssetSet,
@@ -287,10 +308,12 @@ impl<'a> PageHashIndex<'a> {
     }
 }
 
+/// Format a 32-byte digest as 64 lowercase hexadecimal digits without hashing it again.
 pub fn hex_encode(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
+/// Hash the supplied bytes with BLAKE3 and return the lowercase hexadecimal digest.
 pub fn bytes_blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
@@ -312,11 +335,11 @@ pub(crate) fn check_target_type(path: &Path) -> Result<()> {
     }
 }
 
-/// Publishes a batch of `(target_path, bytes)` files transactionally:
-/// 1. Stages EVERY file to a sibling temporary path first (if any write fails, zero targets are modified).
-/// 2. Moves existing live targets aside to sibling `.bak` paths before renaming staged files into place.
-/// 3. If ANY rename fails mid-commit, rolls back all replaced targets from their backups and removes all staged temps.
-/// 4. Deletes backup files only after every file in the batch is live.
+/// Stage all payloads in sibling files before replacing any targets.
+///
+/// Supply distinct paths with existing parent directories. Existing targets
+/// must be regular files. During replacement, backups allow best-effort rollback
+/// on a rename error. Readers may observe intermediate states across files.
 pub fn publish_files_transactionally(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
     for (target, _) in files {
         check_target_type(target)?;
@@ -393,7 +416,7 @@ fn rollback_publish(
     }
 }
 
-/// Writes a single file atomically via transactional backup+rename (zero data-loss window on Windows).
+/// Replace one file using the staging and rollback of [`publish_files_transactionally`].
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     publish_files_transactionally(&[(target.to_path_buf(), bytes.to_vec())])
 }

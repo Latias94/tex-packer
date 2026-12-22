@@ -1,57 +1,76 @@
 # tex-packer
 
-A deterministic, GPU-aware texture atlas compiler, zero-dependency `#![no_std]` 2D packing kernel, dynamic runtime GPU atlas allocator, CLI, and desktop Inspector for Rust (`0.6.x` architecture).
+[![CI](https://github.com/Latias94/tex-packer/actions/workflows/ci.yml/badge.svg)](https://github.com/Latias94/tex-packer/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/tex-packer-core.svg)](https://crates.io/crates/tex-packer-core)
+[![docs.rs](https://docs.rs/tex-packer-core/badge.svg)](https://docs.rs/tex-packer-core)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
+
+A deterministic, GPU-aware texture atlas toolchain for Rust (`0.6.x` architecture): zero-dependency `#![no_std]` 2D layout kernel, 8/16-bit & HDR PBR compositing core, dynamic runtime GPU atlas, declarative incremental compiler, CLI, and `wgpu` desktop Inspector.
 
 ![tex-packer Desktop Inspector packing 120 sprites at 94.92% fill efficiency in 47 ms](screenshots/gui-overview.png)
 
-## Highlights
+## Why `tex-packer`?
 
-- **Zero-dependency `#![no_std]` layout kernel (`tex-packer-layout`)**: Compiles cleanly to `wasm32-unknown-unknown` with zero default runtime dependencies (MSRV Rust 1.96), hard `PageConstraint::limit` enforcement, co-page affinity groups (`page_group`), monotonic deterministic offline tiers (`Fast ⊂ Balanced ⊂ Thorough ⊂ Insane`), and token-owned dynamic 2D allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`) with in-place zero-invalidation `grow()`.
-- **Engine-ready PBR compositing, 16-bit/HDR & `RuntimeAtlas` (`tex-packer-core`)**: Zero-copy borrowed `PixelView<'a>` across 8-bit, 16-bit (`R16`, `Rgba16`), and HDR half-float (`Rgba16F` with pure-Rust IEEE-754 `f16`); synchronized multi-channel PBR sets (`albedo`, `normal`, `orm`, `emissive`) with masked secondary-channel dilation & primary-alpha-weighted mip chains; explicit DirectX / OpenGL / Preserve tangent-normal rotation conventions (exact 128/32768 flat-center symmetry); `SpriteView` UV quads, trimmed pivot, nine-slice & triangulated tight-polygon meshes; first-class `AnimationClip`s; zero-dependency compact binary **`TPAT` v1** persistence (`Atlas::to_bytes` / `from_bytes`, available even under `--no-default-features` & `wasm32`); and a generational `RuntimeAtlas` supporting in-place page growth, frame-clock LRU eviction, synchronized multi-channel PBR pages, and `wgpu` 256-byte row alignment.
-- **Declarative incremental compiler, GPU block compression & Aseprite (`tex-packer-pipeline`)**: Strict `atlas.toml` manifests (`#[serde(deny_unknown_fields)]`), 6 engine-contract-honest presets (`quad-2d`, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`), deterministic asset diagnostics (`advise`), per-sprite `[[sprite_rules]]` globs + `<stem>.meta.toml` sidecars, Android `.9.png` auto-parsing, uniform sprite-sheet grid slicing, pure-Rust zero-unsafe Aseprite (`.ase`/`.aseprite`) reader, BLAKE3 content-addressed caching, UV-stable incremental builds, single-file **KTX2 v2.0 `Texture2DArray`** with pure-Rust deterministic **BC4 / BC5 / BC6H / BC7** block compression (plus optional `toktx` UASTC/ASTC4×4 bridge), zero-dependency Rust binding generation (`SpriteId` + `AnimationId`), atlas unpacking, `AtlasDiff`, and transactional publishing.
-- **Unified CLI & `wgpu` Desktop Inspector (`tex-packer-cli`, `tex-packer-gui`)**: Both frontends execute the exact same `tex-packer-pipeline` workflow—`advise`, `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, `codegen`, `unpack`, and `bench` on the CLI, plus a progressive-disclosure `egui`/`eframe 0.38` desktop inspector with live Asset Advisor, KTX2 `Texture2DArray` / BCn controls, Co-page Group / Pivot / Nine-Slice / Tight Polygon / Dedup Alias overlays, and an Animations inspector.
+Most sprite packers treat texture atlasing as a 2D bin-packing puzzle and leave GPU edge artifacts, normal-map lighting inversions, mipmap bleeding, multi-page animation splits, and runtime glyph cache invalidation to engine glue code. `tex-packer` solves the full stack with strict crate boundaries and zero-guesswork defaults:
+
+- **Zero-guesswork presets & live diagnostics**: Run `tex-packer advise ./sprites` or pick from 6 engine-contract presets (`quad-2d`, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`) instead of tuning 25 interacting knobs.
+- **Engine-grade GPU sampling & PBR fidelity**: Linear-light alpha bleeding with configurable threshold, secondary PBR silhouette dilation + primary-alpha-weighted mipmaps (`Albedo` + `Normal` + `ORM` + `Emissive`), explicit `DirectX` / `OpenGL` / `Preserve` 90° normal rotation conventions with exact `128`/`32768` flat-center symmetry, and 16-bit (`R16`, `Rgba16`) + HDR half-float (`Rgba16F`) pipelines.
+- **Native GPU delivery & zero-dep runtime loading**: Single-file **KTX2 v2.0 `Texture2DArray`** with pure-Rust deterministic **BC4 / BC5 / BC6H / BC7** block compression, typed Rust `SpriteId` + `AnimationId` codegen, and a zero-dependency compact binary **`TPAT` v1** format that decodes directly on `wasm32-unknown-unknown`.
+- **Co-page flipbooks & runtime glyph growth**: Keep animation frames together on one page (`page_group`), and lazily grow runtime CJK glyph / streaming PBR atlases in place (`512² → 1024² → 2048²`) without invalidating live handles or UVs.
 
 ![tex-packer Inspector showing multi-channel PBR, 4-level mipmaps, pixel-exact deduplication, and tight convex-hull polygon overlays](screenshots/gui-pbr-polygons.png)
 
-## Workspace Crates
+## Choose the Right Crate
 
-| Crate | Role | MSRV | Key Guarantees |
+| Crate | Best For | MSRV | Default Deps | Docs |
+| --- | --- | --- | --- | --- |
+| [`tex-packer-layout`](crates/tex-packer-layout) | Embedding pure `#![no_std]` + `alloc` 2D offline packing or dynamic allocators (`wasm32` / engine core) | `1.96` | **0** | [docs.rs](https://docs.rs/tex-packer-layout) |
+| [`tex-packer-core`](crates/tex-packer-core) | In-memory 8/16-bit/HDR PBR packing, mipmaps, polygons, `TPAT` binary loading, or `RuntimeAtlas` | `1.96` | `image`, `serde` *(both optional)* | [docs.rs](https://docs.rs/tex-packer-core) |
+| [`tex-packer-pipeline`](crates/tex-packer-pipeline) | Custom Rust build scripts (`build.rs`) or asset tools over `atlas.toml`, KTX2/BCn, Aseprite, and BLAKE3 caching | `1.98` | Pipeline stack | [docs.rs](https://docs.rs/tex-packer-pipeline) |
+| [`tex-packer-cli`](crates/tex-packer-cli) | CI / local asset compilation (`advise`, `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, `codegen`, `unpack`, `bench`) | `1.98` | Binary (`tex-packer`) | [crates.io](https://crates.io/crates/tex-packer-cli) |
+| [`tex-packer-gui`](crates/tex-packer-gui) | Interactive `egui`/`eframe 0.38` (`wgpu`) Atlas Inspector & `atlas.toml` project editor | `1.98` | Binary (`tex-packer-gui`) | [crates.io](https://crates.io/crates/tex-packer-gui) |
+
+Architecture flows strictly downward (`layout → core → pipeline → cli & gui`) and is CI-enforced by [`tools/check_boundaries.py`](tools/check_boundaries.py).
+
+## Choose a Preset (or Let `advise` Pick)
+
+| Preset | Renderer Contract | Rotation / Trim | Sampling & Output |
 | --- | --- | --- | --- |
-| [`tex-packer-layout`](crates/tex-packer-layout) | `#![no_std]` + `alloc` 2D geometry, offline packing & dynamic allocators | `1.96` | Zero default runtime deps, `wasm32` ready, co-page groups, monotonic deterministic `Fast ⊂ Balanced ⊂ Thorough ⊂ Insane`, opaque `AllocToken` + in-place `grow()` |
-| [`tex-packer-core`](crates/tex-packer-core) | Borrowed compositing, 16-bit/HDR PBR channels, GPU sampling, polygons, `TPAT` & `RuntimeAtlas` | `1.96` | Zero-copy `PixelView<'a>`, feature-gated `image` / `serde` / `parallel` / `polygon-jagua`, Native v4 JSON + zero-dep `TPAT` v1 binary, LRU & multi-channel `RuntimeAtlas` |
-| [`tex-packer-pipeline`](crates/tex-packer-pipeline) | Shared offline asset compiler | `1.98` | Strict `atlas.toml`, Aseprite / `.9.png` / grid / rules / sidecars, BLAKE3 cache, PNG / WebP / KTX2 v2.0 (`Texture2DArray` + pure-Rust BC4/BC5/BC6H/BC7), Rust codegen, unpacker, transactional publishing |
-| [`tex-packer-cli`](crates/tex-packer-cli) | Thin CLI over `tex-packer-pipeline` | `1.98` | `advise`, `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, `codegen`, `unpack`, `bench`; CLI flags always override TOML; `--dry-run` / `check` never write to disk |
-| [`tex-packer-gui`](crates/tex-packer-gui) | Desktop Atlas Inspector & Project Editor | `1.98` | `egui`/`eframe 0.38` (`wgpu`), opens/saves `atlas.toml` & folders, `Arc`-shared assets, cancellable debounced jobs, Co-page Group / Pivot / Nine-Slice / Polygon overlays |
+| `quad-2d` | Bevy `TextureAtlasLayout`, Godot `AtlasTexture`, simple upright quad batchers | Upright, untrimmed | Anti-fringe bleed, 1 mip, PNG + Native v4 JSON |
+| `sprite-2d` | PixiJS, Phaser, custom UV runtimes supporting 90° rotated UVs & trim offsets | 90° CW + trim + dedup | Anti-fringe bleed, 1 mip, PNG + TP-Array |
+| `pixel-art` | Nearest-neighbor retro / pixel art | Upright, untrimmed | Bleed off, 1 mip, crisp edges, PNG |
+| `mip-2d` | Zoomable 2D / 2.5D / HD-2D sprites | Configurable | 4-level per-sprite mips, 4 px extrude, 4×4 block align, POT KTX2 |
+| `pbr-multi` | Multi-channel PBR (`Albedo` + `Normal` + `ORM`) | Normal rotation safe | Shared layout, silhouette-masked PBR mips, 4×4 align, KTX2 |
+| `fast-dev` | Fast local watch / iteration | Preserves your contract | `Search::Fast` + incremental UV-stable BLAKE3 cache + fast PNG |
 
 ## Quickstart
 
 ### 1. CLI Workflow
 
 ```bash
-# Install the CLI (Rust 1.98+)
+# Install from crates.io (Rust 1.98+) or grab prebuilt binaries from GitHub Releases
 cargo install tex-packer-cli
 
-# Inspect your sprite folder and generate a tailored atlas.toml automatically
+# Analyze a sprite folder and write a tailored atlas.toml automatically
 tex-packer advise ./sprites --write atlas.toml
 
 # Or start from an explicit engine-contract preset
-# (`quad-2d` for Bevy/Godot-safe upright quads, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`)
 tex-packer init atlas.toml --sprites ./sprites --output ./dist --preset quad-2d
 
-# Validate manifest, inputs, and packing layout with ZERO disk writes
+# Validate manifest, inputs, and layout with ZERO disk writes (ideal for CI preflight)
 tex-packer check atlas.toml
 
-# Build textures + metadata with BLAKE3 caching
+# Compile textures + metadata with BLAKE3 caching and transactional publishing
 tex-packer build atlas.toml
 
-# Zero-config ad-hoc pack or GPU-compressed KTX2 Texture2DArray + TPAT binary + Rust bindings
+# Ad-hoc pack: zero-config auto mode OR GPU-compressed KTX2 Texture2DArray + TPAT binary + Rust bindings
 tex-packer pack ./sprites -o ./dist --auto
 tex-packer pack ./sprites -o ./dist --texture ktx2 --fixed-size --texture-array --compression auto --metadata native,binary,rust
 
-# Live debounced incremental rebuilds while editing assets or atlas.toml
+# Live debounced incremental rebuilds on asset or manifest edits
 tex-packer watch atlas.toml
 
-# Inspect metrics (JSON or `.atlas.bin`), diff builds (exit code 2 on change), generate bindings, unpack, or benchmark
+# Inspect metrics (JSON or .atlas.bin), gate CI diffs (exit code 2 on change), codegen, unpack, or bench
 tex-packer inspect ./dist/atlas.atlas.bin --sprites
 tex-packer diff ./baseline/atlas.atlas.bin ./dist/atlas.atlas.bin --fail-on-change
 tex-packer codegen ./dist/atlas.atlas.bin -o ./src/atlas_ids.rs
@@ -60,7 +79,7 @@ tex-packer bench ./sprites
 ```
 
 <details>
-<summary>Example <code>atlas.toml</code> (Multi-channel PBR + HDR Emissive + KTX2 Texture2DArray + BCn + Aseprite/Rules)</summary>
+<summary>Example <code>atlas.toml</code> (PBR + HDR Emissive + KTX2 Texture2DArray + Pure-Rust BCn + Co-page Groups + Rules)</summary>
 
 ```toml
 version = 1
@@ -84,7 +103,7 @@ search = "thorough"
 [[sources]]
 root = "sprites"
 key_mode = "relative-stem"
-page_group_mode = "parent-dir" # keeps flipbook folders on one page
+page_group_mode = "parent-dir" # keeps flipbook folders on one atlas page
 
 [[sprite_rules]]
 match = "chars/*"
@@ -110,8 +129,8 @@ suffix = "_e"
 [sampling]
 mip_levels = 4
 alpha_bleed = true
-mask_secondary_channels = true # dilate & mip-weight PBR channels by albedo silhouette
-premultiplied_alpha = false    # enable only if your shader blends with ONE, ONE_MINUS_SRC_ALPHA
+mask_secondary_channels = true # dilate & mip-weight secondary PBR channels by albedo silhouette
+premultiplied_alpha = false    # enable only when your shader blends ONE, ONE_MINUS_SRC_ALPHA
 gutter_mode = "clamp"
 
 [output]
@@ -132,13 +151,14 @@ cache_dir = ".tex-packer-cache"
 ### 2. Desktop Inspector (GUI)
 
 ```bash
-# Launch directly against a sprite folder or existing atlas.toml
+cargo install tex-packer-gui
+# or run directly from the workspace against a sprite folder or atlas.toml:
 cargo run -p tex-packer-gui --release -- ./sprites
 ```
 
 ### 3. Rust Library APIs
 
-#### Pure Zero-Dependency Layout (`tex-packer-layout`)
+#### Pure Zero-Dependency `#![no_std]` Layout (`tex-packer-layout`)
 
 ```rust
 use tex_packer_layout::{Extent, LayoutItem, LayoutOptions, PageConstraint, Search, pack};
@@ -156,7 +176,7 @@ let plan = pack(&items, &opts)?;
 assert_eq!(plan.pages().len(), 1);
 ```
 
-#### Offline Multi-Channel PBR + GPU Sampling + Compact Binary (`tex-packer-core`)
+#### Offline Multi-Channel PBR, Geometry Helpers & Zero-Dep `TPAT` Binary (`tex-packer-core`)
 
 ```rust
 use tex_packer_core::{
@@ -186,16 +206,24 @@ let opts = Options {
 
 let prepared = Atlas::prepare(&inputs, &opts)?;
 let atlas = prepared.layout()?;
-let bin_bytes = atlas.to_bytes()?; // zero-dependency TPAT v1 binary (works on wasm32)
-let sv = atlas.sprite("hero").unwrap();
-let uv_quad = sv.uv_quad(UvOrigin::TopLeft);
+
+// Compact zero-dependency TPAT v1 binary (decodes under --no-default-features & wasm32)
+let bin_bytes = atlas.to_bytes()?;
+let decoded = Atlas::from_bytes(&bin_bytes)?;
+
+// Ready-to-render UV quad & triangulated mesh helpers
+let sv = decoded.sprite("hero").unwrap();
+let _uv_quad = sv.uv_quad(UvOrigin::TopLeft);
+let _mesh = sv.polygon_mesh(UvOrigin::TopLeft, sv.trimmed_pivot());
+
+// Bind once, render pages/channels without re-validating
 let plan = prepared.bind(&atlas)?;
-let albedo_page = plan.render_page(0, 0)?; // validated once, reused across pages/channels
+let _albedo_page = plan.render_page(0, 0)?;
 ```
 
 #### Dynamic GPU Runtime Atlas (`tex-packer-core::runtime`)
 
-See the full reference `wgpu` staging-buffer bridge in [`crates/tex-packer-core/examples/wgpu_runtime_atlas.rs`](crates/tex-packer-core/examples/wgpu_runtime_atlas.rs).
+See the complete runnable `wgpu` staging-buffer reference in [`crates/tex-packer-core/examples/wgpu_runtime_atlas.rs`](crates/tex-packer-core/examples/wgpu_runtime_atlas.rs).
 
 ```rust
 use tex_packer_core::runtime::{
@@ -205,7 +233,7 @@ use tex_packer_core::runtime::{
 use tex_packer_core::{Extent, PixelView};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Lazy in-place CJK glyph atlas growing 64x64 -> 256x256 without invalidating handles!
+    // Lazy in-place CJK glyph atlas growing 64x64 -> 256x256 without invalidating handles
     let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions::glyph_atlas(
         Extent::new(64, 64)?,
         Extent::new(256, 256)?,
@@ -237,7 +265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | AtlasUpdate::DestroyPage { .. } => {}
         }
     }
-    // Evict cold entries idle for >= 10 frames once GPU fence 7 finishes.
+    // Evict entries idle for >= 10 frames once GPU fence 7 retires
     rt.begin_frame(20);
     let evicted = rt.evict_lru(8, 10, 7);
     assert_eq!(evicted, vec![handle]);
@@ -246,12 +274,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+## Engine Integration Cheatsheet
+
+| Engine / API | UV Origin | Tangent Normal Rotation | Recommended Output |
+| --- | --- | --- | --- |
+| `wgpu` / Vulkan / DirectX / Metal | `UvOrigin::TopLeft` | `NormalRotation::SwizzleDirectX` (`+Y` down) or `Disallow` | KTX2 `Texture2DArray` + BC7/BC5/BC6H + `TPAT` `.atlas.bin` |
+| OpenGL / WebGL | `UvOrigin::BottomLeft` | `NormalRotation::SwizzleOpenGl` (`+Y` up) or `Disallow` | KTX2 or PNG + Native v4 JSON / `TPAT` |
+| Bevy / Godot (2D quads) | `UvOrigin::TopLeft` | `NormalRotation::Disallow` (`quad-2d` preset) | PNG + Native v4 JSON (or `codegen` `SpriteId`) |
+| PixiJS / Phaser | `UvOrigin::TopLeft` | `sprite-2d` preset | PNG + `tp-array` / `tp-hash` |
+
 ## Documentation & Schemas
 
 - [Architecture Decision Record (ADR-0001)](docs/adr/0001-v0-4-rebirth-architecture.md)
 - [Migration Guide: v0.3 → v0.4](docs/migrations/v0.4.md)
 - [Release Runbook](docs/releasing.md)
-- [Changelog](CHANGELOG.md)
+- [Changelog & v0.5 → v0.6 Migration Notes](CHANGELOG.md)
 - JSON Schemas: [Native v4](schemas/tex-packer-atlas-document-v4.schema.json) · [TexturePacker Hash](schemas/tex-packer-atlas-hash.schema.json) · [TexturePacker Array](schemas/tex-packer-atlas-array.schema.json)
 
 ## Verification Gates
@@ -259,7 +296,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 cargo nextest run --workspace --all-features
+cargo test --doc --workspace --all-features
 cargo check -p tex-packer-layout --no-default-features --target wasm32-unknown-unknown
 cargo check -p tex-packer-core --no-default-features --target wasm32-unknown-unknown
 python3 tools/check_boundaries.py

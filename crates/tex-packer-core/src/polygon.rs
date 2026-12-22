@@ -1,3 +1,7 @@
+//! Convex outlines in unrotated crop-local pixels. Use [`extract_tight_polygon`] to
+//! build geometry for [`crate::SpriteView::polygon_mesh`]. The optional `polygon-jagua`
+//! feature also supports packing polygon shapes directly.
+
 use tex_packer_layout::Rect;
 
 use crate::pixel::PixelView;
@@ -47,6 +51,8 @@ pub struct SpritePolygon {
 /// Extracts a conservative tight convex hull enclosing all pixels with `alpha > threshold`
 /// inside `crop` of `view`. Simplifies the hull down to `opts.max_vertices` by iteratively
 /// expanding adjacent edges (guaranteeing no opaque pixel is ever clipped!).
+/// Returns `None` for an empty or out-of-bounds crop. If no pixels pass the
+/// threshold, the full crop rectangle serves as the fallback hull.
 pub fn extract_tight_polygon(
     view: PixelView<'_>,
     crop: Rect,
@@ -597,9 +603,11 @@ fn polygon_area_f64(pts: &[[f64; 2]]) -> f64 {
     0.5 * sum.abs()
 }
 
-/// Opt-in irregular 2D polygon nesting backed by `jagua-rs` (`--features polygon-jagua`).
 #[cfg(feature = "polygon-jagua")]
 pub mod jagua {
+    //! Nest simple polygons in rectangular pages using `jagua-rs` (feature `polygon-jagua`).
+    //! Input angles are in degrees, while placement transforms report counter-clockwise radians.
+
     use jagua_rs::collision_detection::CDEConfig;
     use jagua_rs::collision_detection::hazards::filter::NoFilter;
     use jagua_rs::entities::Layout;
@@ -619,7 +627,9 @@ pub mod jagua {
     /// One polygon placement computed by the `jagua-rs` collision detection engine.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct JaguaPlacement {
+        /// Caller-assigned ID of the polygon placed here.
         pub item_id: u32,
+        /// Zero-based index of the destination page.
         pub page_index: u32,
         /// Translation `(x, y)` in container coordinates.
         pub translation: [f32; 2],
@@ -630,7 +640,9 @@ pub mod jagua {
     /// Input polygon item for `jagua-rs` irregular nesting.
     #[derive(Debug, Clone)]
     pub struct JaguaPolygonItem {
+        /// Caller-assigned identifier preserved in the placement.
         pub id: u32,
+        /// Boundary in local pixel coordinates before rotation or translation.
         pub polygon: SpritePolygon,
         /// Discrete allowed rotation angles in degrees (e.g. `[0.0, 90.0, 180.0, 270.0]`).
         pub allowed_angles_deg: Vec<f32>,

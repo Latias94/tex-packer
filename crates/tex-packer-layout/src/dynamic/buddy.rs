@@ -60,6 +60,9 @@ pub struct QuadtreeBuddyAllocator {
 }
 
 impl QuadtreeBuddyAllocator {
+    /// Tiles a page with power-of-two squares. Zero `min_tile` selects one pixel.
+    /// Returns an error if the minimum is not a power of two after normalization,
+    /// exceeds either page dimension, or the partition needs too many roots.
     pub fn new(size: Extent, min_tile: u32) -> Result<Self> {
         let min_tile = min_tile.max(1);
         if !min_tile.is_power_of_two() {
@@ -143,11 +146,13 @@ impl QuadtreeBuddyAllocator {
         })
     }
 
+    /// Returns the current page dimensions in pixels.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Returns the smallest allocatable square side in pixels.
     #[inline]
     pub const fn min_tile(&self) -> u32 {
         self.min_tile
@@ -312,6 +317,7 @@ impl QuadtreeBuddyAllocator {
         Ok(())
     }
 
+    /// Releases all allocations and invalidates their tokens, retaining the page size.
     pub fn clear(&mut self) {
         let mut root_rects = Vec::new();
         let _ = tile_power_of_two_squares(
@@ -391,6 +397,8 @@ impl QuadtreeBuddyAllocator {
         self.live_count = 0;
     }
 
+    /// Reserves a power-of-two square covering both dimensions, or `None` on failure.
+    /// Square tiles always keep the content upright, regardless of rotation permission.
     pub fn allocate(&mut self, req: Extent, _allow_rotation: bool) -> Option<DynamicAlloc> {
         // Quadtree cells are squares of side `min_tile << level`.
         let needed_side = req
@@ -460,6 +468,7 @@ impl QuadtreeBuddyAllocator {
         })
     }
 
+    /// Releases a live allocation. Returns `false` for a stale or unrelated token.
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
         let id = token.slot();
         let Some(node) = self.nodes.get_mut(id as usize) else {
@@ -571,6 +580,7 @@ impl QuadtreeBuddyAllocator {
         self.nodes[id as usize].free_pos = u32::MAX;
     }
 
+    /// Reports live allocations, capacity and free space in pixels.
     pub fn stats(&self) -> DynamicStats {
         let free_blocks = self.free_by_level.iter().map(Vec::len).sum();
         DynamicStats {

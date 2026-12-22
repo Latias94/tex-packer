@@ -1,3 +1,7 @@
+//! Staged offline packing. Start with [`Atlas::prepare`], then use [`PreparedAtlas::layout`]
+//! or [`PreparedAtlas::layout_incremental`]. Bind the result with [`PreparedAtlas::bind`]
+//! to validate it once and stream individual page and channel pairs through [`RenderPlan`].
+
 use std::collections::{HashMap, HashSet};
 
 use tex_packer_layout::{

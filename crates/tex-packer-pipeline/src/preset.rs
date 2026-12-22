@@ -1,3 +1,9 @@
+//! Six profiles for common renderer contracts and development workflows.
+//!
+//! Use [`AtlasPreset::build_manifest`] for a new project or [`AtlasPreset::apply_to`]
+//! to update an existing configuration. Review [`AtlasPreset::contract_summary`]
+//! before enabling features that require shader or UV support.
+
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -9,30 +15,44 @@ use crate::manifest::{
     PngCompression, ProjectManifest, SearchTier, TextureFormat,
 };
 
-/// Engine-contract-honest configuration presets that collapse ~25 low-level knobs into
-/// six clear production intents without silently breaking renderer contracts.
+/// Coordinated layout, sampling, and output settings for a rendering workflow.
+///
+/// `FastDev` can speed up iteration while preserving the renderer's rotation
+/// and trimming requirements.
+///
+/// ```
+/// use tex_packer_pipeline::{AtlasPreset, BuildMode, SearchTier};
+///
+/// let mut project = AtlasPreset::Quad2d.build_manifest("art".into(), "out".into());
+/// AtlasPreset::FastDev.apply_to(&mut project);
+/// assert_eq!(project.build.mode, BuildMode::Incremental);
+/// assert_eq!(project.atlas.search, SearchTier::Fast);
+/// assert!(!project.atlas.allow_rotation);
+/// assert!(!project.atlas.trim);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AtlasPreset {
-    /// Safest universal 2D quads (Bevy `TextureAtlasLayout`, Godot `AtlasTexture`, simple quad batchers).
-    /// Upright, untrimmed offsets, anti-fringe alpha bleed, single mip level, PNG.
+    /// Upright, untrimmed quads with alpha bleed and one mip level for renderers
+    /// such as Bevy's `TextureAtlasLayout` or Godot's `AtlasTexture`.
     Quad2d,
     /// Full-featured 2D runtimes supporting 90° rotated UVs and trim offsets (PixiJS, Phaser, custom UV).
     Sprite2d,
-    /// Nearest-neighbor pixel art / retro sprites: no alpha bleed, no mipmaps, no rotation, minimal gap.
+    /// Nearest-neighbor pixel art with a one-pixel gap, no rotation, and no alpha bleed.
     PixelArt,
     /// Zoomable 2D / 2.5D sprites with per-sprite mip chains, 4×4 GPU block alignment, and POT pages.
     /// Keeps straight alpha by default (enable premultiplied alpha only if your shader expects PMA).
     Mip2d,
-    /// Multi-channel PBR sets (Albedo + Normal + ORM) under one shared layout, 4×4 aligned,
-    /// normal-map rotation safety enforced, and uncompressed KTX2 v2.0 mip chains ready for GPU or `toktx`.
+    /// Upright PBR maps sharing a 4×4-aligned layout and KTX2 mip chains.
+    /// Keeps existing multi-channel sets or configures albedo and `_n` normals.
     PbrMulti,
-    /// Fast local iteration: `Search::Fast`, incremental UV-stable cache, 1 mip level, fast PNG.
+    /// Fast local iteration with incremental layout reuse, one mip level, and fast PNG encoding.
     /// Preserves your existing engine contract (`allow_rotation`, `trim`, `channels`, `premultiplied_alpha`).
     FastDev,
 }
 
 impl AtlasPreset {
+    /// All six profiles in display order for selectors and help text.
     pub const ALL: &'static [AtlasPreset] = &[
         AtlasPreset::Quad2d,
         AtlasPreset::Sprite2d,
@@ -42,7 +62,7 @@ impl AtlasPreset {
         AtlasPreset::FastDev,
     ];
 
-    /// Stable CLI / TOML kebab-case identifier.
+    /// Stable command-line identifier, such as `quad-2d`.
     pub const fn id(self) -> &'static str {
         match self {
             Self::Quad2d => "quad-2d",

@@ -1,3 +1,10 @@
+//! Deterministic diagnostics and preset recommendations from source images.
+//!
+//! [`advise_directory`] discovers and decodes assets. [`advise_decoded_assets`]
+//! reuses existing pixels but may scan filenames for PBR pairs when the project
+//! has at most one configured channel. Neither function publishes an atlas.
+//! Review [`FindingKind::ContractNote`] entries before adopting the suggested settings.
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -27,35 +34,55 @@ pub enum FindingKind {
 /// One explainable diagnostic item produced by the deterministic asset advisor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdvisorFinding {
+    /// Distinguishes a suggested setting, measurement, or renderer requirement.
     pub kind: FindingKind,
+    /// Short summary suitable for a report or list.
     pub title: String,
+    /// Evidence for the finding or instructions for the renderer.
     pub detail: String,
 }
 
 /// Objective pixel & geometry measurements extracted from the user's sprite set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssetMetrics {
+    /// Number of decoded sprites with a primary image, including expanded frames.
     pub sprite_count: usize,
+    /// Median untrimmed primary width in pixels.
     pub median_width: u32,
+    /// Median untrimmed primary height in pixels.
     pub median_height: u32,
+    /// Widest primary image in pixels before trimming.
     pub max_width: u32,
+    /// Tallest primary image in pixels before trimming.
     pub max_height: u32,
+    /// Configured multi-channel set or inferred primary and paired maps. Empty if none were found.
     pub detected_pbr_channels: Vec<ChannelConfig>,
+    /// Whether small dimensions, limited palettes, and sharp alpha edges suggest pixel art.
     pub looks_like_pixel_art: bool,
+    /// Sprites where at least 1% of visible pixels have partial alpha.
     pub semi_transparent_edge_sprites: usize,
+    /// Sprites with bright pixels next to dark transparent texels that can bleed into filtered edges.
     pub dark_fringe_risk_sprites: usize,
+    /// Percentage of original area saved by cropping to nonzero alpha, reserving one pixel for empty images.
     pub trim_savings_pct: f64,
+    /// Repeated trimmed primary images beyond the first occurrence. Secondary maps are ignored.
     pub duplicate_sprites: usize,
+    /// Percentage of trimmed rectangle area with zero alpha, an upper bound on potential overdraw savings.
     pub polygon_overdraw_savings_pct: f64,
+    /// Suggested page width and height limit in pixels, accounting for spacing and total trimmed area.
     pub recommended_max_dim: u32,
 }
 
 /// Complete, explainable configuration advice produced from inspecting real input assets.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorReport {
+    /// Renderer profile chosen before adjusting individual settings.
     pub recommended_preset: AtlasPreset,
+    /// Copy of the project with the preset and measured adjustments applied.
     pub recommended_manifest: ProjectManifest,
+    /// Primary image measurements and channel pairing results.
     pub metrics: AssetMetrics,
+    /// Ordered explanations and compatibility notes for the recommendation.
     pub findings: Vec<AdvisorFinding>,
 }
 
@@ -117,8 +144,13 @@ const KNOWN_PBR_SUFFIXES: &[(&str, &str, ChannelSemanticKind, PixelFormatKind)] 
     ),
 ];
 
-/// Scans source directories for genuine primary+secondary PBR channel pairs (such as `hero.png` +
-/// `hero_n.png` / `hero_orm.png`) without misclassifying orphan files or nested output/cache dirs.
+/// Look for known PBR suffixes alongside a base image in the same directory.
+/// For example, `hero.png` and `hero_n.png` suggest an albedo and a normal map.
+/// Returns an empty list when no pairs are detected.
+///
+/// This best-effort scan respects recursion and skips nested `excluded_dirs`.
+/// It ignores walk errors and does not apply source glob filters. Use
+/// [`discover_sprites`] for the definitive set of inputs.
 pub fn detect_pbr_channels(
     sources: &[SourceSection],
     base_dir: &Path,
@@ -234,6 +266,8 @@ pub fn detect_pbr_channels(
 
 /// Inspects an input directory (or single image file) on disk and returns a deterministic,
 /// explainable [`AdvisorReport`] with a ready-to-use `recommended_manifest`.
+///
+/// Returns an error if discovery or decoding fails, including when no sprites remain.
 pub fn advise_directory(input: &Path, output_dir: PathBuf) -> Result<AdvisorReport> {
     let base_dir = Path::new(".");
     let mut probe = ProjectManifest::ad_hoc(input.to_path_buf(), output_dir);

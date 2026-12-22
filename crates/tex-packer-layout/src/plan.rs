@@ -1,3 +1,6 @@
+//! Packed pages and their contiguous placement ranges. Sample [`Placement::content`]
+//! and reserve the entire [`Placement::allocation`] to avoid overlap.
+
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -24,22 +27,27 @@ pub struct Placement {
 /// Compact summary of one output page in a [`LayoutPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutPage {
+    /// Zero-based position in [`LayoutPlan::pages`].
     pub index: u32,
+    /// Final pixel dimensions after applying the page shape.
     pub size: Extent,
     placements_range: Range<usize>,
 }
 
 impl LayoutPage {
+    /// Returns the zero-based page number used by placements.
     #[inline]
     pub const fn index(&self) -> u32 {
         self.index
     }
 
+    /// Returns the full page dimensions in pixels, including margins.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Returns the half-open range into [`LayoutPlan::placements`] for this page.
     #[inline]
     pub fn placement_range(&self) -> Range<usize> {
         self.placements_range.clone()
@@ -49,12 +57,19 @@ impl LayoutPage {
 /// Summary area and occupancy statistics for a [`LayoutPlan`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutStats {
+    /// Number of output pages.
     pub num_pages: usize,
+    /// Number of placed items across all pages.
     pub num_items: usize,
+    /// Total pixels in the final page textures.
     pub page_area: u128,
+    /// Total visible content area in pixels, excluding spacing.
     pub content_area: u128,
+    /// Total reserved pixels, including gaps, extrusion and alignment.
     pub allocation_area: u128,
+    /// Fraction of page area covered by content, from zero to one.
     pub content_occupancy: f64,
+    /// Fraction of page area covered by allocations, from zero to one.
     pub allocation_occupancy: f64,
 }
 
@@ -78,16 +93,19 @@ impl LayoutPlan {
         }
     }
 
+    /// Returns page descriptors in page-index order.
     #[inline]
     pub fn pages(&self) -> &[LayoutPage] {
         &self.pages
     }
 
+    /// Returns all placements grouped by page. Match inputs by [`Placement::item_id`].
     #[inline]
     pub fn placements(&self) -> &[Placement] {
         &self.placements
     }
 
+    /// Returns the placements for a zero-based page index or an empty slice if out of range.
     #[inline]
     pub fn page_placements(&self, page_index: usize) -> &[Placement] {
         match self.pages.get(page_index) {
@@ -96,6 +114,7 @@ impl LayoutPlan {
         }
     }
 
+    /// Computes aggregate pixel counts and occupancy across all pages.
     pub fn stats(&self) -> LayoutStats {
         let mut page_area = 0u128;
         let mut content_area = 0u128;

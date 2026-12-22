@@ -27,3 +27,6 @@ image = ["dep:image"]
 serde = ["dep:serde", "dep:serde_json"]
 parallel = ["tex-packer-layout/parallel", "dep:rayon"]
 polygon-jagua = ["dep:jagua-rs"]
+
+[package.metadata.docs.rs]
+all-features = true

@@ -46,6 +46,7 @@ pub struct SplitTreeGuillotineAllocator {
 type GuillotineFit = ((u128, u32, u32, u32), u32, u32, u32, bool);
 
 impl SplitTreeGuillotineAllocator {
+    /// Creates a single free root covering the page.
     pub fn new(size: Extent) -> Self {
         let root_rect = Rect::from_extent(0, 0, size);
         let root = TreeNode {
@@ -70,6 +71,7 @@ impl SplitTreeGuillotineAllocator {
         }
     }
 
+    /// Returns the current page dimensions in pixels.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
@@ -147,6 +149,7 @@ impl SplitTreeGuillotineAllocator {
         Ok(())
     }
 
+    /// Releases all allocations and invalidates their tokens, retaining the page size.
     pub fn clear(&mut self) {
         self.root = 0;
         self.free_leaves.clear();
@@ -173,6 +176,7 @@ impl SplitTreeGuillotineAllocator {
         self.live_count = 0;
     }
 
+    /// Splits a free rectangle to fit the request, optionally rotated, or returns `None` on failure.
     pub fn allocate(&mut self, req: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
         // A two-axis split creates at most four new nodes.
         if self.nodes.len() > u32::MAX as usize - 4 {
@@ -334,6 +338,7 @@ impl SplitTreeGuillotineAllocator {
         })
     }
 
+    /// Releases a live allocation. Returns `false` for a stale or unrelated token.
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
         let node_id = token.slot();
         let Some(node) = self.nodes.get_mut(node_id as usize) else {
@@ -441,6 +446,7 @@ impl SplitTreeGuillotineAllocator {
         self.nodes[id as usize].free_list_pos = u32::MAX;
     }
 
+    /// Reports live allocations, capacity and free space in pixels.
     pub fn stats(&self) -> DynamicStats {
         DynamicStats {
             capacity_area: self.size.area(),

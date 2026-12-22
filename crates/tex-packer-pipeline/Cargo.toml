@@ -1,6 +1,7 @@
 [package]
 name = "tex-packer-pipeline"
 version.workspace = true
+authors.workspace = true
 edition.workspace = true
 rust-version = "1.98"
 license.workspace = true
@@ -9,6 +10,9 @@ readme = "README.md"
 description = "Declarative atlas.toml asset build pipeline with BLAKE3 caching, incremental UV stability, and PNG/WebP/KTX2 publishing"
 keywords = ["texture", "atlas", "spritesheet", "ktx2", "gamedev"]
 categories = ["graphics", "game-development", "multimedia::images"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [dependencies]
 tex-packer-core = { version = "0.6.0", path = "../tex-packer-core", features = ["image", "serde", "parallel"] }

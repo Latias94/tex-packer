@@ -1,14 +1,14 @@
-//! Atlas unpacker restoring individual sprites from packed textures + Native v4 JSON / Binary `TPAT`.
+//! Recover individual sprites from native JSON or `TPAT` binary metadata.
 //!
-//! Automatically handles:
-//! - Both Native v4 `.json` and compact binary `TPAT` `.atlas.bin` metadata files
-//! - PNG, WebP, and uncompressed KTX2 (both 2D per-page and `Texture2DArray` single-file!)
-//! - Ambiguity detection when multiple stale texture formats exist on disk (with explicit override options)
-//! - Exact page dimension & KTX2 container geometry validation
-//! - Native 16-bit PNG (`R16`/`Rgba16`) and lossless 32F OpenEXR (`Rgba16F`) preservation
-//! - 90° clockwise un-rotation including format-exact inverse tangent-space normal un-swizzle
-//! - Linear-light un-premultiplication for premultiplied `ColorSrgb` atlases
-//! - Transactional output publishing with path-collision & input-overwrite protection
+//! [`unpack_atlas`] extracts one channel from PNG, WebP, or uncompressed KTX2
+//! pages or array layers. It reverses page rotation and normal swizzles, and
+//! restores the original canvas unless [`UnpackOptions::keep_trimmed`] is set.
+//! Integer samples are written as PNG, including 16-bit data. Half-float HDR
+//! samples are preserved in 32-bit floating-point OpenEXR.
+//!
+//! Lossless output preserves the extracted samples. It cannot undo earlier
+//! quantization, recover discarded margins, or guarantee exact color recovery
+//! when reversing premultiplied alpha on the primary sRGB channel.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
@@ -71,7 +71,9 @@ impl Default for UnpackOptions {
 /// Summary report produced by [`unpack_atlas`].
 #[derive(Debug, Clone)]
 pub struct UnpackReport {
+    /// Number of logical sprites exported, including keys that share a packed region.
     pub sprites_written: usize,
+    /// Output paths in atlas sprite order for the selected channel.
     pub written_files: Vec<PathBuf>,
 }
 
@@ -104,6 +106,14 @@ pub fn load_atlas_file(path: &Path) -> Result<Atlas> {
 
 /// Derives the canonical atlas base name by stripping known metadata suffixes
 /// (`.atlas.bin`, `.tp-hash.json`, `.tp-array.json`, `.json`).
+///
+/// ```
+/// use std::path::Path;
+/// use tex_packer_pipeline::{infer_atlas_name, metadata_filename, MetadataFormat};
+///
+/// let file = metadata_filename("icons.dark", MetadataFormat::Binary);
+/// assert_eq!(infer_atlas_name(Path::new(&file)), "icons.dark");
+/// ```
 pub fn infer_atlas_name(path: &Path) -> String {
     let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("atlas");
     for suffix in [".atlas.bin", ".tp-hash.json", ".tp-array.json", ".json"] {
@@ -121,6 +131,11 @@ pub fn infer_atlas_name(path: &Path) -> String {
 }
 
 /// Unpacks every logical sprite from a published atlas metadata file and its texture pages.
+///
+/// Uses embedded texture bindings when available unless the caller overrides
+/// the atlas name, format, or array mode. Ambiguous files, unsupported compressed
+/// KTX2 data, inconsistent page geometry, and colliding output paths are errors.
+/// The output batch protects the metadata and sibling channel textures.
 pub fn unpack_atlas(metadata_path: &Path, opts: &UnpackOptions) -> Result<UnpackReport> {
     let atlas = load_atlas_file(metadata_path)?;
     let ch_spec =

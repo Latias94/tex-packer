@@ -1,3 +1,6 @@
+//! Pixel geometry for source images and atlas pages. Coordinates increase right
+//! and down from the top left. A [`Rect`] may be empty, while an [`Extent`] may not.
+
 use core::num::NonZeroU32;
 
 use crate::error::{LayoutError, Result};
@@ -25,26 +28,31 @@ impl Extent {
         Self { width, height }
     }
 
+    /// Returns the positive horizontal pixel count.
     #[inline]
     pub const fn width(self) -> u32 {
         self.width.get()
     }
 
+    /// Returns the positive vertical pixel count.
     #[inline]
     pub const fn height(self) -> u32 {
         self.height.get()
     }
 
+    /// Returns `(width, height)` in pixels.
     #[inline]
     pub const fn as_tuple(self) -> (u32, u32) {
         (self.width.get(), self.height.get())
     }
 
+    /// Returns the pixel count without overflow.
     #[inline]
     pub const fn area(self) -> u128 {
         self.width.get() as u128 * self.height.get() as u128
     }
 
+    /// Exchanges width and height for a quarter turn.
     #[inline]
     pub const fn swapped(self) -> Self {
         Self {
@@ -53,6 +61,7 @@ impl Extent {
         }
     }
 
+    /// Returns the longer dimension in pixels.
     #[inline]
     pub const fn max_side(self) -> u32 {
         let w = self.width.get();
@@ -60,6 +69,7 @@ impl Extent {
         if w >= h { w } else { h }
     }
 
+    /// Returns the shorter dimension in pixels.
     #[inline]
     pub const fn min_side(self) -> u32 {
         let w = self.width.get();
@@ -71,6 +81,7 @@ impl Extent {
 /// Explicit 2D placement orientation inside an atlas page.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Orientation {
+    /// Keep the source axes unchanged (the default).
     #[default]
     Upright,
     /// Rotated 90 degrees clockwise when written into the atlas page.
@@ -78,11 +89,13 @@ pub enum Orientation {
 }
 
 impl Orientation {
+    /// Returns whether the placement exchanges the source axes.
     #[inline]
     pub const fn is_rotated(self) -> bool {
         matches!(self, Self::Rotated90Cw)
     }
 
+    /// Maps source dimensions to the dimensions occupied on the page.
     #[inline]
     pub const fn apply(self, size: Extent) -> Extent {
         match self {
@@ -95,18 +108,24 @@ impl Orientation {
 /// Half-open axis-aligned pixel rectangle `[x, x + w) × [y, y + h)`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
+    /// Left edge in pixels, inclusive.
     pub x: u32,
+    /// Top edge in pixels, inclusive.
     pub y: u32,
+    /// Width in pixels, possibly zero.
     pub w: u32,
+    /// Height in pixels, possibly zero.
     pub h: u32,
 }
 
 impl Rect {
+    /// Creates a rectangle from its top-left corner and dimensions, allowing empty rectangles.
     #[inline]
     pub const fn new(x: u32, y: u32, w: u32, h: u32) -> Self {
         Self { x, y, w, h }
     }
 
+    /// Places a positive extent at the given top-left pixel coordinate.
     #[inline]
     pub const fn from_extent(x: u32, y: u32, size: Extent) -> Self {
         Self {
@@ -117,11 +136,13 @@ impl Rect {
         }
     }
 
+    /// Returns the inclusive left edge.
     #[inline]
     pub const fn min_x(self) -> u32 {
         self.x
     }
 
+    /// Returns the inclusive top edge.
     #[inline]
     pub const fn min_y(self) -> u32 {
         self.y
@@ -151,21 +172,25 @@ impl Rect {
         self.y.checked_add(self.h)
     }
 
+    /// Returns the horizontal span in pixels.
     #[inline]
     pub const fn width(self) -> u32 {
         self.w
     }
 
+    /// Returns the vertical span in pixels.
     #[inline]
     pub const fn height(self) -> u32 {
         self.h
     }
 
+    /// Returns whether either dimension is zero.
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.w == 0 || self.h == 0
     }
 
+    /// Returns the number of covered pixels in widened arithmetic.
     #[inline]
     pub const fn area(self) -> u128 {
         self.w as u128 * self.h as u128
@@ -221,6 +246,7 @@ impl Default for Spacing {
 }
 
 impl Spacing {
+    /// No border, gap or extrusion, with single-pixel alignment.
     pub const ZERO: Self = Self {
         border: 0,
         gap: 0,

@@ -1,3 +1,6 @@
+//! Constraints and scoring for [`crate::pack`]. Page shape and spacing determine
+//! which layouts are legal. The objective ranks them and the search tier sets effort.
+
 use alloc::vec::Vec;
 
 use crate::error::{LayoutError, Result};
@@ -20,6 +23,19 @@ pub enum PageShape {
 }
 
 /// Hard page sizing contract. `limit` is never exceeded.
+///
+/// Shape rules may reduce the usable maximum. Here the next power of two
+/// above 64 is 128, which exceeds the width limit.
+///
+/// ```
+/// use tex_packer_layout::{Extent, PageConstraint};
+///
+/// let page = PageConstraint::fit_within(Extent::new(100, 128)?).power_of_two();
+/// assert_eq!(page.max_valid_size()?.as_tuple(), (64, 128));
+/// assert_eq!(page.fit_bounding_box(63, 33).unwrap().as_tuple(), (64, 64));
+/// assert_eq!(page.fit_bounding_box(65, 33), None);
+/// # Ok::<(), tex_packer_layout::LayoutError>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PageConstraint {
     /// Strict upper bound for every page dimension.
@@ -41,6 +57,7 @@ impl Default for PageConstraint {
 }
 
 impl PageConstraint {
+    /// Allows each page to shrink independently within the given pixel limits.
     #[inline]
     pub const fn fit_within(limit: Extent) -> Self {
         Self {
@@ -50,6 +67,7 @@ impl PageConstraint {
         }
     }
 
+    /// Requests the same exact dimensions for every page, with no shape restriction.
     #[inline]
     pub const fn fixed_size(size: Extent) -> Self {
         Self {
@@ -59,33 +77,39 @@ impl PageConstraint {
         }
     }
 
+    /// Selects the largest legal size for all pages when `fixed` is true.
     #[inline]
     pub const fn with_fixed(mut self, fixed: bool) -> Self {
         self.fixed = fixed;
         self
     }
 
+    /// Replaces the shape rule while preserving both hard limits.
     #[inline]
     pub const fn with_shape(mut self, shape: PageShape) -> Self {
         self.shape = shape;
         self
     }
 
+    /// Requires each dimension to be a power of two.
     #[inline]
     pub const fn power_of_two(self) -> Self {
         self.with_shape(PageShape::PowerOfTwo)
     }
 
+    /// Requires equal sides bounded by the smaller limit.
     #[inline]
     pub const fn square(self) -> Self {
         self.with_shape(PageShape::Square)
     }
 
+    /// Requires equal sides that are powers of two.
     #[inline]
     pub const fn power_of_two_square(self) -> Self {
         self.with_shape(PageShape::PowerOfTwoSquare)
     }
 
+    /// Requires each dimension to be divisible by `step`. A zero step fails validation.
     #[inline]
     pub const fn multiple_of(self, step: u32) -> Self {
         self.with_shape(PageShape::MultipleOf(step))
@@ -360,7 +384,9 @@ impl PageConstraint {
 /// Global rotation policy for a layout run.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum RotationPolicy {
+    /// Keep all items upright, regardless of per-item permissions.
     Disallowed,
+    /// Allow a clockwise quarter turn for items that permit it (the default).
     #[default]
     Allowed,
 }
@@ -374,7 +400,10 @@ pub enum Objective {
     /// Minimize total final page pixel area first, then page count.
     MinimizeArea,
     /// Minimize estimated GPU bytes (`sum(page_area * bytes_per_pixel)`), then page count.
-    MinimizeGpuBytes { bytes_per_pixel: u32 },
+    MinimizeGpuBytes {
+        /// Estimated storage cost of one page pixel in bytes. Zero is treated as one.
+        bytes_per_pixel: u32,
+    },
 }
 
 /// Deterministic offline search effort tiers.
@@ -391,7 +420,12 @@ pub enum Search {
     /// High-density offline packing: `Balanced` + `GlobalBestMaxRects` + `FilteredBeamSearch (FBS+COA)` + `ContactPoint`.
     Thorough,
     /// Maximum deterministic density: `Thorough` + fixed-seed ILS/BRKGA sequence optimization.
-    Insane { iterations: u32, seed: u64 },
+    Insane {
+        /// Iteration budget for sequence optimization.
+        iterations: u32,
+        /// Seed for reproducible candidate sequences.
+        seed: u64,
+    },
 }
 
 /// One rectangular input item for offline layout.
@@ -403,9 +437,13 @@ pub struct LayoutItem {
     pub size: Extent,
     /// Per-item rotation permission (intersected with `LayoutOptions::rotation`).
     pub allow_rotation: bool,
+    /// Optional co-page affinity group. All items sharing `Some(group)` are strictly
+    /// guaranteed to be placed on the exact same output page (e.g. Flipbook animations).
+    pub page_group: Option<u32>,
 }
 
 impl LayoutItem {
+    /// Creates an ungrouped, rotatable item. Returns an error for zero width or height.
     #[inline]
     pub const fn new(id: u32, width: u32, height: u32) -> Result<Self> {
         match Extent::new(width, height) {
@@ -413,23 +451,42 @@ impl LayoutItem {
                 id,
                 size,
                 allow_rotation: true,
+                page_group: None,
             }),
             Err(err) => Err(err),
         }
     }
 
+    /// Creates an ungrouped item with rotation enabled from validated dimensions.
     #[inline]
     pub const fn from_extent(id: u32, size: Extent) -> Self {
         Self {
             id,
             size,
             allow_rotation: true,
+            page_group: None,
         }
     }
 
+    /// Permits a quarter turn only if the global policy also allows it.
     #[inline]
     pub const fn with_rotation(mut self, allow_rotation: bool) -> Self {
         self.allow_rotation = allow_rotation;
+        self
+    }
+
+    /// Requires this item to share a page with all other members of `group`.
+    /// The group ID identifies related items and does not select a page index.
+    #[inline]
+    pub const fn with_page_group(mut self, group: u32) -> Self {
+        self.page_group = Some(group);
+        self
+    }
+
+    /// Sets co-page affinity, or clears it with `None`.
+    #[inline]
+    pub const fn with_optional_page_group(mut self, group: Option<u32>) -> Self {
+        self.page_group = group;
         self
     }
 }
@@ -437,11 +494,17 @@ impl LayoutItem {
 /// Unified options for offline 2D rectangle layout.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct LayoutOptions {
+    /// Page sizing rules. Defaults to variable sizes up to 2048 × 2048 pixels.
     pub page: PageConstraint,
+    /// Pixel reservations. Defaults to a two-pixel gap and no border or extrusion.
     pub spacing: Spacing,
+    /// Global rotation permission, enabled by default.
     pub rotation: RotationPolicy,
+    /// Candidate ranking, prioritizing fewer pages by default.
     pub objective: Objective,
+    /// Deterministic search budget, [`Search::Balanced`] by default.
     pub search: Search,
+    /// Hard page count budget, unlimited by default.
     pub max_pages: Option<u32>,
 }
 

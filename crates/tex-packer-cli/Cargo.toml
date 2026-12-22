@@ -2,7 +2,7 @@
 name = "tex-packer-cli"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.98"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -21,18 +21,18 @@ exclude = [
 maintenance = { status = "actively-developed" }
 
 [dependencies]
-tex-packer-core = { path = "../tex-packer-core", version = "0.5.0", features = ["image", "serde", "parallel"] }
-tex-packer-pipeline = { path = "../tex-packer-pipeline", version = "0.5.0" }
+tex-packer-core = { path = "../tex-packer-core", version = "0.6.0", features = ["image", "serde", "parallel"] }
+tex-packer-pipeline = { path = "../tex-packer-pipeline", version = "0.6.0" }
 anyhow = "1"
 clap = { version = "4.6", features = ["derive"] }
 notify = "9.0"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
-tempfile = "3"
+image = { workspace = true, features = ["png"] }
+tempfile = { workspace = true }
 
 [[bin]]
 name = "tex-packer"

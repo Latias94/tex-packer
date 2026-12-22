@@ -57,7 +57,8 @@ pub fn render_top_bar(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                     ui.close();
                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                         app.manifest.output.dir = dir;
-                        app.trigger_job(&ctx, JobKind::Export, true);
+                        // Always re-discover fresh files/sidecars/Aseprite tags on real Export!
+                        app.trigger_job(&ctx, JobKind::Export, false);
                     }
                 }
                 if ui
@@ -110,6 +111,12 @@ pub fn render_top_bar(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                     &mut app.overlays.highlight_aliases,
                     "Highlight Dedup Aliases",
                 );
+                ui.checkbox(
+                    &mut app.overlays.highlight_page_groups,
+                    "Highlight Co-page Groups",
+                );
+                ui.checkbox(&mut app.overlays.show_pivots, "Pivot Crosshairs");
+                ui.checkbox(&mut app.overlays.show_nine_slice, "Nine-Slice Guides");
             });
 
             ui.separator();
@@ -123,7 +130,8 @@ pub fn render_top_bar(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                 .add_enabled(app.has_project, egui::Button::new("Export"))
                 .clicked()
             {
-                app.trigger_job(&ctx, JobKind::Export, true);
+                // Always re-discover fresh files/sidecars/Aseprite tags on real Export!
+                app.trigger_job(&ctx, JobKind::Export, false);
             }
 
             if let Some(atlas) = &app.atlas {

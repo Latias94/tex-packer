@@ -2,6 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{AllocToken, DynamicAlloc, DynamicStats, TicketSource};
+use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,6 +56,7 @@ type ShelfHit = ((u32, u32, u32), usize, usize, u32, u32, bool);
 type NewShelfChoice = ((u32, u32), usize, u32, u32, u32, bool);
 
 impl BucketedShelfAllocator {
+    /// Creates an empty page with one free band spanning its height.
     pub fn new(size: Extent) -> Self {
         Self {
             tickets: TicketSource::default(),
@@ -72,11 +74,47 @@ impl BucketedShelfAllocator {
         }
     }
 
+    /// Returns the current page dimensions in pixels.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Expands the shelf allocator in-place to `new_size` while keeping every existing
+    /// [`AllocToken`] and allocated [`Rect`] strictly valid at its original coordinates.
+    pub fn grow(&mut self, new_size: Extent) -> Result<()> {
+        let old_w = self.size.width();
+        let old_h = self.size.height();
+        let new_w = new_size.width();
+        let new_h = new_size.height();
+        if new_w < old_w || new_h < old_h {
+            return Err(LayoutError::InvalidGrow {
+                old_width: old_w,
+                old_height: old_h,
+                new_width: new_w,
+                new_height: new_h,
+            });
+        }
+        if new_w == old_w && new_h == old_h {
+            return Ok(());
+        }
+        if let Some(dw) = new_w.checked_sub(old_w)
+            && dw > 0
+        {
+            for shelf in self.shelves.iter_mut().flatten() {
+                insert_and_coalesce_span(&mut shelf.free_spans, old_w, dw);
+            }
+        }
+        if let Some(dh) = new_h.checked_sub(old_h)
+            && dh > 0
+        {
+            insert_and_coalesce_band(&mut self.free_bands, old_h, dh);
+        }
+        self.size = new_size;
+        Ok(())
+    }
+
+    /// Releases all allocations and invalidates their tokens, retaining the page size.
     pub fn clear(&mut self) {
         self.free_bands.clear();
         self.free_bands.push(FreeBand {
@@ -94,6 +132,7 @@ impl BucketedShelfAllocator {
         self.live_count = 0;
     }
 
+    /// Fits the request into a shelf, optionally rotated, or returns `None` on failure.
     pub fn allocate(&mut self, req: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
         if self.free_slots.is_empty() && self.slots.len() >= u32::MAX as usize {
             return None;
@@ -264,6 +303,7 @@ impl BucketedShelfAllocator {
         }
     }
 
+    /// Releases a live allocation. Returns `false` for a stale or unrelated token.
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
         let slot_idx = token.slot() as usize;
         let Some(slot) = self.slots.get_mut(slot_idx) else {
@@ -293,6 +333,8 @@ impl BucketedShelfAllocator {
         true
     }
 
+    /// Counts free bands and shelf spans. Unused height above a shorter item in
+    /// an occupied span is unavailable until that span is released.
     pub fn stats(&self) -> DynamicStats {
         let capacity_area = self.size.area();
         let mut free_area = 0u128;

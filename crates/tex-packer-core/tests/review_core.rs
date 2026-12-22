@@ -64,7 +64,10 @@ fn render_refuses_an_atlas_that_forces_an_unswizzled_normal_to_rotate() {
     let opts = Options {
         page: PageConstraint::fixed_size(e(4, 2)),
         spacing: Spacing::ZERO,
-        channels: vec![ChannelSpec::albedo(), ChannelSpec::normal(false)],
+        channels: vec![
+            ChannelSpec::albedo(),
+            ChannelSpec::normal(NormalRotation::Disallow),
+        ],
         ..Default::default()
     };
     let first = [SpriteInput::single("k", view)];

@@ -8,7 +8,7 @@ use tex_packer_core::{Atlas, RenderedPage};
 use tex_packer_pipeline::{AdvisorReport, AtlasPreset, DecodedAssetSet, ProjectManifest};
 
 use crate::ui;
-use crate::worker::{JobKind, JobManager};
+use crate::worker::{JobKind, JobManager, JobStatus};
 
 /// Overlay visibility switches (strictly visual; never mutates output pixels).
 #[derive(Debug, Clone)]
@@ -18,6 +18,9 @@ pub struct OverlayOptions {
     pub show_allocation_rects: bool,
     pub show_polygons: bool,
     pub highlight_aliases: bool,
+    pub highlight_page_groups: bool,
+    pub show_pivots: bool,
+    pub show_nine_slice: bool,
 }
 
 impl Default for OverlayOptions {
@@ -28,6 +31,9 @@ impl Default for OverlayOptions {
             show_allocation_rects: false,
             show_polygons: true,
             highlight_aliases: true,
+            highlight_page_groups: true,
+            show_pivots: true,
+            show_nine_slice: true,
         }
     }
 }
@@ -44,6 +50,8 @@ pub struct TexPackerApp {
     pub atlas: Option<Arc<Atlas>>,
     /// Precomputed O(1) map `region_index -> vec of logical sprite indices`.
     pub region_aliases: Arc<Vec<Vec<usize>>>,
+    /// Precomputed O(1) map `region_index -> optional co-page group ID`.
+    pub region_page_groups: Arc<Vec<Option<u32>>>,
     pub rendered_pages: Vec<RenderedPage>,
 
     /// Cached GPU textures keyed by `(page_index, channel_index, mip_level)`.
@@ -88,6 +96,7 @@ impl TexPackerApp {
             assets: None,
             atlas: None,
             region_aliases: Arc::new(Vec::new()),
+            region_page_groups: Arc::new(Vec::new()),
             rendered_pages: Vec::new(),
             gpu_textures: HashMap::new(),
             checker_texture: None,
@@ -169,7 +178,13 @@ impl TexPackerApp {
 
     /// Opens an ad-hoc image directory using the exact same `ProjectManifest::ad_hoc` path as CLI.
     pub fn open_folder(&mut self, ctx: &egui::Context, folder: PathBuf) {
-        let resolved = std::fs::canonicalize(&folder).unwrap_or(folder);
+        let resolved = if folder.is_absolute() {
+            folder
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&folder))
+                .unwrap_or(folder)
+        };
         self.reset_preview_state();
         self.manifest = ProjectManifest::ad_hoc(PathBuf::from("."), PathBuf::from("atlas_out"));
         self.manifest_path = None;
@@ -186,6 +201,7 @@ impl TexPackerApp {
         self.assets = None;
         self.atlas = None;
         self.region_aliases = Arc::new(Vec::new());
+        self.region_page_groups = Arc::new(Vec::new());
         self.rendered_pages.clear();
         self.gpu_textures.clear();
         self.current_page = 0;
@@ -253,6 +269,7 @@ impl TexPackerApp {
         {
             self.manifest.channels = adv.metrics.detected_pbr_channels.clone();
         }
+        self.manifest.normalize_output_constraints();
         self.active_preset = Some(preset);
         if self.has_project {
             if self.manifest.channels != prev_channels {
@@ -300,6 +317,12 @@ impl TexPackerApp {
 
     pub fn trigger_job(&mut self, ctx: &egui::Context, kind: JobKind, reuse_assets: bool) {
         if !self.has_project {
+            return;
+        }
+        // Never let an auto-preview cancel or hide an explicit in-flight Export; defer it!
+        if kind == JobKind::Preview && self.jobs.busy_kind() == Some(JobKind::Export) {
+            self.dirty_repack = true;
+            self.dirty_since = Some(Instant::now());
             return;
         }
         self.dirty_repack = false;
@@ -373,8 +396,9 @@ impl TexPackerApp {
 
     fn handle_worker_results(&mut self) {
         if let Some(outcome) = self.jobs.poll() {
-            match outcome.result {
-                Ok(report) => {
+            match outcome.status {
+                JobStatus::Completed(report) => {
+                    let report = *report;
                     self.assets = Some(report.assets.clone());
                     if let Some(adv) = outcome.advisor {
                         self.advisor_report = Some(adv);
@@ -396,14 +420,28 @@ impl TexPackerApp {
                         self.current_mip = 0;
                     }
 
-                    // Precompute O(1) region -> aliases index once on repack!
+                    // Precompute O(1) region -> aliases and region -> page_group indices once on repack!
+                    let group_by_key: HashMap<&str, Option<u32>> = report
+                        .assets
+                        .sprites
+                        .iter()
+                        .map(|s| (s.key.as_str(), s.page_group))
+                        .collect();
                     let mut aliases = vec![Vec::new(); report.atlas.regions().len()];
+                    let mut page_groups = vec![None; report.atlas.regions().len()];
                     for (s_idx, info) in report.atlas.sprite_infos().iter().enumerate() {
-                        if let Some(bucket) = aliases.get_mut(info.region_index as usize) {
+                        let r_idx = info.region_index as usize;
+                        if let Some(bucket) = aliases.get_mut(r_idx) {
                             bucket.push(s_idx);
+                        }
+                        if page_groups.get(r_idx).is_some_and(Option::is_none)
+                            && let Some(&pg) = group_by_key.get(info.key())
+                        {
+                            page_groups[r_idx] = pg;
                         }
                     }
                     self.region_aliases = Arc::new(aliases);
+                    self.region_page_groups = Arc::new(page_groups);
 
                     // Re-resolve selection by stable sprite key across repacks.
                     if let Some(ref key) = self.selected_sprite_key {
@@ -437,11 +475,10 @@ impl TexPackerApp {
                     self.atlas = Some(Arc::new(report.atlas));
                     self.last_error = None;
                 }
-                Err(err) => {
-                    if !err.contains("cancelled") {
-                        self.last_error = Some(err);
-                        self.status_message = "Build failed.".into();
-                    }
+                JobStatus::Cancelled => {}
+                JobStatus::Failed(err) => {
+                    self.last_error = Some(err);
+                    self.status_message = "Build failed.".into();
                 }
             }
         }
@@ -454,7 +491,8 @@ impl eframe::App for TexPackerApp {
         self.handle_worker_results();
 
         // Debounced preview repack (100 ms settle while dragging numeric sliders) using Arc-cached assets.
-        if self.dirty_repack && self.has_project {
+        // Wait for any explicit Export to complete before launching a deferred preview.
+        if self.dirty_repack && self.has_project && self.jobs.busy_kind() != Some(JobKind::Export) {
             let ready = self
                 .dirty_since
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));

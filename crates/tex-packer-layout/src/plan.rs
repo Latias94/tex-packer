@@ -1,10 +1,13 @@
+//! Packed pages and their contiguous placement ranges. Sample [`Placement::content`]
+//! and reserve the entire [`Placement::allocation`] to avoid overlap.
+
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
-use crate::options::LayoutOptions;
+use crate::options::{LayoutItem, LayoutOptions};
 
 /// One physical placement produced by offline layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,22 +27,27 @@ pub struct Placement {
 /// Compact summary of one output page in a [`LayoutPlan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutPage {
+    /// Zero-based position in [`LayoutPlan::pages`].
     pub index: u32,
+    /// Final pixel dimensions after applying the page shape.
     pub size: Extent,
     placements_range: Range<usize>,
 }
 
 impl LayoutPage {
+    /// Returns the zero-based page number used by placements.
     #[inline]
     pub const fn index(&self) -> u32 {
         self.index
     }
 
+    /// Returns the full page dimensions in pixels, including margins.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Returns the half-open range into [`LayoutPlan::placements`] for this page.
     #[inline]
     pub fn placement_range(&self) -> Range<usize> {
         self.placements_range.clone()
@@ -49,12 +57,19 @@ impl LayoutPage {
 /// Summary area and occupancy statistics for a [`LayoutPlan`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayoutStats {
+    /// Number of output pages.
     pub num_pages: usize,
+    /// Number of placed items across all pages.
     pub num_items: usize,
+    /// Total pixels in the final page textures.
     pub page_area: u128,
+    /// Total visible content area in pixels, excluding spacing.
     pub content_area: u128,
+    /// Total reserved pixels, including gaps, extrusion and alignment.
     pub allocation_area: u128,
+    /// Fraction of page area covered by content, from zero to one.
     pub content_occupancy: f64,
+    /// Fraction of page area covered by allocations, from zero to one.
     pub allocation_occupancy: f64,
 }
 
@@ -78,16 +93,19 @@ impl LayoutPlan {
         }
     }
 
+    /// Returns page descriptors in page-index order.
     #[inline]
     pub fn pages(&self) -> &[LayoutPage] {
         &self.pages
     }
 
+    /// Returns all placements grouped by page. Match inputs by [`Placement::item_id`].
     #[inline]
     pub fn placements(&self) -> &[Placement] {
         &self.placements
     }
 
+    /// Returns the placements for a zero-based page index or an empty slice if out of range.
     #[inline]
     pub fn page_placements(&self, page_index: usize) -> &[Placement] {
         match self.pages.get(page_index) {
@@ -96,6 +114,7 @@ impl LayoutPlan {
         }
     }
 
+    /// Computes aggregate pixel counts and occupancy across all pages.
     pub fn stats(&self) -> LayoutStats {
         let mut page_area = 0u128;
         let mut content_area = 0u128;
@@ -255,6 +274,41 @@ impl LayoutPlan {
             return Err(LayoutError::InvariantViolation {
                 reason: "pages do not cover all placements",
             });
+        }
+        Ok(())
+    }
+
+    /// Runs [`Self::validate`] plus item-level checks verifying every input item is placed
+    /// exactly once and all items sharing a non-`None` `page_group` reside on the same page.
+    pub fn validate_items(&self, items: &[LayoutItem], options: &LayoutOptions) -> Result<()> {
+        self.validate(options)?;
+        if self.placements.len() != items.len() {
+            return Err(LayoutError::InvariantViolation {
+                reason: "placement count does not match input item count",
+            });
+        }
+        let mut item_group: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+        for item in items {
+            item_group.insert(item.id, item.page_group);
+        }
+        let mut group_page: BTreeMap<u32, u32> = BTreeMap::new();
+        for p in &self.placements {
+            let Some(&grp_opt) = item_group.get(&p.item_id) else {
+                return Err(LayoutError::InvariantViolation {
+                    reason: "placement references unknown item id",
+                });
+            };
+            if let Some(grp) = grp_opt {
+                if let Some(&expected_page) = group_page.get(&grp) {
+                    if expected_page != p.page_index {
+                        return Err(LayoutError::InvariantViolation {
+                            reason: "co-page group split across multiple pages",
+                        });
+                    }
+                } else {
+                    group_page.insert(grp, p.page_index);
+                }
+            }
         }
         Ok(())
     }

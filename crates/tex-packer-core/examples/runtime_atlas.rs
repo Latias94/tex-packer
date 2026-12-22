@@ -15,8 +15,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for cmd in rt.drain_updates() {
         match cmd {
             AtlasUpdate::CreatePage { page, size, .. } => println!("create {page:?} {size:?}"),
-            AtlasUpdate::Upload { page, rect, pixels } => {
-                println!("upload {page:?} {rect:?} {:?}", pixels.size());
+            AtlasUpdate::ResizePage {
+                page,
+                old_size,
+                new_size,
+                ..
+            } => println!("resize {page:?} {old_size:?} -> {new_size:?}"),
+            AtlasUpdate::Upload {
+                page,
+                channel_index,
+                rect,
+                pixels,
+            } => {
+                println!(
+                    "upload {page:?} ch={channel_index} {rect:?} {:?}",
+                    pixels.size()
+                );
             }
             AtlasUpdate::Copy { .. }
             | AtlasUpdate::Clear { .. }

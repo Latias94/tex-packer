@@ -9,9 +9,11 @@ use serde::Serialize;
 use tex_packer_core::{Atlas, Search};
 use tex_packer_pipeline::discover::{decode_sprites, discover_sprites};
 use tex_packer_pipeline::{
-    AtlasDiff, AtlasPreset, BuildMode, BuildReport, BuildRequest, CliOverrides, FindingKind,
-    KeyMode, MetadataFormat, ObjectiveKind, PageShapeKind, ProjectManifest, SearchTier,
-    TextureFormat, advise_directory, estimate_gpu_bytes, execute_build,
+    AtlasDiff, AtlasPreset, BuildMode, BuildReport, BuildRequest, CliOverrides, CompressionEffort,
+    FindingKind, GpuCompression, KeyMode, MetadataFormat, ObjectiveKind, PageGroupMode,
+    PageShapeKind, ProjectManifest, SearchTier, TextureFormat, UnpackOptions, advise_directory,
+    estimate_gpu_bytes, execute_build, generate_rust_bindings, infer_atlas_name, load_atlas_file,
+    path_is_within, unpack_atlas, write_rust_bindings_file,
 };
 
 #[derive(Parser, Debug)]
@@ -99,24 +101,63 @@ enum Command {
         overrides: OverrideArgs,
     },
 
-    /// Inspect a native v3 atlas JSON document (pages, occupancy, channels, deduplication, GPU bytes).
+    /// Inspect a native v4 atlas JSON or compact binary `.atlas.bin` document.
     Inspect {
-        /// Path to native v3 atlas `.json` file.
+        /// Path to native v4 `.json` or binary `.atlas.bin` file.
         atlas: PathBuf,
         /// List every logical sprite entry.
         #[arg(long)]
         sprites: bool,
     },
 
-    /// Compare two native v3 atlas JSON documents (added, removed, moved, resized, GPU byte delta).
+    /// Compare two native v4 atlas JSON or binary `.atlas.bin` documents.
     Diff {
-        /// Baseline native v3 atlas `.json` file.
+        /// Baseline native v4 `.json` or `.atlas.bin` file.
         old: PathBuf,
-        /// New native v3 atlas `.json` file.
+        /// New native v4 `.json` or `.atlas.bin` file.
         new: PathBuf,
         /// Exit with non-zero code (2) if any difference is detected.
         #[arg(long)]
         fail_on_change: bool,
+    },
+
+    /// Generate strongly typed Rust `SpriteId` (and `AnimationId`) bindings from an atlas file.
+    Codegen {
+        /// Path to native v4 `.json` or compact binary `.atlas.bin` file.
+        atlas: PathBuf,
+        /// Output `.rs` file path (prints to stdout when omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Optional atlas constant name embedded in generated code.
+        #[arg(long)]
+        name: Option<String>,
+    },
+
+    /// Unpack an atlas back into individual PNG sprites (un-rotates and restores canvas size).
+    Unpack {
+        /// Path to native v4 `.json` or compact binary `.atlas.bin` file.
+        atlas: PathBuf,
+        /// Output directory for extracted `.png` files.
+        #[arg(short, long, default_value = "unpacked")]
+        output: PathBuf,
+        /// Optional directory containing packed page textures (defaults to metadata directory).
+        #[arg(long)]
+        pages_dir: Option<PathBuf>,
+        /// Optional explicit atlas filename stem when locating texture pages.
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional explicit texture container format (`png` / `webp` / `ktx2`) to disambiguate mixed outputs.
+        #[arg(long, value_enum)]
+        format: Option<TextureArg>,
+        /// Explicitly select single-file KTX2 `Texture2DArray` (`true`) or per-page textures (`false`).
+        #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+        texture_array: Option<bool>,
+        /// Write tight cropped dimensions instead of restoring full original canvas bounds.
+        #[arg(long)]
+        trimmed: bool,
+        /// Channel index to unpack (`0` = primary albedo).
+        #[arg(long, default_value_t = 0)]
+        channel: usize,
     },
 
     /// Benchmark offline layout tiers (`Fast`, `Balanced`, `Thorough`, optional `Insane`) on an input folder.
@@ -250,6 +291,9 @@ struct OverrideArgs {
     /// Extract tight convex sprite polygons into metadata.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     extract_polygons: Option<bool>,
+    /// Outward safety margin in pixels applied to extracted tight polygons (e.g. `0.5`).
+    #[arg(long)]
+    polygon_inflate: Option<f32>,
 
     /// Number of per-sprite mipmap levels (`>= 1`).
     #[arg(long)]
@@ -257,6 +301,12 @@ struct OverrideArgs {
     /// Bleed opaque RGB colors into transparent pixels to avoid dark fringes.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     alpha_bleed: Option<bool>,
+    /// Alpha threshold (`0..=255`) for alpha bleed and secondary-channel alpha masking.
+    #[arg(long)]
+    bleed_threshold: Option<u8>,
+    /// Use primary channel alpha to mask secondary PBR channel dilation & mip downsampling.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    mask_secondary_channels: Option<bool>,
     /// Premultiply sRGB color channels by alpha.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     premultiplied_alpha: Option<bool>,
@@ -264,10 +314,19 @@ struct OverrideArgs {
     #[arg(long)]
     block_align: Option<u32>,
 
-    /// Output texture container format (`ktx2` writes uncompressed pre-baked per-sprite mip chains for GPU upload or `toktx`).
+    /// Output texture container format (`ktx2` supports uncompressed or pure-Rust BCn + Texture2DArray).
     #[arg(long, value_enum)]
     texture: Option<TextureArg>,
-    /// Metadata output formats (comma-separated or repeated).
+    /// Pack all pages per channel into one single-file KTX2 `Texture2DArray` (requires `--texture ktx2 --fixed-size`).
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    texture_array: Option<bool>,
+    /// GPU block compression for KTX2 outputs (`none`, `auto`, `bc4`, `bc5`, `bc6h`, `bc7`, `uastc`, `astc4x4`).
+    #[arg(long, value_enum)]
+    compression: Option<CompressionArg>,
+    /// Pure-Rust BCn compression effort (`fast`, `balanced`, `quality`).
+    #[arg(long, value_enum)]
+    compression_effort: Option<CompressionEffortArg>,
+    /// Metadata output formats (comma-separated or repeated: `native`, `binary`, `rust`, `tp-hash`, `tp-array`).
     #[arg(long, value_enum, value_delimiter = ',')]
     metadata: Option<Vec<MetadataArg>>,
     /// Build mode (`reproducible` or `incremental`).
@@ -279,6 +338,9 @@ struct OverrideArgs {
     /// Sprite key naming strategy.
     #[arg(long, value_enum)]
     key_mode: Option<KeyModeArg>,
+    /// Automatic co-page affinity grouping mode (`none`, `source`, `parent-dir`, `top-dir`).
+    #[arg(long, value_enum)]
+    page_group_mode: Option<PageGroupModeArg>,
     /// Traverse source directories recursively (`--recursive false` or `--no-recursive`).
     #[arg(
         long,
@@ -323,17 +385,24 @@ impl OverrideArgs {
             objective: self.objective.map(Into::into),
             max_pages: self.max_pages,
             extract_polygons: self.extract_polygons,
+            polygon_inflate: self.polygon_inflate,
             mip_levels: self.mip_levels,
             alpha_bleed: self.alpha_bleed,
+            bleed_threshold: self.bleed_threshold,
+            mask_secondary_channels: self.mask_secondary_channels,
             premultiplied_alpha: self.premultiplied_alpha,
             block_align: self.block_align,
             texture: self.texture.map(Into::into),
+            texture_array: self.texture_array,
+            compression: self.compression.map(Into::into),
+            compression_effort: self.compression_effort.map(Into::into),
             metadata: self
                 .metadata
                 .map(|v| v.into_iter().map(Into::into).collect()),
             build_mode: self.build_mode.map(Into::into),
             cache_dir: self.cache_dir,
             key_mode: self.key_mode.map(Into::into),
+            page_group_mode: self.page_group_mode.map(Into::into),
             recursive: if self.no_recursive {
                 Some(false)
             } else {
@@ -448,8 +517,52 @@ impl From<TextureArg> for TextureFormat {
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
+enum CompressionArg {
+    None,
+    Auto,
+    Bc4,
+    Bc5,
+    Bc6h,
+    Bc7,
+    Uastc,
+    Astc4x4,
+}
+impl From<CompressionArg> for GpuCompression {
+    fn from(v: CompressionArg) -> Self {
+        match v {
+            CompressionArg::None => Self::None,
+            CompressionArg::Auto => Self::Auto,
+            CompressionArg::Bc4 => Self::Bc4,
+            CompressionArg::Bc5 => Self::Bc5,
+            CompressionArg::Bc6h => Self::Bc6h,
+            CompressionArg::Bc7 => Self::Bc7,
+            CompressionArg::Uastc => Self::Uastc,
+            CompressionArg::Astc4x4 => Self::Astc4x4,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum CompressionEffortArg {
+    Fast,
+    Balanced,
+    Quality,
+}
+impl From<CompressionEffortArg> for CompressionEffort {
+    fn from(v: CompressionEffortArg) -> Self {
+        match v {
+            CompressionEffortArg::Fast => Self::Fast,
+            CompressionEffortArg::Balanced => Self::Balanced,
+            CompressionEffortArg::Quality => Self::Quality,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
 enum MetadataArg {
     Native,
+    Binary,
+    Rust,
     #[value(name = "tp-hash")]
     TpHash,
     #[value(name = "tp-array")]
@@ -459,6 +572,8 @@ impl From<MetadataArg> for MetadataFormat {
     fn from(v: MetadataArg) -> Self {
         match v {
             MetadataArg::Native => Self::Native,
+            MetadataArg::Binary => Self::Binary,
+            MetadataArg::Rust => Self::Rust,
             MetadataArg::TpHash => Self::TpHash,
             MetadataArg::TpArray => Self::TpArray,
         }
@@ -494,6 +609,28 @@ impl From<KeyModeArg> for KeyMode {
             KeyModeArg::RelativeStem => Self::RelativeStem,
             KeyModeArg::RelativePath => Self::RelativePath,
             KeyModeArg::FileStem => Self::FileStem,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum PageGroupModeArg {
+    Auto,
+    None,
+    Source,
+    #[value(name = "parent-dir")]
+    ParentDir,
+    #[value(name = "top-dir")]
+    TopDir,
+}
+impl From<PageGroupModeArg> for PageGroupMode {
+    fn from(v: PageGroupModeArg) -> Self {
+        match v {
+            PageGroupModeArg::Auto => Self::Auto,
+            PageGroupModeArg::None => Self::None,
+            PageGroupModeArg::Source => Self::Source,
+            PageGroupModeArg::ParentDir => Self::ParentDir,
+            PageGroupModeArg::TopDir => Self::TopDir,
         }
     }
 }
@@ -675,6 +812,81 @@ fn run(cli: Cli) -> Result<i32> {
             } else {
                 Ok(0)
             }
+        }
+
+        Command::Codegen {
+            atlas,
+            output,
+            name,
+        } => {
+            if let Some(out_path) = output {
+                write_rust_bindings_file(&atlas, &out_path, name.as_deref())?;
+                let loaded = load_atlas_json(&atlas)?;
+                if as_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "output": out_path,
+                            "sprites": loaded.sprite_infos().len(),
+                            "animations": loaded.animations().len(),
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Generated Rust bindings ({} sprites, {} animations) -> {}",
+                        loaded.sprite_infos().len(),
+                        loaded.animations().len(),
+                        out_path.display()
+                    );
+                }
+            } else {
+                let loaded = load_atlas_json(&atlas)?;
+                let atlas_name = name.unwrap_or_else(|| infer_atlas_name(&atlas));
+                let code = generate_rust_bindings(&loaded, &atlas_name);
+                print!("{code}");
+            }
+            Ok(0)
+        }
+
+        Command::Unpack {
+            atlas,
+            output,
+            pages_dir,
+            name,
+            format,
+            texture_array,
+            trimmed,
+            channel,
+        } => {
+            let report = unpack_atlas(
+                &atlas,
+                &UnpackOptions {
+                    output_dir: output.clone(),
+                    pages_dir,
+                    atlas_name: name,
+                    texture_format: format.map(Into::into),
+                    texture_array,
+                    keep_trimmed: trimmed,
+                    channel_index: channel,
+                },
+            )?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "sprites_written": report.sprites_written,
+                        "output_dir": output,
+                        "files": report.written_files,
+                    }))?
+                );
+            } else {
+                println!(
+                    "Unpacked {} sprite(s) into {}",
+                    report.sprites_written,
+                    output.display()
+                );
+            }
+            Ok(0)
         }
 
         Command::Bench {
@@ -872,9 +1084,7 @@ fn run_advise(
 }
 
 fn load_atlas_json(path: &Path) -> Result<Atlas> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("read atlas JSON '{}'", path.display()))?;
-    Atlas::from_json(&text).with_context(|| format!("parse native v3 atlas '{}'", path.display()))
+    load_atlas_file(path).with_context(|| format!("load atlas metadata '{}'", path.display()))
 }
 
 fn print_build_report(report: &BuildReport, as_json: bool) -> Result<()> {
@@ -1083,18 +1293,12 @@ fn is_relevant_event(
             base_dir.join(c)
         }
     });
-    let out_canon = std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf());
-    let cache_canon = cache_dir
-        .as_ref()
-        .map(|c| std::fs::canonicalize(c).unwrap_or_else(|_| c.clone()));
-
     ev.paths.iter().any(|p| {
-        let pc = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        if pc.starts_with(&out_canon) {
+        if path_is_within(p, out_dir) {
             return false;
         }
-        if let Some(cc) = &cache_canon
-            && pc.starts_with(cc)
+        if let Some(cc) = &cache_dir
+            && path_is_within(p, cc)
         {
             return false;
         }
@@ -1146,20 +1350,43 @@ fn run_inspect(path: &Path, list_sprites: bool, as_json: bool) -> Result<()> {
                 }
             })
             .collect();
-        let out = serde_json::json!({
-            "version": atlas.meta().version,
-            "spacing": atlas.meta().spacing,
-            "mip_levels": atlas.meta().mip_levels,
-            "alpha_bleed": atlas.meta().alpha_bleed,
-            "premultiplied_alpha": atlas.meta().premultiplied_alpha,
-            "sprites": total_sprites,
-            "unique_regions": total_regions,
-            "dedup_saved": total_sprites.saturating_sub(total_regions),
-            "occupancy_pct": occupancy,
-            "estimated_gpu_bytes": gpu_bytes,
-            "channels": atlas.channels().iter().map(|c| format!("{} ({:?})", c.name, c.format)).collect::<Vec<_>>(),
-            "pages": pages,
-        });
+        #[derive(Serialize)]
+        struct InspectSummary<'a> {
+            version: &'a str,
+            spacing: [u32; 4],
+            mip_levels: u32,
+            alpha_bleed: bool,
+            premultiplied_alpha: bool,
+            sprites: usize,
+            unique_regions: usize,
+            dedup_saved: usize,
+            occupancy_pct: f64,
+            estimated_gpu_bytes: u128,
+            channels: Vec<String>,
+            textures: &'a [tex_packer_core::ChannelTextureBinding],
+            animations: usize,
+            pages: Vec<PageSummary>,
+        }
+        let out = InspectSummary {
+            version: &atlas.meta().version,
+            spacing: atlas.meta().spacing,
+            mip_levels: atlas.meta().mip_levels,
+            alpha_bleed: atlas.meta().alpha_bleed,
+            premultiplied_alpha: atlas.meta().premultiplied_alpha,
+            sprites: total_sprites,
+            unique_regions: total_regions,
+            dedup_saved: total_sprites.saturating_sub(total_regions),
+            occupancy_pct: occupancy,
+            estimated_gpu_bytes: gpu_bytes,
+            channels: atlas
+                .channels()
+                .iter()
+                .map(|c| format!("{} ({:?})", c.name, c.format))
+                .collect(),
+            textures: atlas.textures(),
+            animations: atlas.animations().len(),
+            pages,
+        };
         println!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
@@ -1188,10 +1415,25 @@ fn run_inspect(path: &Path, list_sprites: bool, as_json: bool) -> Result<()> {
     );
     println!("  Channels:");
     for ch in atlas.channels() {
-        println!(
-            "    - {} ({:?}, {:?}, default={:?})",
-            ch.name, ch.format, ch.semantic, ch.default_fill
-        );
+        if let Some(binding) = atlas.texture_binding(&ch.name) {
+            let layout_tag = if binding.is_array { "array" } else { "2d" };
+            println!(
+                "    - {} ({:?}, {:?}, default={:?}) -> {} {} [{}] ({} file(s))",
+                ch.name,
+                ch.format,
+                ch.semantic,
+                ch.default_fill,
+                binding.container.as_str(),
+                binding.gpu_format.as_str(),
+                layout_tag,
+                binding.files.len()
+            );
+        } else {
+            println!(
+                "    - {} ({:?}, {:?}, default={:?})",
+                ch.name, ch.format, ch.semantic, ch.default_fill
+            );
+        }
     }
     println!("  Pages ({}):", atlas.pages().len());
     for p in atlas.pages() {
@@ -1216,6 +1458,22 @@ fn run_inspect(path: &Path, list_sprites: bool, as_json: bool) -> Result<()> {
             p.region_range().len(),
             occ
         );
+    }
+
+    if !atlas.animations().is_empty() {
+        println!("  Animations ({}):", atlas.animations().len());
+        for clip in atlas.animations() {
+            let total_ms: u32 = clip.frames.iter().map(|f| f.duration_ms).sum();
+            let same_page = atlas.animation_page_index(clip);
+            println!(
+                "    - {} ({} frames, {} ms, {:?}, page={:?})",
+                clip.name,
+                clip.frames.len(),
+                total_ms,
+                clip.direction,
+                same_page
+            );
+        }
     }
 
     if list_sprites {

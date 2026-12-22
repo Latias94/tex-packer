@@ -2,6 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{AllocToken, DynamicAlloc, DynamicStats, TicketSource};
+use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +34,7 @@ struct TreeNode {
 pub struct SplitTreeGuillotineAllocator {
     tickets: TicketSource,
     size: Extent,
+    root: u32,
     nodes: Vec<TreeNode>,
     free_leaves: Vec<u32>,
     recycled_nodes: Vec<u32>,
@@ -44,6 +46,7 @@ pub struct SplitTreeGuillotineAllocator {
 type GuillotineFit = ((u128, u32, u32, u32), u32, u32, u32, bool);
 
 impl SplitTreeGuillotineAllocator {
+    /// Creates a single free root covering the page.
     pub fn new(size: Extent) -> Self {
         let root_rect = Rect::from_extent(0, 0, size);
         let root = TreeNode {
@@ -58,6 +61,7 @@ impl SplitTreeGuillotineAllocator {
         Self {
             tickets: TicketSource::default(),
             size,
+            root: 0,
             nodes: vec![root],
             free_leaves: vec![0],
             recycled_nodes: Vec::new(),
@@ -67,12 +71,87 @@ impl SplitTreeGuillotineAllocator {
         }
     }
 
+    /// Returns the current page dimensions in pixels.
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
     }
 
+    /// Expands the split-tree guillotine allocator in-place to `new_size` by wrapping the
+    /// current root with newly available right/bottom free strips. All existing [`AllocToken`]s
+    /// and coordinates remain valid, and freeing all legacy blocks coalesces back to a single
+    /// full-size root.
+    pub fn grow(&mut self, new_size: Extent) -> Result<()> {
+        let old_w = self.size.width();
+        let old_h = self.size.height();
+        let new_w = new_size.width();
+        let new_h = new_size.height();
+        if new_w < old_w || new_h < old_h {
+            return Err(LayoutError::InvalidGrow {
+                old_width: old_w,
+                old_height: old_h,
+                new_width: new_w,
+                new_height: new_h,
+            });
+        }
+        if new_w == old_w && new_h == old_h {
+            return Ok(());
+        }
+        let dw = new_w - old_w;
+        let dh = new_h - old_h;
+        let needed_nodes = (usize::from(dw > 0) + usize::from(dh > 0)) * 2;
+        if self.nodes.len() > u32::MAX as usize - needed_nodes {
+            return Err(LayoutError::InvariantViolation {
+                reason: "split-tree guillotine node index space exhausted during grow",
+            });
+        }
+
+        let old_area = self.size.area();
+        let new_area = new_size.area();
+        let root_idx = self.root as usize;
+
+        if self.live_count == 0 && self.nodes[root_idx].state == NodeState::Free {
+            self.nodes[root_idx].rect = Rect::from_extent(0, 0, new_size);
+            self.size = new_size;
+            self.free_area = new_area;
+            return Ok(());
+        }
+
+        let mut cur_root = self.root;
+        if dw > 0 {
+            let new_root = self.alloc_node(Rect::new(0, 0, new_w, old_h), None, NodeState::Split);
+            let right = self.alloc_node(
+                Rect::new(old_w, 0, dw, old_h),
+                Some(new_root),
+                NodeState::Free,
+            );
+            self.nodes[cur_root as usize].parent = Some(new_root);
+            self.attach_children(new_root, cur_root, right);
+            self.add_to_free_list(right);
+            cur_root = new_root;
+        }
+        if dh > 0 {
+            let new_root = self.alloc_node(Rect::new(0, 0, new_w, new_h), None, NodeState::Split);
+            let bottom = self.alloc_node(
+                Rect::new(0, old_h, new_w, dh),
+                Some(new_root),
+                NodeState::Free,
+            );
+            self.nodes[cur_root as usize].parent = Some(new_root);
+            self.attach_children(new_root, cur_root, bottom);
+            self.add_to_free_list(bottom);
+            cur_root = new_root;
+        }
+
+        self.root = cur_root;
+        self.size = new_size;
+        self.free_area += new_area - old_area;
+        Ok(())
+    }
+
+    /// Releases all allocations and invalidates their tokens, retaining the page size.
     pub fn clear(&mut self) {
+        self.root = 0;
         self.free_leaves.clear();
         self.recycled_nodes.clear();
         for (idx, node) in self.nodes.iter_mut().enumerate() {
@@ -97,6 +176,7 @@ impl SplitTreeGuillotineAllocator {
         self.live_count = 0;
     }
 
+    /// Splits a free rectangle to fit the request, optionally rotated, or returns `None` on failure.
     pub fn allocate(&mut self, req: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
         // A two-axis split creates at most four new nodes.
         if self.nodes.len() > u32::MAX as usize - 4 {
@@ -258,6 +338,7 @@ impl SplitTreeGuillotineAllocator {
         })
     }
 
+    /// Releases a live allocation. Returns `false` for a stale or unrelated token.
     pub fn deallocate(&mut self, token: AllocToken) -> bool {
         let node_id = token.slot();
         let Some(node) = self.nodes.get_mut(node_id as usize) else {
@@ -365,6 +446,7 @@ impl SplitTreeGuillotineAllocator {
         self.nodes[id as usize].free_list_pos = u32::MAX;
     }
 
+    /// Reports live allocations, capacity and free space in pixels.
     pub fn stats(&self) -> DynamicStats {
         DynamicStats {
             capacity_area: self.size.area(),

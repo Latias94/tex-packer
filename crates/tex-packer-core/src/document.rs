@@ -1,42 +1,77 @@
+//! Native Schema v4 JSON and TexturePacker exports, available with `serde`.
+//! Use [`Atlas::to_json_pretty`] and [`Atlas::from_json`] for round trips. A parsed
+//! [`AtlasDocument`] still needs [`AtlasDocument::try_into_atlas`] to validate page
+//! ranges, geometry and references. Texture pixels are stored separately.
+
 use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use tex_packer_layout::{Extent, Orientation, Rect};
 
-use crate::atlas::{Atlas, AtlasMeta, PageInfo, Region, SourceGeometry, SpriteInfo};
+use crate::atlas::{
+    AnimationClip, Atlas, AtlasMeta, ChannelTextureBinding, PageInfo, Region, SourceGeometry,
+    SpriteInfo,
+};
 use crate::channel::ChannelSpec;
 use crate::error::{Result, TexPackerError};
 use crate::polygon::SpritePolygon;
 
-/// Native reversible persistence schema version (`3` for `v0.4.x` architecture).
-pub const NATIVE_SCHEMA_VERSION: u32 = 3;
+/// Native reversible persistence schema version (`4` for `v0.6.x` architecture).
+pub const NATIVE_SCHEMA_VERSION: u32 = 4;
 
 /// Borrowed zero-copy serialization view for an [`Atlas`] (no String cloning on export).
 #[derive(Debug, Serialize)]
 pub struct AtlasDocumentRef<'a> {
+    /// Wire format revision, which must equal [`NATIVE_SCHEMA_VERSION`].
     pub schema_version: u32,
+    /// Producer identity and effective sampling settings.
     pub meta: &'a AtlasMeta,
+    /// Synchronized channel descriptions in primary-first order.
     pub channels: &'a [ChannelSpec],
+    /// Page dimensions and ranges into the region table.
     pub pages: Vec<PageDocRef>,
+    /// Physical placements grouped by page.
     pub regions: Vec<RegionDoc>,
+    /// Logical sprites in atlas order, including aliases.
     pub sprites: Vec<SpriteDocRef<'a>>,
+    /// Optional clips referencing the logical sprite table.
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub animations: &'a [AnimationClip],
+    /// Optional published file and GPU format bindings by channel.
+    #[serde(skip_serializing_if = "slice_is_empty")]
+    pub textures: &'a [ChannelTextureBinding],
 }
 
+fn slice_is_empty<T>(s: &[T]) -> bool {
+    s.is_empty()
+}
+
+/// Page record for export, indexing the flat region array.
 #[derive(Debug, Serialize)]
 pub struct PageDocRef {
+    /// Zero-based position in the page table.
     pub index: u32,
+    /// Full-resolution page width in pixels.
     pub width: u32,
+    /// Full-resolution page height in pixels.
     pub height: u32,
+    /// Inclusive index of the first region on this page.
     pub region_start: usize,
+    /// Exclusive end of this page’s range in the region table.
     pub region_end: usize,
 }
 
+/// Half-open pixel rectangle, relative to the page or source canvas containing it.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RectDoc {
+    /// Inclusive left edge in pixels.
     pub x: u32,
+    /// Inclusive top edge in pixels.
     pub y: u32,
+    /// Width in pixels.
     pub w: u32,
+    /// Height in pixels.
     pub h: u32,
 }
 
@@ -57,10 +92,13 @@ impl From<RectDoc> for Rect {
     }
 }
 
+/// Serialized rotation from the source crop to the atlas content.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum OrientationDoc {
+    /// Source axes are unchanged.
     Upright,
+    /// The crop is stored a quarter turn clockwise.
     Rotated90Cw,
 }
 
@@ -82,68 +120,107 @@ impl From<OrientationDoc> for Orientation {
     }
 }
 
+/// Physical page placement referenced by one or more logical sprites.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RegionDoc {
+    /// Zero-based index into the page table.
     pub page_index: u32,
+    /// Oriented content in page pixels, excluding gutters.
     pub content: RectDoc,
+    /// Full reservation in page pixels, including spacing and alignment.
     pub allocation: RectDoc,
+    /// Rotation applied to the crop on this page.
     pub orientation: OrientationDoc,
 }
 
+/// Export record borrowing the sprite key and optional polygon.
 #[derive(Debug, Serialize)]
 pub struct SpriteDocRef<'a> {
+    /// Logical name used for lookup.
     pub key: &'a str,
+    /// Zero-based index into the shared physical region table.
     pub region_index: u32,
+    /// Original `[width, height]` in pixels before trimming.
     pub source_size: [u32; 2],
+    /// Retained rectangle in the unrotated source canvas.
     pub crop: RectDoc,
+    /// Pivot normalized against the full source dimensions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pivot: Option<[f32; 2]>,
+    /// Original `[left, top, right, bottom]` border insets in pixels.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nine_slice: Option<[u32; 4]>,
+    /// Optional outline in unrotated crop-local pixel coordinates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polygon: Option<&'a SpritePolygon>,
 }
 
-/// Owned strict wire document for native schema v3 deserialization & validation.
+/// Owned strict wire document for native schema v4 deserialization & validation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasDocument {
+    /// Wire format revision, which must equal [`NATIVE_SCHEMA_VERSION`].
     pub schema_version: u32,
+    /// Producer identity and effective sampling settings.
     pub meta: AtlasMeta,
+    /// Synchronized channel descriptions in primary-first order.
     pub channels: Vec<ChannelSpec>,
+    /// Page dimensions and ranges into the region table.
     pub pages: Vec<PageDoc>,
+    /// Physical placements grouped by page.
     pub regions: Vec<RegionDoc>,
+    /// Logical sprites in atlas order, including aliases.
     pub sprites: Vec<SpriteDoc>,
+    /// Optional clips referencing the logical sprite table.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub animations: Vec<AnimationClip>,
+    /// Optional published file and GPU format bindings by channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub textures: Vec<ChannelTextureBinding>,
 }
 
+/// Page dimensions and region range read from a native document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PageDoc {
+    /// Zero-based position in the page table.
     pub index: u32,
+    /// Full-resolution page width in pixels.
     pub width: u32,
+    /// Full-resolution page height in pixels.
     pub height: u32,
+    /// Inclusive index of the first region on this page.
     pub region_start: usize,
+    /// Exclusive end of this page’s range in the region table.
     pub region_end: usize,
 }
 
+/// Owned reconstruction data for a logical sprite in a native document.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SpriteDoc {
+    /// Logical name used for lookup.
     pub key: String,
+    /// Zero-based index into the shared physical region table.
     pub region_index: u32,
+    /// Original `[width, height]` in pixels before trimming.
     pub source_size: [u32; 2],
+    /// Retained rectangle in the unrotated source canvas.
     pub crop: RectDoc,
+    /// Pivot normalized against the full source dimensions.
     #[serde(default)]
     pub pivot: Option<[f32; 2]>,
+    /// Original `[left, top, right, bottom]` border insets in pixels.
     #[serde(default)]
     pub nine_slice: Option<[u32; 4]>,
+    /// Optional outline in unrotated crop-local pixel coordinates.
     #[serde(default)]
     pub polygon: Option<SpritePolygon>,
 }
 
 impl Atlas {
-    /// Creates a zero-copy borrowed native v3 document view ready for serialization.
+    /// Creates a zero-copy borrowed native v4 document view ready for serialization.
     pub fn as_document(&self) -> AtlasDocumentRef<'_> {
         AtlasDocumentRef {
             schema_version: NATIVE_SCHEMA_VERSION,
@@ -183,9 +260,13 @@ impl Atlas {
                     polygon: s.polygon.as_ref(),
                 })
                 .collect(),
+            animations: &self.animations,
+            textures: &self.textures,
         }
     }
 
+    /// Serializes atlas metadata as indented Native Schema v4 JSON.
+    /// Serialization failures are reported as [`TexPackerError::InvalidDocument`].
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(&self.as_document()).map_err(|e| {
             TexPackerError::InvalidDocument {
@@ -194,6 +275,8 @@ impl Atlas {
         })
     }
 
+    /// Parses a native JSON document and validates it before returning an atlas.
+    /// Rejects malformed JSON, unsupported versions and inconsistent atlas records.
     pub fn from_json(json: &str) -> Result<Self> {
         let doc: AtlasDocument =
             serde_json::from_str(json).map_err(|e| TexPackerError::InvalidDocument {
@@ -204,7 +287,7 @@ impl Atlas {
 }
 
 impl AtlasDocument {
-    /// Validates every geometric, reference, overlap, and channel invariant in a single pass.
+    /// Validates every geometric, reference, overlap, channel, and animation invariant in a single pass.
     pub fn try_into_atlas(self) -> Result<Atlas> {
         if self.schema_version != NATIVE_SCHEMA_VERSION {
             return Err(TexPackerError::InvalidDocument {
@@ -214,264 +297,61 @@ impl AtlasDocument {
                 ),
             });
         }
-        if self.channels.is_empty() {
-            return Err(TexPackerError::InvalidDocument {
-                reason: "channels must not be empty".into(),
-            });
-        }
-        if self.meta.mip_levels == 0 || self.meta.mip_levels > 16 {
-            return Err(TexPackerError::InvalidDocument {
-                reason: format!(
-                    "meta.mip_levels {} out of valid range 1..=16",
-                    self.meta.mip_levels
-                ),
-            });
-        }
-        if self.meta.spacing[3] == 0 {
-            return Err(TexPackerError::InvalidDocument {
-                reason: "meta.spacing[3] (align) must be >= 1".into(),
-            });
-        }
-        let mut seen_channels = HashSet::with_capacity(self.channels.len());
-        for ch in &self.channels {
-            if ch.name.trim().is_empty() {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: "channel name must not be empty".into(),
-                });
-            }
-            if !seen_channels.insert(ch.name.as_str()) {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("duplicate channel '{}'", ch.name),
-                });
-            }
-            if matches!(
-                ch.semantic,
-                crate::channel::ChannelSemantic::TangentNormal { .. }
-            ) && ch.format == crate::pixel::PixelFormat::R8
-            {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!(
-                        "channel '{}' cannot use R8 format for TangentNormal",
-                        ch.name
-                    ),
-                });
-            }
-        }
 
         let mut pages = Vec::with_capacity(self.pages.len());
-        let mut expected_region_cursor = 0usize;
-        for (idx, p) in self.pages.into_iter().enumerate() {
-            if p.index as usize != idx {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("page index {} does not match position {idx}", p.index),
-                });
-            }
+        for p in self.pages {
             let size =
                 Extent::new(p.width, p.height).map_err(|e| TexPackerError::InvalidDocument {
                     reason: e.to_string(),
                 })?;
-            if p.region_start != expected_region_cursor
-                || p.region_start > p.region_end
-                || p.region_end > self.regions.len()
-            {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!(
-                        "page {idx} region range {}..{} is non-contiguous or out of bounds (expected start {expected_region_cursor}, total {})",
-                        p.region_start,
-                        p.region_end,
-                        self.regions.len()
-                    ),
-                });
-            }
-            expected_region_cursor = p.region_end;
             pages.push(PageInfo {
                 index: p.index,
                 size,
                 regions_range: p.region_start..p.region_end,
             });
         }
-        if expected_region_cursor != self.regions.len() {
-            return Err(TexPackerError::InvalidDocument {
-                reason: format!(
-                    "page region ranges end at {expected_region_cursor} but document has {} regions",
-                    self.regions.len()
-                ),
-            });
-        }
 
-        let mut regions = Vec::with_capacity(self.regions.len());
-        let mut per_page_allocs: Vec<Vec<Rect>> = vec![Vec::new(); pages.len()];
-        for (r_idx, r) in self.regions.into_iter().enumerate() {
-            let Some(page) = pages.get(r.page_index as usize) else {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("region {r_idx} references missing page {}", r.page_index),
-                });
-            };
-            if !page.regions_range.contains(&r_idx) {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!(
-                        "region {r_idx} claims page {} whose range is {:?}",
-                        r.page_index, page.regions_range
-                    ),
-                });
-            }
-            let content: Rect = r.content.into();
-            let allocation: Rect = r.allocation.into();
-            let page_bounds = Rect::from_extent(0, 0, page.size);
-            if content.is_empty() || allocation.is_empty() {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("region {r_idx} has empty content or allocation rect"),
-                });
-            }
-            if !allocation.contains(&content) || !page_bounds.contains(&allocation) {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("region {r_idx} violates containment bounds"),
-                });
-            }
-            per_page_allocs[r.page_index as usize].push(allocation);
-            regions.push(Region {
+        let regions: Vec<Region> = self
+            .regions
+            .into_iter()
+            .map(|r| Region {
                 page_index: r.page_index,
-                content,
-                allocation,
+                content: r.content.into(),
+                allocation: r.allocation.into(),
                 orientation: r.orientation.into(),
-            });
-        }
+            })
+            .collect();
 
-        // Sweep-line overlap verification per page.
-        for (page_idx, allocs) in per_page_allocs.iter().enumerate() {
-            if has_overlap(allocs) {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("page {page_idx} contains overlapping region allocations"),
-                });
-            }
-        }
-
-        let mut ref_counts = vec![0usize; regions.len()];
         let mut sprites = Vec::with_capacity(self.sprites.len());
-        for (s_idx, s) in self.sprites.into_iter().enumerate() {
-            if s.key.is_empty() {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("sprite {s_idx} has empty key"),
-                });
-            }
-            if let Some(p) = s.pivot
-                && (!p[0].is_finite() || !p[1].is_finite())
-            {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("sprite '{}' has non-finite pivot", s.key),
-                });
-            }
-            if let Some(ref poly) = s.polygon
-                && (poly.vertices.len() < 3
-                    || !poly.area.is_finite()
-                    || poly.area < 0.0
-                    || !poly.area_savings.is_finite()
-                    || !(0.0..=1.0).contains(&poly.area_savings)
-                    || poly
-                        .vertices
-                        .iter()
-                        .any(|&[vx, vy]| !vx.is_finite() || !vy.is_finite()))
-            {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("sprite '{}' has invalid polygon geometry", s.key),
-                });
-            }
-            let Some(region) = regions.get(s.region_index as usize) else {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!(
-                        "sprite {s_idx} ('{}') references missing region {}",
-                        s.key, s.region_index
-                    ),
-                });
-            };
+        for s in self.sprites {
             let original = Extent::new(s.source_size[0], s.source_size[1]).map_err(|e| {
                 TexPackerError::InvalidDocument {
                     reason: e.to_string(),
                 }
             })?;
-            let crop: Rect = s.crop.into();
-            if !Rect::from_extent(0, 0, original).contains(&crop) {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!("sprite '{}' crop escapes source_size", s.key),
-                });
-            }
-            let expected = region
-                .orientation
-                .apply(Extent::new(crop.w, crop.h).map_err(|e| {
-                    TexPackerError::InvalidDocument {
-                        reason: e.to_string(),
-                    }
-                })?);
-            if (region.content.w, region.content.h) != expected.as_tuple() {
-                return Err(TexPackerError::InvalidDocument {
-                    reason: format!(
-                        "sprite '{}' crop {}x{} mismatches region {}x{} ({:?})",
-                        s.key,
-                        crop.w,
-                        crop.h,
-                        region.content.w,
-                        region.content.h,
-                        region.orientation
-                    ),
-                });
-            }
-            ref_counts[s.region_index as usize] += 1;
             sprites.push(SpriteInfo {
                 key: s.key.into_boxed_str(),
                 region_index: s.region_index,
-                source: SourceGeometry { original, crop },
+                source: SourceGeometry {
+                    original,
+                    crop: s.crop.into(),
+                },
                 pivot: s.pivot,
                 nine_slice: s.nine_slice,
                 polygon: s.polygon,
             });
         }
 
-        if let Some(orphan) = ref_counts.iter().position(|&c| c == 0) {
-            return Err(TexPackerError::InvalidDocument {
-                reason: format!("region {orphan} is unreferenced by any sprite"),
-            });
-        }
-
-        Ok(Atlas {
+        Atlas::from_validated_parts(
+            self.meta,
+            self.channels,
             pages,
             regions,
             sprites,
-            channels: self.channels,
-            meta: self.meta,
-        })
+            self.animations,
+            self.textures,
+        )
     }
-}
-
-fn has_overlap(rects: &[Rect]) -> bool {
-    if rects.len() < 2 {
-        return false;
-    }
-    let mut events = Vec::with_capacity(rects.len() * 2);
-    for (i, r) in rects.iter().enumerate() {
-        events.push((r.x as u64, true, i));
-        events.push((r.end_x(), false, i));
-    }
-    events.sort_unstable_by_key(|&(x, starts, i)| (x, starts, i));
-    let mut active: BTreeMap<u32, usize> = BTreeMap::new();
-    for (_, starts, i) in events {
-        let r = rects[i];
-        if !starts {
-            active.remove(&r.y);
-            continue;
-        }
-        if let Some((_, &prev)) = active.range(..=r.y).next_back()
-            && r.intersects(&rects[prev])
-        {
-            return true;
-        }
-        if let Some((_, &next)) = active.range(r.y..).next()
-            && r.intersects(&rects[next])
-        {
-            return true;
-        }
-        active.insert(r.y, i);
-    }
-    false
 }
 
 // --- Typed Standard TexturePacker JSON Exporters (zero serde_json::Value bloat) ---

@@ -1,7 +1,8 @@
 use egui::{Color32, ComboBox, DragValue, Panel, RichText, ScrollArea, Stroke};
 use tex_packer_pipeline::{
-    AtlasPreset, BuildMode, EmptySpriteKind, FindingKind, GutterModeKind, MetadataFormat,
-    ObjectiveKind, PageShapeKind, PngCompression, SearchTier, TextureFormat,
+    AtlasPreset, BuildMode, ChannelSemanticKind, CompressionEffort, EmptySpriteKind, FindingKind,
+    GpuCompression, GutterModeKind, MetadataFormat, ObjectiveKind, PageGroupMode, PageShapeKind,
+    PngCompression, SearchTier, TextureFormat,
 };
 
 use crate::app::TexPackerApp;
@@ -168,12 +169,26 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                             "Uncompressed KTX2 v2.0 with pre-baked per-sprite mip chains (direct GPU upload or toktx input)",
                                         ),
                                     ] {
-                                        ui.selectable_value(
-                                            &mut app.manifest.output.texture,
-                                            tf,
-                                            format!("{tf:?}"),
-                                        )
-                                        .on_hover_text(tip);
+                                        let fmt_ok = app.manifest.can_use_texture_format(tf);
+                                        if ui
+                                            .add_enabled(
+                                                fmt_ok,
+                                                egui::Button::selectable(
+                                                    app.manifest.output.texture == tf,
+                                                    format!("{tf:?}"),
+                                                ),
+                                            )
+                                            .on_hover_text(tip)
+                                            .on_disabled_hover_text(
+                                                "Current channel precision requires KTX2 (or PNG for 16-bit UNORM)",
+                                            )
+                                            .clicked()
+                                            && app.manifest.output.texture != tf
+                                        {
+                                            app.manifest.output.texture = tf;
+                                            app.manifest.normalize_output_constraints();
+                                            changed = true;
+                                        }
                                     }
                                 });
                             ui.end_row();
@@ -237,10 +252,8 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                             )
                                             .changed()
                                         {
-                                            if shape == PageShapeKind::MultipleOf
-                                                && app.manifest.atlas.multiple_of.is_none()
-                                            {
-                                                app.manifest.atlas.multiple_of = Some(4);
+                                            if shape == PageShapeKind::MultipleOf {
+                                                app.manifest.normalize_output_constraints();
                                             }
                                             changed = true;
                                         }
@@ -267,7 +280,13 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
 
                             ui.label("Fixed Size");
                             changed |= ui
-                                .checkbox(&mut app.manifest.atlas.fixed_size, "")
+                                .add_enabled(
+                                    !app.manifest.output.texture_array,
+                                    egui::Checkbox::new(&mut app.manifest.atlas.fixed_size, ""),
+                                )
+                                .on_disabled_hover_text(
+                                    "Required by KTX2 Texture2DArray so all layers share identical dimensions",
+                                )
                                 .changed();
                             ui.end_row();
 
@@ -347,6 +366,43 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                 .changed();
                             ui.end_row();
 
+                            if !app.manifest.sources.is_empty() {
+                                ui.label("Co-page Group");
+                                let first_mode = app.manifest.sources[0].page_group_mode;
+                                let all_same = app
+                                    .manifest
+                                    .sources
+                                    .iter()
+                                    .all(|s| s.page_group_mode == first_mode);
+                                let selected_label = if all_same {
+                                    format!("{first_mode:?}")
+                                } else {
+                                    "Mixed".to_string()
+                                };
+                                ComboBox::from_id_salt("pg_mode_combo")
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        for m in [
+                                            PageGroupMode::Auto,
+                                            PageGroupMode::None,
+                                            PageGroupMode::ParentDir,
+                                            PageGroupMode::TopDir,
+                                            PageGroupMode::Source,
+                                        ] {
+                                            let is_selected = all_same && first_mode == m;
+                                            if ui.selectable_label(is_selected, format!("{m:?}")).clicked()
+                                                && (!all_same || first_mode != m)
+                                            {
+                                                for s in &mut app.manifest.sources {
+                                                    s.page_group_mode = m;
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+
                             ui.label("Tight Polygons");
                             changed |= ui
                                 .checkbox(&mut app.manifest.atlas.extract_polygons, "Convex hull")
@@ -355,6 +411,22 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                 )
                                 .changed();
                             ui.end_row();
+
+                            if app.manifest.atlas.extract_polygons {
+                                ui.label("Polygon Inflate");
+                                changed |= ui
+                                    .add(
+                                        DragValue::new(&mut app.manifest.atlas.polygon_inflate)
+                                            .range(0.0..=8.0)
+                                            .speed(0.1)
+                                            .suffix(" px"),
+                                    )
+                                    .on_hover_text(
+                                        "Outward margin (e.g. 0.5 px) to guard bilinear filtering against polygon clipping",
+                                    )
+                                    .changed();
+                                ui.end_row();
+                            }
                         });
                     });
 
@@ -434,6 +506,78 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                     .changed();
                                 ui.end_row();
 
+                                if app.manifest.sampling.alpha_bleed {
+                                    ui.label("Bleed Threshold");
+                                    let mut bt = app.manifest.effective_bleed_threshold();
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .add(
+                                                DragValue::new(&mut bt)
+                                                    .range(0..=254)
+                                                    .clamp_existing_to_range(false),
+                                            )
+                                            .on_hover_text(
+                                                "Alpha <= threshold treated as background during bleed and secondary PBR masking",
+                                            )
+                                            .changed()
+                                        {
+                                            app.manifest.sampling.bleed_threshold = Some(bt);
+                                            changed = true;
+                                        }
+                                        if app.manifest.sampling.bleed_threshold.is_some()
+                                            && ui.small_button("Auto").clicked()
+                                        {
+                                            app.manifest.sampling.bleed_threshold = None;
+                                            changed = true;
+                                        }
+                                    });
+                                    ui.end_row();
+                                }
+
+                                if let Some(norm_ch) = app
+                                    .manifest
+                                    .channels
+                                    .iter_mut()
+                                    .find(|c| c.semantic.is_normal())
+                                {
+                                    ui.label("Normal Rotation");
+                                    ComboBox::from_id_salt("normal_rot_combo")
+                                        .selected_text(format!("{:?}", norm_ch.semantic))
+                                        .show_ui(ui, |ui| {
+                                            for sem in [
+                                                ChannelSemanticKind::Normal,
+                                                ChannelSemanticKind::NormalDirectX,
+                                                ChannelSemanticKind::NormalOpenGl,
+                                                ChannelSemanticKind::NormalPreserve,
+                                            ] {
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut norm_ch.semantic,
+                                                        sem,
+                                                        format!("{sem:?}"),
+                                                    )
+                                                    .changed();
+                                            }
+                                        });
+                                    ui.end_row();
+                                }
+
+                                if app.manifest.sampling.alpha_bleed
+                                    || app.manifest.sampling.mip_levels > 1
+                                {
+                                    ui.label("Mask Secondary");
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut app.manifest.sampling.mask_secondary_channels,
+                                            "By albedo alpha",
+                                        )
+                                        .on_hover_text(
+                                            "Dilate & mip-weight Normal/ORM/Emissive channels using the primary albedo silhouette",
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                }
+
                                 ui.label("Premultiplied");
                                 changed |= ui
                                     .checkbox(
@@ -491,14 +635,104 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                                 PngCompression::Default,
                                                 PngCompression::Best,
                                             ] {
-                                                ui.selectable_value(
-                                                    &mut app.manifest.output.png_compression,
-                                                    c,
-                                                    format!("{c:?}"),
-                                                );
+                                                changed |= ui
+                                                    .selectable_value(
+                                                        &mut app.manifest.output.png_compression,
+                                                        c,
+                                                        format!("{c:?}"),
+                                                    )
+                                                    .changed();
                                             }
                                         });
                                     ui.end_row();
+                                }
+
+                                if app.manifest.output.texture == TextureFormat::Ktx2 {
+                                    ui.label("Texture2DArray");
+                                    if ui
+                                        .checkbox(
+                                            &mut app.manifest.output.texture_array,
+                                            "Single KTX2",
+                                        )
+                                        .on_hover_text(
+                                            "Pack all pages into one Texture2DArray file (auto-enables Fixed Size)",
+                                        )
+                                        .changed()
+                                    {
+                                        app.manifest.normalize_output_constraints();
+                                        changed = true;
+                                    }
+                                    ui.end_row();
+
+                                    ui.label("GPU Compress");
+                                    ComboBox::from_id_salt("gpu_comp_combo")
+                                        .selected_text(format!(
+                                            "{:?}",
+                                            app.manifest.output.compression
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for c in [
+                                                GpuCompression::None,
+                                                GpuCompression::Auto,
+                                                GpuCompression::Bc7,
+                                                GpuCompression::Bc5,
+                                                GpuCompression::Bc4,
+                                                GpuCompression::Bc6h,
+                                                GpuCompression::Uastc,
+                                                GpuCompression::Astc4x4,
+                                            ] {
+                                                let enabled = app.manifest.can_use_compression(c);
+                                                changed |= ui
+                                                    .add_enabled(
+                                                        enabled,
+                                                        egui::Button::selectable(
+                                                            app.manifest.output.compression == c,
+                                                            format!("{c:?}"),
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                    && {
+                                                        let diff =
+                                                            app.manifest.output.compression != c;
+                                                        app.manifest.output.compression = c;
+                                                        diff
+                                                    };
+                                            }
+                                        });
+                                    ui.end_row();
+
+                                    if !matches!(
+                                        app.manifest.output.compression,
+                                        GpuCompression::None
+                                            | GpuCompression::Uastc
+                                            | GpuCompression::Astc4x4
+                                    ) {
+                                        ui.label("BCn Effort");
+                                        ComboBox::from_id_salt("bc_effort_combo")
+                                            .selected_text(format!(
+                                                "{:?}",
+                                                app.manifest.output.compression_effort
+                                            ))
+                                            .show_ui(ui, |ui| {
+                                                for ef in [
+                                                    CompressionEffort::Fast,
+                                                    CompressionEffort::Balanced,
+                                                    CompressionEffort::Quality,
+                                                ] {
+                                                    changed |= ui
+                                                        .selectable_value(
+                                                            &mut app
+                                                                .manifest
+                                                                .output
+                                                                .compression_effort,
+                                                            ef,
+                                                            format!("{ef:?}"),
+                                                        )
+                                                        .changed();
+                                                }
+                                            });
+                                        ui.end_row();
+                                    }
                                 }
 
                                 ui.label("Build Mode");
@@ -526,6 +760,16 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                             .output
                             .metadata
                             .contains(&MetadataFormat::Native);
+                        let mut has_binary = app
+                            .manifest
+                            .output
+                            .metadata
+                            .contains(&MetadataFormat::Binary);
+                        let mut has_rust = app
+                            .manifest
+                            .output
+                            .metadata
+                            .contains(&MetadataFormat::Rust);
                         let mut has_tph = app
                             .manifest
                             .output
@@ -538,18 +782,44 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                             .contains(&MetadataFormat::TpArray);
 
                         let mut meta_changed = false;
-                        meta_changed |= ui.checkbox(&mut has_native, "Native v3 JSON").changed();
+                        meta_changed |= ui.checkbox(&mut has_native, "Native v4 JSON").changed();
                         meta_changed |= ui
-                            .checkbox(&mut has_tph, "TexturePacker JSON Hash")
+                            .checkbox(&mut has_binary, "Compact Binary (.atlas.bin)")
                             .changed();
                         meta_changed |= ui
-                            .checkbox(&mut has_tpa, "TexturePacker JSON Array")
+                            .checkbox(&mut has_rust, "Typed Rust Bindings (.rs)")
+                            .changed();
+                        let allow_tph = app.manifest.can_use_metadata(MetadataFormat::TpHash);
+                        let allow_tpa = app.manifest.can_use_metadata(MetadataFormat::TpArray);
+                        meta_changed |= ui
+                            .add_enabled(
+                                allow_tph,
+                                egui::Checkbox::new(&mut has_tph, "TexturePacker JSON Hash"),
+                            )
+                            .on_disabled_hover_text(
+                                "TexturePacker JSON is incompatible with KTX2 Texture2DArray",
+                            )
+                            .changed();
+                        meta_changed |= ui
+                            .add_enabled(
+                                allow_tpa,
+                                egui::Checkbox::new(&mut has_tpa, "TexturePacker JSON Array"),
+                            )
+                            .on_disabled_hover_text(
+                                "TexturePacker JSON is incompatible with KTX2 Texture2DArray",
+                            )
                             .changed();
 
                         if meta_changed {
                             let mut next = Vec::new();
                             if has_native {
                                 next.push(MetadataFormat::Native);
+                            }
+                            if has_binary {
+                                next.push(MetadataFormat::Binary);
+                            }
+                            if has_rust {
+                                next.push(MetadataFormat::Rust);
                             }
                             if has_tph {
                                 next.push(MetadataFormat::TpHash);

@@ -1,6 +1,60 @@
 # Changelog
 
-All notable changes to `tex-packer` are documented in this file. The project follows `0.x` minor releases.
+All notable changes to `tex-packer` are documented in this file. The project stays on `0.x` minor releases and prefers clean, well-documented breaking improvements over legacy shims.
+
+## v0.6.0 - 2026-12-22
+
+`v0.6.0` turns `tex-packer` into a complete, production-ready game-engine texture atlas toolchain: engine-grade PBR edge/mip fidelity, 16-bit and HDR half-float pipelines, Aseprite/grid/`.9.png`/rules authoring, single-file **KTX2 v2.0 `Texture2DArray`** with pure-Rust **BC4 / BC5 / BC6H / BC7** block compression, zero-dependency **`TPAT` v1** binary metadata, typed Rust binding codegen, lossless atlas unpacking, and full LRU + multi-channel + zero-invalidation in-place growth in `RuntimeAtlas`.
+
+### Added
+
+- **Co-page Affinity & In-Place Dynamic Growth (`tex-packer-layout`)**:
+  - Added `LayoutItem::with_page_group(u32)` so flipbook animation sets remain guaranteed on a single atlas page (failing loudly with `LayoutError::GroupTooLarge` when a single group exceeds page capacity).
+  - Added zero-invalidation in-place `grow(new_size)` across `BucketedShelfAllocator`, `SplitTreeGuillotineAllocator`, and `QuadtreeBuddyAllocator`, preserving every live `AllocToken` and top-left `Rect` coordinate for lazy GPU glyph atlases (`512² → 1024² → 2048²`).
+- **16-bit/HDR PBR, Geometry Helpers, Texture Bindings, `TPAT` v1 & `RuntimeAtlas` (`tex-packer-core`)**:
+  - Added `PixelFormat::{R16, Rgba16, Rgba16F}` with pure-Rust IEEE-754 binary16 `f16_to_f32` / `f32_to_f16` (round-to-nearest-even including subnormal boundaries), `ChannelSpec::height_r16`, `ChannelSpec::emissive_hdr`, unified `PixelFormat` codec helpers, and full 16-bit/HDR linear-light alpha bleeding, masked dilation, premultiply, mipmap generation (preserving `> 1.0` HDR energy), and zero-alloc streaming deduplication.
+  - Added secondary PBR silhouette masking (`SamplingOptions::mask_secondary_channels`, default `true`): dilates Normal / ORM / Emissive outside the primary albedo silhouette (with unit-normal renormalization) and weights secondary mipmaps by full-precision primary alpha to eliminate HD-2D edge halos and flattened normals.
+  - Added explicit tangent-space normal rotation conventions `NormalRotation::{Disallow, SwizzleDirectX, SwizzleOpenGl, Preserve}` and bidirectional `NormalSwizzleDirection::{Forward90Cw, Inverse90Cw}` with exact `128`-centered (8-bit) and `32768`-centered (16-bit) reflection symmetry so flat normals stay invariant under 90° CW rotation.
+  - Upgraded `alpha_bleed_rgba` to linear-light averaging with configurable `bleed_threshold` (defaulting to `TrimMode::Alpha::threshold`) and reusable `BleedScratch`.
+  - Added `SpriteView` engine geometry helpers: `uv_quad(UvOrigin)`, `trimmed_pivot()`, `trimmed_nine_slice()`, and `polygon_mesh(UvOrigin, pivot)` with `PolygonOptions::inflate_px` and clipped edge-reduction fallback.
+  - Added first-class `AnimationClip`, `AnimationFrame`, `AnimationDirection`, `Atlas::{animations, animation, set_animations, animation_page_index}`, published texture bindings (`ChannelTextureBinding`, `TextureContainer`, `GpuTextureFormat`, `Atlas::{textures, texture_binding, set_textures, clear_textures}` with exact block-compressed `Atlas::stats().estimated_gpu_bytes`), and Native Schema v4 ([`schemas/tex-packer-atlas-document-v4.schema.json`](schemas/tex-packer-atlas-document-v4.schema.json)).
+  - Added zero-dependency compact binary **`TPAT` v1** persistence (`Atlas::to_bytes` / `Atlas::from_bytes`, available under `--no-default-features` and `wasm32-unknown-unknown`) with strict bounds and a symmetric 256 MiB cumulative decode allocation ceiling.
+  - Upgraded `RuntimeAtlas` with lazy in-place page growth (`RuntimeAtlasOptions::glyph_atlas`, `grow_page`, `AtlasUpdate::ResizePage`), frame-clock LRU eviction (`begin_frame`, `touch`, `evict_lru`, `evict_lru_immediate`, `evict_lru_for_area`), synchronized multi-channel PBR pages (`RuntimeAtlasOptions::multi_channel`, `insert_channels`, `update_channel`, `update_channels`, `page_channel_pixels`), `WGPU_COPY_BYTES_PER_ROW_ALIGNMENT` + `align_upload_rows`, and a runnable FIFO staging-buffer example ([`examples/wgpu_runtime_atlas.rs`](crates/tex-packer-core/examples/wgpu_runtime_atlas.rs)).
+- **Authoring Pipeline, KTX2 `Texture2DArray` + Pure-Rust BCn, Codegen & Unpack (`tex-packer-pipeline`)**:
+  - Added pure-Rust zero-unsafe Aseprite (`.ase`/`.aseprite`) binary reader (`parse_aseprite`) supporting 32/16/8bpp, header flags & speed, Background-layer transparent index rules, nested layer visibility, `Arc`-shared linked cels with per-frame palette snapshots, tags (`AnimationDirection` + repeat), and multi-keyframe slices (canvas-space 9-slice & pivot).
+  - Added `[[sprite_rules]]` declaration-order glob rules, `<stem>.meta.toml` sidecars, Android `.9.png` auto-detection & border stripping (with normalized secondary channel pairing), uniform `[sources.grid]` sprite-sheet slicing with optional `animation_fps`, and `PageGroupMode::{Auto, None, Source, ParentDir, TopDir}` + `group_animations`.
+  - Added single-file **KTX2 v2.0 `Texture2DArray`** output (`[output] texture_array = true`) and pure-Rust deterministic **BC4 / BC5 (`PeakBounded` for normals) / BC6H (`Rgba16F` HDR) / BC7** block compression via `texture-compressor 0.2.4`, plus an optional external `toktx` bridge for UASTC / ASTC 4×4.
+  - Added zero-dependency typed Rust binding generator (`generate_rust_bindings`, `write_rust_bindings_file`, `MetadataFormat::Rust`) emitting compile-time `SpriteId` and `AnimationId` enums.
+  - Added lossless atlas unpacker (`unpack_atlas`, `load_atlas_file`) supporting Native v4 JSON & `TPAT` `.atlas.bin`, PNG/WebP/uncompressed KTX2 (2D & `Texture2DArray`), 16-bit PNG & 32F OpenEXR output, 90° un-rotation + format-exact inverse normal un-swizzle, linear-light un-premultiply, and transactional overwrite-safe publishing.
+  - Exported cross-platform path normalization helpers (`normalize_path_key`, `path_is_within`) handling Windows `\\?\` verbatim prefixes, case-insensitivity, nonexistent/deleted leaves, and sibling-prefix boundaries.
+- **CLI & Desktop Inspector (`tex-packer-cli`, `tex-packer-gui`)**:
+  - Added `tex-packer codegen` and `tex-packer unpack` subcommands, `--texture-array`, `--compression`, `--compression-effort`, `--page-group-mode`, `--metadata binary|rust`, and `.atlas.bin` support in `inspect` and `diff`.
+  - Added GUI controls for Co-page Groups, Bleed Threshold (with Auto reset), Normal Rotation, KTX2 `Texture2DArray`, GPU Compression & BCn Effort, Binary/Rust metadata, Co-page Group / Pivot / Nine-Slice viewport overlays (respecting selected dedup alias), and an Animations inspector section.
+- **Documentation & Verification**:
+  - Completed full public rustdoc coverage across `tex-packer-layout`, `tex-packer-core`, and `tex-packer-pipeline` (zero `missing_docs` and `RUSTDOCFLAGS="-D warnings"` clean), added runnable doctests across all three library crates, and added `[package.metadata.docs.rs]` (`all-features = true`) and `.config/nextest.toml`.
+
+### Fixed & Hardened
+
+- **Exhaustive Source Partition & Overwrite Safety**: Extracted `SourceFilePartition` in `discover.rs` with runtime conservation verification so every matched file is either owned as a primary sprite, uniquely attached as a secondary channel, or explicitly rejected as `ChannelMismatch` / `DuplicateSpriteKey` — eliminating silent drops of normalized-stem collisions (`a_0.9.png` + `a_0.png`) or chained suffixes (`a_n_n.png`).
+- **Windows `watch` & `advise` Path Drift**: Replaced raw `std::fs::canonicalize` + `starts_with` checks in `tex-packer watch` and `detect_pbr_channels` with `path_is_within` / `normalize_path_key`, preventing deleted output files inside `out_dir` from losing `\\?\` prefixes and triggering rebuild loops on Windows.
+- **KTX2, Unpack & HDR Consistency**: Unified KTX2 `VkFormat` / DFD / `GpuTextureFormat` metadata mapping, enforced exact channel×compression compatibility and uniform per-channel HDR compression across multi-page non-array builds, hardened `unpack_atlas` container magic/DFD/OOM checks, and preserved native source alpha for deduplication & secondary PBR masking even when targeting alpha-less primary formats (`Rgb8`).
+- **GUI Worker Lifecycle**: Replaced detached background threads and error-prose string matching with a single owned panic-isolated worker thread (`JobStatus::{Completed, Cancelled, Failed}`), ensuring active `Export` jobs cannot be preempted by auto-`Preview` and thread creation errors surface cleanly instead of panicking.
+
+### Breaking & Upgrade Guide (`v0.5 → v0.6`)
+
+- **MSRV**: `tex-packer-layout` and `tex-packer-core` stay on Rust **`1.96`**; `tex-packer-pipeline`, `tex-packer-cli`, and `tex-packer-gui` bump to Rust **`1.98`** (required by `texture-compressor 0.2.4`).
+- **Native Document Schema v3 → v4**: Adds `bleed_threshold`, `mask_secondary_channels`, `ChannelSemantic::TangentNormal { rotation }`, 16-bit/HDR pixel formats, optional `animations`, and optional published `textures` bindings (`ChannelTextureBinding` + `GpuTextureFormat`); v3 JSON documents are cleanly rejected.
+- **`tex-packer-core`**:
+  - `ChannelSemantic::TangentNormal { swizzle_on_rotate: bool }` → `ChannelSemantic::TangentNormal { rotation: NormalRotation }`:
+    - `swizzle_on_rotate: false` → `ChannelSpec::normal(NormalRotation::Disallow)`
+    - `swizzle_on_rotate: true` → `ChannelSpec::normal(NormalRotation::SwizzleDirectX)` *(or `NormalRotation::SwizzleOpenGl` for OpenGL `+Y` up)*
+  - `AtlasUpdate::{CreatePage, ResizePage}` now include `channel_count: usize`, `AtlasUpdate::{Upload, Clear}` now include `channel_index: usize`, and `AtlasUpdate::ResizePage` is a new variant to handle in your GPU command bridge (copying the top-left `old_size` region into the new `new_size` texture).
+- **`tex-packer-pipeline`**:
+  - `PageGroupMode::Auto` is now the default (keeps multi-frame Aseprite/grid animations on one page while leaving standalone images ungrouped; pass `PageGroupMode::None` to disable automatic grouping).
+  - `DecodedAssetSet` adds `input_files` and `animations`; `DecodedSprite` adds `channel_hashes`, `page_group`, `pivot`, `nine_slice`, `allow_rotation`; `AtlasDiff` adds `animations_changed` and `textures_changed`.
+  - Upgraded `walkdir` `2 → 3`.
+
+---
 
 ## v0.5.0 - 2026-12-19
 
@@ -34,9 +88,11 @@ All notable changes to `tex-packer` are documented in this file. The project fol
 
 ### Breaking
 
-- **`tex-packer-layout`**: Dynamic allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`) now issue 64-bit range-partitioned tickets (`TicketSource`) deferred until allocation fits; cloning inherits live snapshot tokens while diverging future allocations, and `AllocToken::to_raw()` returns `u128` (was `u64`).
-- **`tex-packer-core`**: `runtime::Handle` now carries a private process-local `owner: u32` preventing cross-atlas resolve/evict misuse (external struct literal construction is no longer allowed), and slots whose `u32` generation exhausts are retired instead of wrapping.
+- **`tex-packer-layout`**: Dynamic allocators (`BucketedShelfAllocator`, `SplitTreeGuillotineAllocator`, `QuadtreeBuddyAllocator`) now issue 64-bit range-partitioned tickets deferred until allocation fits; cloning inherits live snapshot tokens while diverging future allocations, and `AllocToken::to_raw()` returns `u128` (was `u64`).
+- **`tex-packer-core`**: `runtime::Handle` now carries a private process-local owner preventing cross-atlas resolve/evict misuse (external struct literal construction is no longer allowed), and slots whose `u32` generation exhausts are retired instead of wrapping.
 - **`tex-packer-pipeline`**: `AtlasDiff` adds `pub sprite_metadata_changed: Vec<String>`, and page/layout cache keys bump to v2/v3 with integrity-checked `.blob` payloads.
+
+---
 
 ## v0.4.0 - 2026-12-13
 
@@ -54,31 +110,29 @@ All notable changes to `tex-packer` are documented in this file. The project fol
   - Pure `#![no_std]` + `alloc` 2D geometry and packing kernel with **zero default runtime dependencies** and verified `wasm32-unknown-unknown` builds.
   - Hard `PageConstraint::limit` upper-bound invariant across `Free`, `PowerOfTwo`, `Square`, `PowerOfTwoSquare`, and `MultipleOf(step)` sizing.
   - Strictly monotonic deterministic offline search tiers (`Fast ⊂ Balanced ⊂ Thorough ⊂ Insane`) combining `rectpack2D` reverse-stack empty spaces, Wei et al. Skyline-Fitness + repaired WasteMap, true maximal `MaxRects` + Global-Best, Filtered Beam Search (`FBS+COA`), ContactPoint, discrete non-monotonic-safe page-size search, and bounded fixed-seed parallel ILS sequence optimization.
-  - Token-owned dynamic 2D allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`) returning instance-scoped opaque `AllocToken` handles, fuzz-verified against pixel-bitmap overlap oracles and safe against stack overflow and `u32::MAX` wraparound.
+  - Token-owned dynamic 2D allocators (`BucketedShelfAllocator`, `SplitTreeGuillotineAllocator`, `QuadtreeBuddyAllocator`) returning instance-scoped opaque `AllocToken` handles, fuzz-verified against pixel-bitmap overlap oracles and safe against stack overflow and `u32::MAX` wraparound.
 - **`tex-packer-core`**:
   - Zero-copy borrowed `PixelView<'a>` across `R8`, `Rg8`, `Rgb8`, `Rgba8`, and `Bgra8`.
-  - Synchronized multi-channel PBR packing (`albedo`, `normal`, `orm`, `emissive`, masks) under one shared geometric layout with normalized joint deduplication, tangent-normal rotation safety (optional 90° CW tangent swizzle), and `Rg8` +Z normal reconstruction.
+  - Synchronized multi-channel PBR packing (`albedo`, `normal`, `orm`, `emissive`, masks) under one shared geometric layout with normalized joint deduplication, tangent-normal rotation safety, and `Rg8` +Z normal reconstruction.
   - GPU sampling pipeline: `ColorSrgb`-scoped alpha bleeding and premultiplied alpha, exact area-weighted per-sprite mipmap chains (up to 16 levels with per-page feasibility validation), `LinearData` uniform 4-channel mip filtering, and checked LCM GPU block alignment.
   - Pure-Rust conservative convex-hull tight polygon extraction with outward-only containment verification, plus strictly opt-in `polygon-jagua` irregular polygon nesting (`jagua-rs 2.0`, MPL-2.0).
-  - Compact validated `Atlas` model, `u128`-safe `AtlasStats`, reversible native schema v3 JSON ([`schemas/tex-packer-atlas-document-v3.schema.json`](schemas/tex-packer-atlas-document-v3.schema.json)), and strongly typed PixiJS/Phaser-compatible TexturePacker JSON Hash/Array exporters ([hash](schemas/tex-packer-atlas-hash.schema.json), [array](schemas/tex-packer-atlas-array.schema.json)).
-  - Independent `runtime::RuntimeAtlas` with generational `SpriteHandle`, `AtlasUpdate` GPU command stream (`CreatePage`, `Upload`, `CopyRegion`, `ClearPage`, `DestroyPage`), frame-fenced deferred reclamation, and atomic staged `compact()` with full rollback on `max_pages` overflow.
+  - Compact validated `Atlas` model, `u128`-safe `AtlasStats`, reversible native JSON persistence, and strongly typed PixiJS/Phaser-compatible TexturePacker JSON Hash/Array exporters ([hash](schemas/tex-packer-atlas-hash.schema.json), [array](schemas/tex-packer-atlas-array.schema.json)).
+  - Independent `runtime::RuntimeAtlas` with generational `Handle`, `AtlasUpdate` GPU command stream, frame-fenced deferred reclamation, and atomic staged `compact()` with full rollback on `max_pages` overflow.
 - **`tex-packer-pipeline`** *(new crate)*:
   - Strict `atlas.toml` manifests (`#[serde(deny_unknown_fields)]`), 6 engine-contract-honest presets (`AtlasPreset`: `quad-2d`, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`), deterministic asset diagnostics (`advise_directory` / `advise_decoded_assets`), CLI override precedence, and relative path rebasing.
   - Deterministic sorted asset discovery with automatic pruning of nested `output.dir` and `build.cache_dir`, two-phase secondary channel suffix pairing, TGA extension-fallback decoding, and pre-decode / dry-run buffer-limit OOM guards.
-  - BLAKE3 content-addressed layout and `.blob` page-artifact caching (`state-v2.json`), UV-stable incremental layout mode (strictly isolated from `Reproducible` builds), and `AtlasDiff`.
-  - Parallel PNG, lossless WebP, and uncompressed **KTX2 v2.0** (full artifact-free per-sprite mip chains with accurate sRGB/UNORM Vulkan formats and premultiplied alpha DFD flags, ready for direct GPU upload or `toktx` block compression) encoding.
+  - BLAKE3 content-addressed layout and `.blob` page-artifact caching, UV-stable incremental layout mode (strictly isolated from `Reproducible` builds), and `AtlasDiff`.
+  - Parallel PNG, lossless WebP, and uncompressed **KTX2 v2.0** encoding.
   - Transactional two-phase output publishing with backup rollback, input-overwrite collision rejection (`OutputOverwritesInput`), and output-dir + BLAKE3-verified stale file cleanup.
 - **`tex-packer-cli`**:
   - Thin CLI over `tex-packer-pipeline` providing `advise`, `init`, `check`, `build`, `pack`, `watch`, `inspect`, `diff`, and `bench`.
-  - Engine-contract `--preset` and `--auto` workflows, strict zero-write `--dry-run` and `check`, explicit boolean overrides (`--allow-rotation false` / `--no-rotation`), `--save-manifest` with automatic path rebasing, and dynamic multi-root `notify 9.0` debounced watching.
 - **`tex-packer-gui`**:
   - Rebuilt on `egui` / `eframe 0.38` (`wgpu`) and `rfd 0.18` as an Atlas Inspector & Project Editor sharing `tex-packer-pipeline`.
-  - Progressive-disclosure Quick Setup + live Asset Advisor card (zero extra disk decoding), collapsed Advanced GPU/Packing panels, `Arc`-shared decoded assets and `Arc<Atlas>` zero-clone rendering, 100 ms debounced monotonic cancellable background jobs, O(1) GPU tiled checkerboard, premultiplied-alpha preview correctness, virtualized sprite list, and non-destructive Content / Allocation / Tight Polygon / Dedup Alias overlays.
 
 ### Removed & Breaking
 
 - Removed legacy YAML configs (`serde_yaml_ng`), 900-line `FlatConfigDto`, and 7 unverified Handlebars third-party templates (`unity`, `godot`, `phaser3*`, `spine`, `cocos`, `unreal`).
-- Replaced v0.3 core workflow facades, `tinyvec`, and native schema v2 with v0.4 APIs and schema v3.
+- Replaced v0.3 core workflow facades, `tinyvec`, and native schema v2 with v0.4 APIs.
 
 ---
 

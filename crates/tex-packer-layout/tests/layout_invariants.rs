@@ -667,3 +667,340 @@ fn layout_plan_validate_rejects_mismatched_constraints() {
     };
     assert!(plan.validate(&bordered).is_err());
 }
+
+#[test]
+fn co_page_groups_stay_strictly_on_one_page_and_preserve_tier_monotonicity() {
+    use std::collections::BTreeMap;
+
+    // 3 Flipbook groups (6 frames each) + 12 ungrouped gap-fillers across 256x256 pages.
+    let mut items = Vec::new();
+    let mut id = 0u32;
+    for grp in 1..=3u32 {
+        for f in 0..6u32 {
+            items.push(
+                LayoutItem::new(id, 44 + (f % 3) * 12, 40 + (grp % 2) * 16)
+                    .unwrap()
+                    .with_page_group(grp),
+            );
+            id += 1;
+        }
+    }
+    for k in 0..12u32 {
+        items.push(LayoutItem::new(id, 24 + (k % 4) * 8, 24 + (k % 3) * 10).unwrap());
+        id += 1;
+    }
+
+    let mut scores = Vec::new();
+    for search in [
+        Search::Fast,
+        Search::Balanced,
+        Search::Thorough,
+        Search::Insane {
+            iterations: 24,
+            seed: 0xC09A_6E55,
+        },
+    ] {
+        let opts = LayoutOptions {
+            page: PageConstraint::fit_within(Extent::new(256, 256).unwrap()).power_of_two(),
+            spacing: Spacing {
+                border: 2,
+                gap: 2,
+                extrude: 0,
+                align: 1,
+            },
+            objective: Objective::MinimizePages,
+            search,
+            ..Default::default()
+        };
+        let plan = pack(&items, &opts).unwrap();
+        plan.validate_items(&items, &opts).unwrap();
+
+        let mut grp_page: BTreeMap<u32, u32> = BTreeMap::new();
+        for p in plan.placements() {
+            let item = items.iter().find(|it| it.id == p.item_id).unwrap();
+            if let Some(g) = item.page_group {
+                let expected = *grp_page.entry(g).or_insert(p.page_index);
+                assert_eq!(
+                    p.page_index, expected,
+                    "group {g} split across pages under {search:?}"
+                );
+            }
+        }
+        let st = plan.stats();
+        scores.push((st.num_pages as u128, st.page_area));
+    }
+
+    for win in scores.windows(2) {
+        assert!(
+            win[1] <= win[0],
+            "higher search tier regressed on grouped layout: {scores:?}"
+        );
+    }
+}
+
+#[test]
+fn co_page_group_exceeding_single_page_returns_group_too_large() {
+    // 5 items of 60x60 in one group cannot fit onto a single 128x128 page.
+    let items: Vec<LayoutItem> = (0..5u32)
+        .map(|id| LayoutItem::new(id, 60, 60).unwrap().with_page_group(7))
+        .collect();
+    let opts = LayoutOptions {
+        page: PageConstraint::fixed_size(Extent::new(128, 128).unwrap()),
+        spacing: Spacing::ZERO,
+        ..Default::default()
+    };
+    let err = pack(&items, &opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            LayoutError::GroupTooLarge {
+                group: 7,
+                item_count: 5,
+                max_width: 128,
+                max_height: 128
+            }
+        ),
+        "expected GroupTooLarge, got {err:?}"
+    );
+}
+
+#[test]
+fn dynamic_allocators_grow_in_place_preserves_tokens_and_coalesces_oracle() {
+    for kind in [
+        DynamicAllocatorKind::BucketedShelf,
+        DynamicAllocatorKind::SplitTreeGuillotine,
+        DynamicAllocatorKind::QuadtreeBuddy { min_tile: 16 },
+    ] {
+        let mut alloc = DynamicAllocator::new(kind, Extent::new(64, 64).unwrap()).unwrap();
+
+        // Shrinking must fail cleanly without mutating state.
+        assert!(matches!(
+            alloc.grow(Extent::new(32, 64).unwrap()),
+            Err(LayoutError::InvalidGrow { .. })
+        ));
+        assert!(matches!(
+            alloc.grow(Extent::new(64, 32).unwrap()),
+            Err(LayoutError::InvalidGrow { .. })
+        ));
+        assert_eq!(alloc.size(), Extent::new(64, 64).unwrap());
+
+        let mut live: Vec<(tex_packer_layout::AllocToken, Rect)> = Vec::new();
+        for _ in 0..8 {
+            if let Some(a) = alloc.allocate(Extent::new(16, 16).unwrap(), false) {
+                live.push((a.token, a.rect));
+            }
+        }
+        assert!(!live.is_empty());
+
+        // Grow 64x64 -> 128x128 -> 256x256 in place!
+        for target in [
+            Extent::new(128, 128).unwrap(),
+            Extent::new(256, 256).unwrap(),
+        ] {
+            alloc.grow(target).unwrap();
+            assert_eq!(alloc.size(), target);
+
+            // Allocate additional blocks inside the newly exposed region.
+            for _ in 0..12 {
+                if let Some(a) = alloc.allocate(Extent::new(24, 24).unwrap(), false) {
+                    live.push((a.token, a.rect));
+                }
+            }
+
+            // Bitmap overlap oracle across all old + new live allocations.
+            let w = target.width() as usize;
+            let h = target.height() as usize;
+            let mut grid = vec![false; w * h];
+            for &(_, r) in &live {
+                assert!(
+                    r.end_x() <= target.width() as u64 && r.end_y() <= target.height() as u64,
+                    "{kind:?}: rect {r:?} escapes {target:?}"
+                );
+                for y in r.y..r.y + r.h {
+                    for x in r.x..r.x + r.w {
+                        let idx = y as usize * w + x as usize;
+                        assert!(!grid[idx], "{kind:?}: overlap at ({x},{y}) after grow");
+                        grid[idx] = true;
+                    }
+                }
+            }
+        }
+
+        // Every single original & post-grow token must remain valid for deallocation!
+        for (tok, _) in live.drain(..) {
+            assert!(alloc.deallocate(tok), "{kind:?}: token lost after grow");
+        }
+        let st = alloc.stats();
+        assert_eq!(st.live_count, 0);
+        assert_eq!(st.allocated_area, 0);
+        assert_eq!(st.free_area, st.capacity_area);
+
+        // Full 256x256 coalescing check after freeing all legacy + new allocations.
+        let full = alloc
+            .allocate(Extent::new(256, 256).unwrap(), false)
+            .unwrap_or_else(|| panic!("{kind:?} failed to coalesce full 256x256 after grow"));
+        assert_eq!(full.rect, Rect::new(0, 0, 256, 256));
+        assert!(alloc.deallocate(full.token));
+
+        // Non-square / non-POT grow + clear round-trip check.
+        alloc.grow(Extent::new(300, 272).unwrap()).unwrap();
+        let extra = alloc
+            .allocate(Extent::new(16, 16).unwrap(), false)
+            .expect("allocate after non-square grow");
+        assert!(alloc.deallocate(extra.token));
+        alloc.clear();
+        assert_eq!(alloc.size(), Extent::new(300, 272).unwrap());
+        assert_eq!(alloc.stats().live_count, 0);
+        assert_eq!(alloc.stats().free_area, alloc.stats().capacity_area);
+    }
+}
+
+#[test]
+fn co_page_group_solves_tight_height_and_input_order_puzzles() {
+    let fixed_4x4 = LayoutOptions {
+        page: PageConstraint::fixed_size(Extent::new(4, 4).unwrap()),
+        spacing: Spacing::ZERO,
+        rotation: RotationPolicy::Disallowed,
+        ..Default::default()
+    };
+
+    // Counterexample 1: fits in 4x4 under Height sort order.
+    let height_puzzle = [
+        LayoutItem::new(0, 2, 3).unwrap().with_page_group(1),
+        LayoutItem::new(1, 2, 2).unwrap().with_page_group(1),
+        LayoutItem::new(2, 2, 1).unwrap().with_page_group(1),
+        LayoutItem::new(3, 1, 2).unwrap().with_page_group(1),
+    ];
+    // Counterexample 2: fits in 4x4 under original input order (3x1, 1x3, 1x3, 3x1).
+    let pinwheel_puzzle = [
+        LayoutItem::new(0, 3, 1).unwrap().with_page_group(2),
+        LayoutItem::new(1, 1, 3).unwrap().with_page_group(2),
+        LayoutItem::new(2, 1, 3).unwrap().with_page_group(2),
+        LayoutItem::new(3, 3, 1).unwrap().with_page_group(2),
+    ];
+
+    for items in [&height_puzzle[..], &pinwheel_puzzle[..]] {
+        for search in [
+            Search::Fast,
+            Search::Balanced,
+            Search::Thorough,
+            Search::Insane {
+                iterations: 8,
+                seed: 7,
+            },
+        ] {
+            let opts = LayoutOptions {
+                search,
+                ..fixed_4x4
+            };
+            let plan = pack(items, &opts)
+                .unwrap_or_else(|e| panic!("expected 4x4 group fit under {search:?}, got {e:?}"));
+            assert_eq!(plan.pages().len(), 1);
+            plan.validate_items(items, &opts).unwrap();
+        }
+    }
+}
+
+#[test]
+fn co_page_group_area_u128_and_error_classification() {
+    // 2 items of u32::MAX x 1 exceed u32::MAX x 1 without u64 area overflow.
+    let huge = [
+        LayoutItem::new(0, u32::MAX, 1).unwrap().with_page_group(9),
+        LayoutItem::new(1, u32::MAX, 1).unwrap().with_page_group(9),
+    ];
+    let huge_opts = LayoutOptions {
+        page: PageConstraint::fixed_size(Extent::new(u32::MAX, 1).unwrap()),
+        spacing: Spacing::ZERO,
+        rotation: RotationPolicy::Disallowed,
+        ..Default::default()
+    };
+    assert!(matches!(
+        pack(&huge, &huge_opts),
+        Err(LayoutError::GroupTooLarge { group: 9, .. })
+    ));
+
+    // Geometrically impossible 4x4 group whose total area <= 16 (three 3x2 = 18? Use two 3x2 + one 2x2 = 16 -> cannot fit without overlap on 4x4? Two 3x2 need width 3 or height 3; on 4x4 two 3x2 fit side by side? 3+3=6>4, stacked 2+2=4 fits leaving 1x4; add a 2x2 (area 4, total 16) cannot fit in 1x4!).
+    let geom_impossible = [
+        LayoutItem::new(0, 3, 2).unwrap().with_page_group(5),
+        LayoutItem::new(1, 3, 2).unwrap().with_page_group(5),
+        LayoutItem::new(2, 2, 2).unwrap().with_page_group(5),
+    ];
+    let small_opts = LayoutOptions {
+        page: PageConstraint::fixed_size(Extent::new(4, 4).unwrap()),
+        spacing: Spacing::ZERO,
+        rotation: RotationPolicy::Disallowed,
+        max_pages: None,
+        ..Default::default()
+    };
+    let err = pack(&geom_impossible, &small_opts).unwrap_err();
+    assert!(
+        matches!(err, LayoutError::GroupTooLarge { group: 5, .. }),
+        "must report GroupTooLarge instead of PageLimitExceeded(0), got {err:?}"
+    );
+}
+
+#[test]
+fn single_group_insane_and_full_page_grouped_linear() {
+    // Single group + ungrouped items should run Insane optimization cleanly and monotonically.
+    let mut mixed = vec![
+        LayoutItem::new(0, 40, 20).unwrap().with_page_group(1),
+        LayoutItem::new(1, 20, 40).unwrap().with_page_group(1),
+        LayoutItem::new(2, 30, 30).unwrap().with_page_group(1),
+    ];
+    for id in 3..10u32 {
+        mixed.push(LayoutItem::new(id, 18 + (id % 3) * 6, 16 + (id % 4) * 5).unwrap());
+    }
+    let base = LayoutOptions {
+        page: PageConstraint::fit_within(Extent::new(128, 128).unwrap()),
+        spacing: Spacing::ZERO,
+        ..Default::default()
+    };
+    let thorough = pack(
+        &mixed,
+        &LayoutOptions {
+            search: Search::Thorough,
+            ..base
+        },
+    )
+    .unwrap();
+    let insane = pack(
+        &mixed,
+        &LayoutOptions {
+            search: Search::Insane {
+                iterations: 16,
+                seed: 42,
+            },
+            ..base
+        },
+    )
+    .unwrap();
+    insane.validate_items(&mixed, &base).unwrap();
+    assert!(insane.stats().page_area <= thorough.stats().page_area);
+
+    // Many full-page grouped items must remain O(N), not O(N^2).
+    let full_groups: Vec<LayoutItem> = (0..1000u32)
+        .map(|i| LayoutItem::new(i, 64, 64).unwrap().with_page_group(i + 1))
+        .collect();
+    let opts = LayoutOptions {
+        page: PageConstraint::fixed_size(Extent::new(64, 64).unwrap()),
+        spacing: Spacing::ZERO,
+        search: Search::Balanced,
+        ..Default::default()
+    };
+    let plan = pack(&full_groups, &opts).unwrap();
+    assert_eq!(plan.pages().len(), 1000);
+}
+
+#[test]
+fn buddy_allocator_extreme_grow_rejects_atomically() {
+    let mut alloc = DynamicAllocator::new(
+        DynamicAllocatorKind::QuadtreeBuddy { min_tile: 1 },
+        Extent::new(3, 3).unwrap(),
+    )
+    .unwrap();
+    let kept = alloc.allocate(Extent::new(1, 1).unwrap(), false).unwrap();
+    let err = alloc.grow(Extent::new(3, u32::MAX).unwrap()).unwrap_err();
+    assert!(matches!(err, LayoutError::InvalidGrow { .. }));
+    assert_eq!(alloc.size(), Extent::new(3, 3).unwrap());
+    assert!(alloc.deallocate(kept.token));
+}

@@ -1,3 +1,11 @@
+//! BLAKE3 cache keys, scoped layout snapshots, and staged file replacement.
+//!
+//! [`BuildCache`] scopes layout state to a normalized output directory and atlas
+//! name. Encoded blobs can be shared across scopes. Their names identify the
+//! render settings and inputs, while a separate digest checks the bytes on read.
+//! Keep blob name components free of path separators. The low-level file helpers
+//! expect callers to check input collisions and create parent directories.
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -9,7 +17,6 @@ use crate::error::{PipelineError, Result};
 use crate::manifest::{BuildMode, ProjectManifest};
 
 const CACHE_VERSION: u32 = 2;
-const LEGACY_CACHE_STATE_FILE: &str = "state-v2.json";
 
 /// Computes a deterministic 16-hex scope tag isolating cache state per `(output_dir_key, atlas_name)`
 /// so independent projects sharing a single `cache_dir` never evict each other's state.
@@ -26,13 +33,19 @@ pub(crate) fn state_scope_filename(output_dir_key: &str, atlas_name: &str) -> St
 /// Persistent BLAKE3 build cache stored in `build.cache_dir`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildCacheState {
+    /// Cache schema revision. Readers ignore snapshots from incompatible versions.
     pub version: u32,
+    /// Mode that produced this layout. Reproducible builds exclude incremental layouts.
     pub build_mode: BuildMode,
+    /// Hex digest of the atlas, channels, sprite rules, and sampling settings.
     pub layout_options_hash: String,
+    /// Hex digest of the decoded asset set, including grouping and animation metadata.
     pub input_fingerprint: String,
     /// Canonical normalized output directory key that owns `published_files` (prevents cross-dir deletion!).
     pub output_dir_key: String,
+    /// Atlas base name that shares ownership of this snapshot with `output_dir_key`.
     pub atlas_name: String,
+    /// Serialized native atlas used for layout reuse, incremental placement, and diffs.
     pub atlas_json: String,
     /// Per-sprite BLAKE3 content hashes from the previous build (enables accurate incremental alias preservation).
     pub sprite_hashes: BTreeMap<String, String>,
@@ -46,10 +59,12 @@ pub struct BuildCache {
 }
 
 impl BuildCache {
+    /// Select a cache root without creating it or loading any state.
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
 
+    /// Return the configured cache root for state files and the `blobs` directory.
     pub fn dir(&self) -> &Path {
         &self.dir
     }
@@ -76,11 +91,6 @@ impl BuildCache {
         }
     }
 
-    /// Loads legacy unscoped cache state if present and valid.
-    pub fn load_state(&self) -> Option<BuildCacheState> {
-        Self::read_state_file(&self.dir.join(LEGACY_CACHE_STATE_FILE))
-    }
-
     fn read_state_file(path: &Path) -> Option<BuildCacheState> {
         let text = std::fs::read_to_string(path).ok()?;
         let state: BuildCacheState = serde_json::from_str(&text).ok()?;
@@ -90,7 +100,8 @@ impl BuildCache {
         Some(state)
     }
 
-    /// Reads a cached encoded texture blob if its BLAKE3 page render key exists on disk.
+    /// Return the encoded payload without its digest. Missing, unreadable, empty,
+    /// truncated, or corrupt blobs count as cache misses.
     pub fn load_page_blob(
         &self,
         render_hash_hex: &str,
@@ -150,6 +161,10 @@ impl BuildCache {
 ///
 /// Includes full `ChannelSpec` (semantic, format, default_fill), trim/empty policy, sampling/encoding
 /// options, encoder version, AND per-region canonical sprite key-matched content hash + source geometry.
+///
+/// # Panics
+///
+/// Panics if either index is outside the corresponding atlas table.
 pub fn compute_page_render_hash(
     atlas: &Atlas,
     assets: &DecodedAssetSet,
@@ -163,27 +178,26 @@ pub fn compute_page_render_hash(
 /// Pre-index the logical input and its representative physical region once per build.
 pub(crate) struct PageHashIndex<'a> {
     atlas: &'a Atlas,
-    region_canonical: HashMap<u32, (&'a tex_packer_core::SpriteInfo, [u8; 32])>,
+    region_canonical: HashMap<u32, (&'a tex_packer_core::SpriteInfo, Option<&'a DecodedSprite>)>,
 }
 
 impl<'a> PageHashIndex<'a> {
-    pub(crate) fn new(atlas: &'a Atlas, assets: &DecodedAssetSet) -> Self {
+    pub(crate) fn new(atlas: &'a Atlas, assets: &'a DecodedAssetSet) -> Self {
         // Lookup decoded assets strictly by sprite key (never by positional index, since `EmptySpritePolicy::Skip`
         // can omit sprites between `assets.sprites` and `atlas.sprite_infos()`!).
         let asset_by_key: HashMap<&str, &DecodedSprite> =
             assets.sprites.iter().map(|s| (s.key.as_str(), s)).collect();
 
-        let mut region_canonical: HashMap<u32, (&tex_packer_core::SpriteInfo, [u8; 32])> =
-            HashMap::new();
+        let mut region_canonical: HashMap<
+            u32,
+            (&tex_packer_core::SpriteInfo, Option<&'a DecodedSprite>),
+        > = HashMap::new();
         for info in atlas.sprite_infos() {
             region_canonical
                 .entry(info.region_index)
                 .or_insert_with(|| {
-                    let h = asset_by_key
-                        .get(info.key())
-                        .map(|s| s.content_hash)
-                        .unwrap_or([0u8; 32]);
-                    (info, h)
+                    let sprite = asset_by_key.get(info.key()).copied();
+                    (info, sprite)
                 });
         }
 
@@ -199,15 +213,32 @@ impl<'a> PageHashIndex<'a> {
         page_index: u32,
         channel_index: usize,
     ) -> String {
+        self.compute_with_compression(
+            manifest,
+            page_index,
+            channel_index,
+            manifest.output.compression,
+        )
+    }
+
+    pub(crate) fn compute_with_compression(
+        &self,
+        manifest: &ProjectManifest,
+        page_index: u32,
+        channel_index: usize,
+        effective_compression: crate::manifest::GpuCompression,
+    ) -> String {
         let atlas = self.atlas;
         let region_canonical = &self.region_canonical;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tex-packer-page-render-v3\0");
+        hasher.update(b"tex-packer-page-render-v5\0");
         hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
         hasher.update(&[0u8]);
 
         let page = &atlas.pages()[page_index as usize];
         let ch = &atlas.channels()[channel_index];
+        hasher.update(&(channel_index as u32).to_le_bytes());
+        hasher.update(&[u8::from(channel_index == 0)]);
         hasher.update(&page.size.width().to_le_bytes());
         hasher.update(&page.size.height().to_le_bytes());
         if let Ok(json) = serde_json::to_vec(&(
@@ -218,6 +249,9 @@ impl<'a> PageHashIndex<'a> {
             manifest.atlas.empty_sprite,
             &manifest.sampling,
             &manifest.output.texture,
+            manifest.output.texture_array,
+            effective_compression,
+            manifest.output.compression_effort,
             &manifest.output.png_compression,
         )) {
             hasher.update(&json);
@@ -234,14 +268,39 @@ impl<'a> PageHashIndex<'a> {
             hasher.update(&reg.allocation.w.to_le_bytes());
             hasher.update(&reg.allocation.h.to_le_bytes());
             hasher.update(&[reg.orientation as u8]);
-            if let Some((info, chash)) = region_canonical.get(&(r_idx as u32)) {
+            if let Some((info, sprite_opt)) = region_canonical.get(&(r_idx as u32)) {
                 hasher.update(&info.source.original.width().to_le_bytes());
                 hasher.update(&info.source.original.height().to_le_bytes());
                 hasher.update(&info.source.crop.x.to_le_bytes());
                 hasher.update(&info.source.crop.y.to_le_bytes());
                 hasher.update(&info.source.crop.w.to_le_bytes());
                 hasher.update(&info.source.crop.h.to_le_bytes());
-                hasher.update(chash);
+                if let Some(sprite) = sprite_opt {
+                    hasher.update(&sprite.content_hash);
+                    match sprite.channel_hashes.get(channel_index).and_then(|x| *x) {
+                        Some(ch_h) => {
+                            hasher.update(&[1u8]);
+                            hasher.update(&ch_h);
+                        }
+                        None => {
+                            hasher.update(&[0u8]);
+                        }
+                    }
+                    // Secondary channel rendering depends on primary channel alpha silhouette mask!
+                    if channel_index > 0 {
+                        match sprite.channel_hashes.first().and_then(|x| *x) {
+                            Some(p_h) => {
+                                hasher.update(&[1u8]);
+                                hasher.update(&p_h);
+                            }
+                            None => {
+                                hasher.update(&[0u8]);
+                            }
+                        }
+                    }
+                } else {
+                    hasher.update(&[0u8; 32]);
+                }
             }
         }
 
@@ -249,10 +308,12 @@ impl<'a> PageHashIndex<'a> {
     }
 }
 
+/// Format a 32-byte digest as 64 lowercase hexadecimal digits without hashing it again.
 pub fn hex_encode(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
+/// Hash the supplied bytes with BLAKE3 and return the lowercase hexadecimal digest.
 pub fn bytes_blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
@@ -274,11 +335,11 @@ pub(crate) fn check_target_type(path: &Path) -> Result<()> {
     }
 }
 
-/// Publishes a batch of `(target_path, bytes)` files transactionally:
-/// 1. Stages EVERY file to a sibling temporary path first (if any write fails, zero targets are modified).
-/// 2. Moves existing live targets aside to sibling `.bak` paths before renaming staged files into place.
-/// 3. If ANY rename fails mid-commit, rolls back all replaced targets from their backups and removes all staged temps.
-/// 4. Deletes backup files only after every file in the batch is live.
+/// Stage all payloads in sibling files before replacing any targets.
+///
+/// Supply distinct paths with existing parent directories. Existing targets
+/// must be regular files. During replacement, backups allow best-effort rollback
+/// on a rename error. Readers may observe intermediate states across files.
 pub fn publish_files_transactionally(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
     for (target, _) in files {
         check_target_type(target)?;
@@ -355,7 +416,7 @@ fn rollback_publish(
     }
 }
 
-/// Writes a single file atomically via transactional backup+rename (zero data-loss window on Windows).
+/// Replace one file using the staging and rollback of [`publish_files_transactionally`].
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     publish_files_transactionally(&[(target.to_path_buf(), bytes.to_vec())])
 }

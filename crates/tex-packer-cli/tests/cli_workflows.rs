@@ -347,3 +347,111 @@ fn advise_and_preset_workflows_generate_valid_manifests_and_zero_write_auto_pack
     );
     assert!(!auto_out.exists());
 }
+
+#[test]
+fn cli_binary_metadata_codegen_unpack_and_ktx2_array_bcn_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprites = dir.path().join("sprites");
+    write_png(&sprites.join("hero.png"), 32, 32, [220, 60, 40, 255]);
+    write_png(&sprites.join("coin.png"), 32, 32, [240, 200, 40, 255]);
+
+    // 1. Pack PNG with native + binary + rust bindings.
+    let out_dir = dir.path().join("dist");
+    let pack = bin()
+        .args([
+            "pack",
+            sprites.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+            "--metadata",
+            "native,binary,rust",
+            "--no-trim",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pack.status.success(),
+        "pack stderr: {}",
+        String::from_utf8_lossy(&pack.stderr)
+    );
+    let bin_path = out_dir.join("atlas.atlas.bin");
+    assert!(bin_path.exists());
+    assert!(out_dir.join("atlas.rs").exists());
+
+    // 2. Inspect binary `.atlas.bin` directly via CLI.
+    let inspect = bin()
+        .args(["inspect", bin_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect.status.success());
+    let inspect_json: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(inspect_json["sprites"].as_u64(), Some(2));
+
+    // 3. `codegen` subcommand emits valid Rust bindings from `.atlas.bin`.
+    let gen_rs = dir.path().join("generated_ids.rs");
+    let cg = bin()
+        .args([
+            "codegen",
+            bin_path.to_str().unwrap(),
+            "-o",
+            gen_rs.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(cg.status.success());
+    let rs_text = std::fs::read_to_string(&gen_rs).unwrap();
+    assert!(
+        rs_text.contains("pub enum SpriteId")
+            && rs_text.contains("Hero")
+            && rs_text.contains("Coin")
+    );
+
+    // 4. `unpack` subcommand extracts sprites cleanly from `.atlas.bin`.
+    let unpacked = dir.path().join("extracted");
+    let up = bin()
+        .args([
+            "unpack",
+            bin_path.to_str().unwrap(),
+            "-o",
+            unpacked.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "unpack stderr: {}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(unpacked.join("hero.png").exists());
+    assert!(unpacked.join("coin.png").exists());
+
+    // 5. `pack --texture ktx2 --texture-array --fixed-size --compression auto` succeeds!
+    let ktx_out = dir.path().join("ktx_dist");
+    let ktx = bin()
+        .args([
+            "pack",
+            sprites.to_str().unwrap(),
+            "-o",
+            ktx_out.to_str().unwrap(),
+            "--max-width",
+            "64",
+            "--max-height",
+            "64",
+            "--fixed-size",
+            "--texture",
+            "ktx2",
+            "--texture-array",
+            "--compression",
+            "auto",
+            "--compression-effort",
+            "fast",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ktx.status.success(),
+        "ktx2 array pack stderr: {}",
+        String::from_utf8_lossy(&ktx.stderr)
+    );
+    assert!(ktx_out.join("atlas.ktx2").exists());
+}

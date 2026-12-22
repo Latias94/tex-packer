@@ -1,15 +1,17 @@
 # tex-packer-pipeline
 
-Shared offline texture atlas build pipeline powering `tex-packer-cli` and `tex-packer-gui`.
+[![crates.io](https://img.shields.io/crates/v/tex-packer-pipeline.svg)](https://crates.io/crates/tex-packer-pipeline)
+[![docs.rs](https://docs.rs/tex-packer-pipeline/badge.svg)](https://docs.rs/tex-packer-pipeline)
+
+Shared offline texture atlas build pipeline powering [`tex-packer-cli`](https://crates.io/crates/tex-packer-cli) and [`tex-packer-gui`](https://crates.io/crates/tex-packer-gui) (MSRV Rust `1.98`, `#![forbid(unsafe_code)]`).
 
 ## Capabilities
 
-- Strict `atlas.toml` manifest parsing (`#[serde(deny_unknown_fields)]`), 6 engine-contract-honest `AtlasPreset` profiles, deterministic `advise_directory` / `advise_decoded_assets` asset diagnostics, CLI override merging, and relative path rebasing
-- Deterministic sorted asset discovery with automatic pruning of nested output/cache directories and multi-channel PBR suffix pairing (`_n`, `_orm`, etc.)
-- Parallel image decoding (with TGA extension fallback and pre-decode buffer-limit checks) into `Arc`-shared `PixelBuffer`s
-- BLAKE3 content-addressed layout and `.blob` page caching plus UV-stable incremental packing
-- Parallel PNG, lossless WebP, and uncompressed **KTX2 v2.0** (full artifact-free per-sprite mip chains for direct GPU upload or `toktx` block compression) encoding
-- Semantic atlas diffing (`AtlasDiff`) and transactional output publishing with input-overwrite rejection and hash-verified stale artifact cleanup
+- **Declarative manifests & presets**: Strict `atlas.toml` parsing (`#[serde(deny_unknown_fields)]`), 6 engine-contract `AtlasPreset` profiles, deterministic `advise_directory` / `advise_decoded_assets` asset diagnostics, CLI override merging, and relative path rebasing.
+- **Exhaustive authoring discovery**: Deterministic sorted discovery with conservation-checked secondary PBR suffix pairing (`_n`, `_orm`, `_e`), cross-platform path normalization (`normalize_path_key`, `path_is_within`), ordered `[[sprite_rules]]` globs, `<stem>.meta.toml` sidecars, Android `.9.png` guide parsing & stripping, uniform `[sources.grid]` sprite-sheet slicing, and a pure-Rust zero-unsafe Aseprite (`.ase`/`.aseprite`) binary reader.
+- **Parallel decode & BLAKE3 cache**: 8-bit, 16-bit PNG, OpenEXR/HDR, and TGA decoding into `Arc`-shared `PixelBuffer`s with pre-decode OOM guards, content-addressed `.blob` page caching, and UV-stable incremental builds.
+- **GPU-ready encoding**: Parallel PNG (8/16-bit), lossless WebP, and **KTX2 v2.0** encoding — including single-file `Texture2DArray` and pure-Rust deterministic **BC4 / BC5 / BC6H / BC7** block compression (plus optional external `toktx` UASTC / ASTC 4×4 bridge).
+- **Bindings, unpack, diff & atomic publish**: Zero-dependency typed Rust binding codegen (`SpriteId` + `AnimationId`), lossless `unpack_atlas` (JSON/`TPAT` + PNG/WebP/KTX2 2D & Array → PNG/EXR), semantic `AtlasDiff`, and transactional two-phase publishing with input-overwrite protection and hash-verified stale cleanup.
 
 ## Example
 

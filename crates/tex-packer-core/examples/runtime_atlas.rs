@@ -15,6 +15,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for cmd in rt.drain_updates() {
         match cmd {
             AtlasUpdate::CreatePage { page, size, .. } => println!("create {page:?} {size:?}"),
+            AtlasUpdate::ResizePage {
+                page,
+                old_size,
+                new_size,
+                ..
+            } => println!("resize {page:?} {old_size:?} -> {new_size:?}"),
             AtlasUpdate::Upload { page, rect, pixels } => {
                 println!("upload {page:?} {rect:?} {:?}", pixels.size());
             }

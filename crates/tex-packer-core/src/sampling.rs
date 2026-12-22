@@ -1,8 +1,31 @@
+use std::sync::LazyLock;
+
 use tex_packer_layout::{Extent, Spacing};
 
 use crate::channel::ChannelSemantic;
 use crate::error::{Result, TexPackerError};
 use crate::pixel::{ColorSpace, PixelBuffer, PixelFormat, PixelView};
+
+#[cfg(feature = "serde")]
+fn default_true() -> bool {
+    true
+}
+
+/// Compile-once 256-entry IEC 61966-2-1 sRGB -> linear lookup table.
+static SRGB_TO_LINEAR_LUT: LazyLock<[f32; 256]> = LazyLock::new(|| {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let s = i as f32 / 255.0;
+        lut[i] = if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        };
+        i += 1;
+    }
+    lut
+});
 
 /// Alpha blending convention for composited textures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -30,9 +53,21 @@ pub enum GutterMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SamplingOptions {
-    /// Propagate opaque neighbor RGB into fully transparent pixels (`alpha == 0`)
+    /// Propagate opaque neighbor colors into transparent pixels (`alpha <= bleed_threshold`)
     /// to prevent dark/colored fringes under bilinear or mipmap filtering.
     pub alpha_bleed: bool,
+    /// Optional alpha threshold (`0..=255`) separating valid opaque pixels from transparent
+    /// background during alpha bleed and secondary-channel alpha masking.
+    ///
+    /// When `None`, automatically follows `TrimMode::Alpha { threshold, .. }` (or `0` when
+    /// `TrimMode::None`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bleed_threshold: Option<u8>,
+    /// When `true` (default), secondary PBR channels (`Normal`, `ORM`, `Emissive`, `Mask`) use
+    /// the primary channel's alpha silhouette for masked BFS dilation (when `alpha_bleed` is
+    /// enabled) and alpha-weighted mipmap downsampling (when `mip_levels > 1`).
+    #[cfg_attr(feature = "serde", serde(default = "default_true"))]
+    pub mask_secondary_channels: bool,
     /// Alpha storage convention (`Straight` vs `Premultiplied`).
     pub alpha_mode: AlphaMode,
     /// Number of mipmap levels (`1` = base level only, `> 1` = generate per-sprite mip chain
@@ -48,6 +83,8 @@ impl Default for SamplingOptions {
     fn default() -> Self {
         Self {
             alpha_bleed: false,
+            bleed_threshold: None,
+            mask_secondary_channels: true,
             alpha_mode: AlphaMode::Straight,
             mip_levels: 1,
             block_align: 1,
@@ -66,6 +103,16 @@ impl SamplingOptions {
 
     pub const fn with_alpha_bleed(mut self, enabled: bool) -> Self {
         self.alpha_bleed = enabled;
+        self
+    }
+
+    pub const fn with_bleed_threshold(mut self, threshold: Option<u8>) -> Self {
+        self.bleed_threshold = threshold;
+        self
+    }
+
+    pub const fn with_mask_secondary_channels(mut self, enabled: bool) -> Self {
+        self.mask_secondary_channels = enabled;
         self
     }
 
@@ -177,121 +224,391 @@ fn checked_lcm_u32(a: u32, b: u32) -> Option<u32> {
     (a / g).checked_mul(b)
 }
 
+/// Reusable scratch allocations for [`alpha_bleed_rgba_with_scratch`] and
+/// [`dilate_masked_channel`], avoiding repeated per-sprite / per-mip heap allocations.
+#[derive(Debug, Default)]
+pub struct BleedScratch {
+    filled: Vec<bool>,
+    in_queue: Vec<bool>,
+    frontier: Vec<u32>,
+    next_frontier: Vec<u32>,
+    ring_rgba: Vec<(u32, [u8; 4])>,
+}
+
+impl BleedScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn reset(&mut self, total: usize) {
+        self.filled.clear();
+        self.filled.resize(total, false);
+        self.in_queue.clear();
+        self.in_queue.resize(total, false);
+        self.frontier.clear();
+        self.next_frontier.clear();
+        self.ring_rgba.clear();
+    }
+}
+
 /// Propagates RGB from opaque pixels into adjacent `alpha <= threshold` pixels using
-/// multi-ring BFS dilation so transparent pixels retain `alpha = 0` while carrying valid
-/// boundary colors (eliminating bilinear/mipmap dark halos). Supports `Rgba8` and `Bgra8`.
+/// multi-ring BFS dilation in linear light space (for `ColorSpace::Srgb` buffers) so
+/// transparent pixels retain their original alpha while carrying halo-free boundary colors.
+/// Supports `Rgba8` and `Bgra8`.
 pub fn alpha_bleed_rgba(buf: &mut PixelBuffer, threshold: u8) {
+    let mut scratch = BleedScratch::new();
+    alpha_bleed_rgba_with_scratch(buf, threshold, &mut scratch);
+}
+
+/// Reusable-scratch variant of [`alpha_bleed_rgba`].
+pub fn alpha_bleed_rgba_with_scratch(
+    buf: &mut PixelBuffer,
+    threshold: u8,
+    scratch: &mut BleedScratch,
+) {
     if !matches!(buf.format(), PixelFormat::Rgba8 | PixelFormat::Bgra8) {
         return;
     }
     let w = buf.width() as usize;
     let h = buf.height() as usize;
     let total = w * h;
-    if total <= 1 {
+    if total <= 1 || total > u32::MAX as usize {
         return;
     }
 
-    let bytes = buf.bytes_mut();
-    let mut filled = vec![false; total];
-    let mut frontier: Vec<usize> = Vec::new();
-    let mut next_frontier: Vec<usize> = Vec::new();
+    let is_srgb = buf.color_space() == ColorSpace::Srgb;
+    let lut = &*SRGB_TO_LINEAR_LUT;
+    scratch.reset(total);
 
+    let bytes = buf.bytes_mut();
     for idx in 0..total {
         if bytes[idx * 4 + 3] > threshold {
-            filled[idx] = true;
+            scratch.filled[idx] = true;
         }
     }
 
-    // Seed initial frontier: unfilled pixels directly adjacent (8-connected) to any opaque pixel.
-    let mut in_queue = vec![false; total];
+    seed_initial_frontier(w, h, scratch);
+
+    const MAX_RINGS: usize = 16;
+    for _ in 0..MAX_RINGS {
+        if scratch.frontier.is_empty() {
+            break;
+        }
+        scratch.ring_rgba.clear();
+        scratch.next_frontier.clear();
+
+        for &idx_u32 in &scratch.frontier {
+            let idx = idx_u32 as usize;
+            let x = idx % w;
+            let y = idx / w;
+            if is_srgb {
+                let (mut s0, mut s1, mut s2, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
+                    let off = nidx * 4;
+                    s0 += lut[bytes[off] as usize];
+                    s1 += lut[bytes[off + 1] as usize];
+                    s2 += lut[bytes[off + 2] as usize];
+                    count += 1;
+                });
+                if count > 0 {
+                    let inv = 1.0 / count as f32;
+                    scratch.ring_rgba.push((
+                        idx_u32,
+                        [
+                            linear_to_srgb(s0 * inv),
+                            linear_to_srgb(s1 * inv),
+                            linear_to_srgb(s2 * inv),
+                            bytes[idx * 4 + 3],
+                        ],
+                    ));
+                }
+            } else {
+                let (mut s0, mut s1, mut s2, mut count) = (0u32, 0u32, 0u32, 0u32);
+                visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
+                    let off = nidx * 4;
+                    s0 += bytes[off] as u32;
+                    s1 += bytes[off + 1] as u32;
+                    s2 += bytes[off + 2] as u32;
+                    count += 1;
+                });
+                if let Some(r0) = (s0 + count / 2).checked_div(count) {
+                    scratch.ring_rgba.push((
+                        idx_u32,
+                        [
+                            r0 as u8,
+                            ((s1 + count / 2) / count) as u8,
+                            ((s2 + count / 2) / count) as u8,
+                            bytes[idx * 4 + 3],
+                        ],
+                    ));
+                }
+            }
+        }
+
+        for &(idx_u32, px) in &scratch.ring_rgba {
+            let idx = idx_u32 as usize;
+            let off = idx * 4;
+            bytes[off] = px[0];
+            bytes[off + 1] = px[1];
+            bytes[off + 2] = px[2];
+            // Preserve original alpha!
+            scratch.filled[idx] = true;
+        }
+
+        advance_frontier(w, h, scratch);
+    }
+}
+
+/// Performs silhouette-masked BFS dilation on any pixel format (`R8`, `Rg8`, `Rgb8`, `Rgba8`, `Bgra8`)
+/// using an external 1-byte-per-pixel `alpha_mask` (typically the primary albedo channel's alpha).
+///
+/// - `ColorSrgb` (e.g. emissive maps): averages neighbor RGB in linear light space and preserves own alpha.
+/// - `TangentNormal`: averages decoded unit normals around center `128` (with `+Z` reconstruction for `Rg8`),
+///   renormalizes, and preserves own alpha.
+/// - `LinearData` (e.g. ORM / height / mask): averages all channels linearly.
+pub fn dilate_masked_channel(
+    buf: &mut PixelBuffer,
+    semantic: ChannelSemantic,
+    alpha_mask: &[u8],
+    threshold: u8,
+    scratch: &mut BleedScratch,
+) {
+    let w = buf.width() as usize;
+    let h = buf.height() as usize;
+    let total = w * h;
+    if total <= 1 || total > u32::MAX as usize || alpha_mask.len() != total {
+        return;
+    }
+
+    let fmt = buf.format();
+    let bpp = fmt.bytes_per_pixel();
+    let lut = &*SRGB_TO_LINEAR_LUT;
+    scratch.reset(total);
+
+    for (idx, &a) in alpha_mask.iter().enumerate() {
+        if a > threshold {
+            scratch.filled[idx] = true;
+        }
+    }
+
+    seed_initial_frontier(w, h, scratch);
+
+    const MAX_RINGS: usize = 16;
+    let bytes = buf.bytes_mut();
+    for _ in 0..MAX_RINGS {
+        if scratch.frontier.is_empty() {
+            break;
+        }
+        scratch.ring_rgba.clear();
+        scratch.next_frontier.clear();
+
+        for &idx_u32 in &scratch.frontier {
+            let idx = idx_u32 as usize;
+            let x = idx % w;
+            let y = idx / w;
+            let dst_orig = read_packed_rgba(bytes, idx, fmt, bpp);
+
+            let out = match semantic {
+                ChannelSemantic::TangentNormal { .. } => {
+                    let (mut nx, mut ny, mut nz, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
+                        let p = read_packed_rgba(bytes, nidx, fmt, bpp);
+                        let vx = decode_normal_u8(p[0]);
+                        let vy = decode_normal_u8(p[1]);
+                        let vz = if fmt == PixelFormat::Rg8 {
+                            (1.0 - vx * vx - vy * vy).max(0.0).sqrt()
+                        } else {
+                            decode_normal_u8(p[2])
+                        };
+                        nx += vx;
+                        ny += vy;
+                        nz += vz;
+                        count += 1;
+                    });
+                    if count == 0 {
+                        continue;
+                    }
+                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                    if len > 1e-6 {
+                        nx /= len;
+                        ny /= len;
+                        nz /= len;
+                    } else {
+                        nx = 0.0;
+                        ny = 0.0;
+                        nz = 1.0;
+                    }
+                    [
+                        encode_normal_u8(nx),
+                        encode_normal_u8(ny),
+                        encode_normal_u8(nz),
+                        dst_orig[3],
+                    ]
+                }
+                ChannelSemantic::ColorSrgb => {
+                    let (mut sr, mut sg, mut sb, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
+                        let p = read_packed_rgba(bytes, nidx, fmt, bpp);
+                        sr += lut[p[0] as usize];
+                        sg += lut[p[1] as usize];
+                        sb += lut[p[2] as usize];
+                        count += 1;
+                    });
+                    if count == 0 {
+                        continue;
+                    }
+                    let inv = 1.0 / count as f32;
+                    [
+                        linear_to_srgb(sr * inv),
+                        linear_to_srgb(sg * inv),
+                        linear_to_srgb(sb * inv),
+                        dst_orig[3],
+                    ]
+                }
+                ChannelSemantic::LinearData => {
+                    let (mut sr, mut sg, mut sb, mut sa, mut count) =
+                        (0u32, 0u32, 0u32, 0u32, 0u32);
+                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
+                        let p = read_packed_rgba(bytes, nidx, fmt, bpp);
+                        sr += p[0] as u32;
+                        sg += p[1] as u32;
+                        sb += p[2] as u32;
+                        sa += p[3] as u32;
+                        count += 1;
+                    });
+                    let Some(avg_r) = (sr + count / 2).checked_div(count) else {
+                        continue;
+                    };
+                    let half = count / 2;
+                    [
+                        avg_r as u8,
+                        ((sg + half) / count) as u8,
+                        ((sb + half) / count) as u8,
+                        ((sa + half) / count) as u8,
+                    ]
+                }
+            };
+
+            scratch.ring_rgba.push((idx_u32, out));
+        }
+
+        for &(idx_u32, rgba) in &scratch.ring_rgba {
+            let idx = idx_u32 as usize;
+            write_packed_rgba(bytes, idx, fmt, bpp, rgba);
+            scratch.filled[idx] = true;
+        }
+
+        advance_frontier(w, h, scratch);
+    }
+}
+
+fn seed_initial_frontier(w: usize, h: usize, scratch: &mut BleedScratch) {
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
-            if filled[idx] {
+            if scratch.filled[idx] {
                 continue;
             }
-            if has_filled_neighbor(x, y, w, h, &filled) {
-                frontier.push(idx);
-                in_queue[idx] = true;
+            if has_filled_neighbor(x, y, w, h, &scratch.filled) {
+                scratch.frontier.push(idx as u32);
+                scratch.in_queue[idx] = true;
             }
         }
     }
+}
 
-    // Ring-by-ring BFS dilation (at most 16 rings is plenty for bilinear + mip kernels).
-    let max_rings = 16usize;
-    let mut ring_colors: Vec<(usize, [u8; 3])> = Vec::new();
-    for _ in 0..max_rings {
-        if frontier.is_empty() {
-            break;
-        }
-        ring_colors.clear();
-        next_frontier.clear();
-
-        for &idx in &frontier {
-            let x = idx % w;
-            let y = idx / w;
-            let (mut sr, mut sg, mut sb, mut count) = (0u32, 0u32, 0u32, 0u32);
-            for dy in -1isize..=1 {
-                let ny = y as isize + dy;
-                if ny < 0 || ny >= h as isize {
+fn advance_frontier(w: usize, h: usize, scratch: &mut BleedScratch) {
+    for &(idx_u32, _) in &scratch.ring_rgba {
+        let idx = idx_u32 as usize;
+        let x = idx % w;
+        let y = idx / w;
+        for dy in -1isize..=1 {
+            let ny = y as isize + dy;
+            if ny < 0 || ny >= h as isize {
+                continue;
+            }
+            for dx in -1isize..=1 {
+                let nx = x as isize + dx;
+                if nx < 0 || nx >= w as isize {
                     continue;
                 }
-                for dx in -1isize..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = x as isize + dx;
-                    if nx < 0 || nx >= w as isize {
-                        continue;
-                    }
-                    let nidx = ny as usize * w + nx as usize;
-                    if filled[nidx] {
-                        let off = nidx * 4;
-                        sr += bytes[off] as u32;
-                        sg += bytes[off + 1] as u32;
-                        sb += bytes[off + 2] as u32;
-                        count += 1;
-                    }
+                let nidx = ny as usize * w + nx as usize;
+                if !scratch.filled[nidx] && !scratch.in_queue[nidx] {
+                    scratch.in_queue[nidx] = true;
+                    scratch.next_frontier.push(nidx as u32);
                 }
             }
-            if let Some(avg_r) = (sr + count / 2).checked_div(count) {
-                let avg_g = (sg + count / 2) / count;
-                let avg_b = (sb + count / 2) / count;
-                ring_colors.push((idx, [avg_r as u8, avg_g as u8, avg_b as u8]));
-            }
         }
+    }
+    core::mem::swap(&mut scratch.frontier, &mut scratch.next_frontier);
+}
 
-        for &(idx, rgb) in &ring_colors {
-            let off = idx * 4;
-            bytes[off] = rgb[0];
-            bytes[off + 1] = rgb[1];
-            bytes[off + 2] = rgb[2];
-            // Preserve original transparent alpha!
-            filled[idx] = true;
+#[inline]
+fn visit_filled_neighbors(
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    filled: &[bool],
+    mut f: impl FnMut(usize),
+) {
+    for dy in -1isize..=1 {
+        let ny = y as isize + dy;
+        if ny < 0 || ny >= h as isize {
+            continue;
         }
-
-        for &(idx, _) in &ring_colors {
-            let x = idx % w;
-            let y = idx / w;
-            for dy in -1isize..=1 {
-                let ny = y as isize + dy;
-                if ny < 0 || ny >= h as isize {
-                    continue;
-                }
-                for dx in -1isize..=1 {
-                    let nx = x as isize + dx;
-                    if nx < 0 || nx >= w as isize {
-                        continue;
-                    }
-                    let nidx = ny as usize * w + nx as usize;
-                    if !filled[nidx] && !in_queue[nidx] {
-                        in_queue[nidx] = true;
-                        next_frontier.push(nidx);
-                    }
-                }
+        for dx in -1isize..=1 {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let nx = x as isize + dx;
+            if nx < 0 || nx >= w as isize {
+                continue;
+            }
+            let nidx = ny as usize * w + nx as usize;
+            if filled[nidx] {
+                f(nidx);
             }
         }
-        core::mem::swap(&mut frontier, &mut next_frontier);
+    }
+}
+
+#[inline]
+fn read_packed_rgba(bytes: &[u8], idx: usize, fmt: PixelFormat, bpp: usize) -> [u8; 4] {
+    let off = idx * bpp;
+    match fmt {
+        PixelFormat::R8 => {
+            let v = bytes[off];
+            [v, v, v, 255]
+        }
+        PixelFormat::Rg8 => [bytes[off], bytes[off + 1], 0, 255],
+        PixelFormat::Rgb8 => [bytes[off], bytes[off + 1], bytes[off + 2], 255],
+        PixelFormat::Rgba8 => [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]],
+        PixelFormat::Bgra8 => [bytes[off + 2], bytes[off + 1], bytes[off], bytes[off + 3]],
+    }
+}
+
+#[inline]
+fn write_packed_rgba(bytes: &mut [u8], idx: usize, fmt: PixelFormat, bpp: usize, rgba: [u8; 4]) {
+    let off = idx * bpp;
+    match fmt {
+        PixelFormat::R8 => bytes[off] = rgba[0],
+        PixelFormat::Rg8 => {
+            bytes[off] = rgba[0];
+            bytes[off + 1] = rgba[1];
+        }
+        PixelFormat::Rgb8 => {
+            bytes[off] = rgba[0];
+            bytes[off + 1] = rgba[1];
+            bytes[off + 2] = rgba[2];
+        }
+        PixelFormat::Rgba8 => bytes[off..off + 4].copy_from_slice(&rgba),
+        PixelFormat::Bgra8 => {
+            bytes[off] = rgba[2];
+            bytes[off + 1] = rgba[1];
+            bytes[off + 2] = rgba[0];
+            bytes[off + 3] = rgba[3];
+        }
     }
 }
 
@@ -379,16 +696,115 @@ pub fn downsample_mip(
     alpha_mode: AlphaMode,
     max_bytes: usize,
 ) -> Result<PixelBuffer> {
-    downsample_sprite_mip(src, semantic, alpha_mode, max_bytes, false)
+    downsample_sprite_mip_masked(src, semantic, alpha_mode, None, max_bytes, false)
+}
+
+/// Variant of [`downsample_mip`] that weights secondary-channel samples (`TangentNormal`,
+/// `LinearData`, or secondary `ColorSrgb` such as emissive) by an external primary-channel
+/// 1-byte-per-pixel `alpha_mask`, preventing transparent silhouette background colors from
+/// bleeding into sprite edges across mip levels.
+pub fn downsample_mip_masked(
+    src: PixelView<'_>,
+    semantic: ChannelSemantic,
+    alpha_mode: AlphaMode,
+    alpha_mask: &[u8],
+    max_bytes: usize,
+) -> Result<PixelBuffer> {
+    let expected = src.width() as usize * src.height() as usize;
+    if alpha_mask.len() != expected {
+        return Err(TexPackerError::InvalidPixelBuffer {
+            reason: format!(
+                "alpha_mask length {} does not match {}x{} ({expected})",
+                alpha_mask.len(),
+                src.width(),
+                src.height()
+            ),
+        });
+    }
+    downsample_sprite_mip_masked(
+        src,
+        semantic,
+        alpha_mode,
+        Some(alpha_mask),
+        max_bytes,
+        false,
+    )
+}
+
+/// Downsamples a 1-byte-per-pixel silhouette alpha mask using the exact same box-integration
+/// grid as [`downsample_sprite_mip_masked`].
+pub(crate) fn downsample_alpha_mask(
+    mask: &[u8],
+    sw: u32,
+    sh: u32,
+    clamp_to_grid: bool,
+) -> (Vec<u8>, u32, u32) {
+    let size = |v: u32| {
+        if clamp_to_grid {
+            v.div_ceil(2)
+        } else {
+            (v / 2).max(1)
+        }
+    };
+    let dst_w = size(sw);
+    let dst_h = size(sh);
+    let scale_x = if clamp_to_grid {
+        2.0
+    } else {
+        sw as f32 / dst_w as f32
+    };
+    let scale_y = if clamp_to_grid {
+        2.0
+    } else {
+        sh as f32 / dst_h as f32
+    };
+    let mut out = vec![0u8; dst_w as usize * dst_h as usize];
+    for dy in 0..dst_h {
+        let y0 = dy as f32 * scale_y;
+        let y1 = (dy + 1) as f32 * scale_y;
+        let sy_start = (y0.floor() as u32).min(sh - 1);
+        let sy_end = (y1.ceil() as u32).min(sh);
+        for dx in 0..dst_w {
+            let x0 = dx as f32 * scale_x;
+            let x1 = (dx + 1) as f32 * scale_x;
+            let sx_start = (x0.floor() as u32).min(sw - 1);
+            let sx_end = (x1.ceil() as u32).min(sw);
+            let (mut sum, mut w_total) = (0.0f32, 0.0f32);
+            for sy in sy_start..sy_end {
+                let wy = ((sy + 1) as f32).min(y1) - (sy as f32).max(y0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row_off = sy as usize * sw as usize;
+                for sx in sx_start..sx_end {
+                    let wx = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
+                    let w = wx * wy;
+                    if w <= 0.0 {
+                        continue;
+                    }
+                    sum += (mask[row_off + sx as usize] as f32 / 255.0) * w;
+                    w_total += w;
+                }
+            }
+            let avg = if w_total > 0.0 {
+                (sum / w_total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            out[dy as usize * dst_w as usize + dx as usize] = (avg * 255.0).round() as u8;
+        }
+    }
+    (out, dst_w, dst_h)
 }
 
 // A clamped sub-image occupies a fractional footprint on the page. Keep its
 // last partial 2x2 cell and normalize the contributing samples in that cell.
 // Standalone images retain the original floor-size, full-area resampling.
-pub(crate) fn downsample_sprite_mip(
+pub(crate) fn downsample_sprite_mip_masked(
     src: PixelView<'_>,
     semantic: ChannelSemantic,
     alpha_mode: AlphaMode,
+    alpha_mask: Option<&[u8]>,
     max_bytes: usize,
     clamp_to_grid: bool,
 ) -> Result<PixelBuffer> {
@@ -418,6 +834,7 @@ pub(crate) fn downsample_sprite_mip(
     } else {
         sh as f32 / dst_h as f32
     };
+    let mask_opt = alpha_mask.filter(|m| m.len() == sw as usize * sh as usize);
 
     for dy in 0..dst_h {
         let y0 = dy as f32 * scale_y;
@@ -433,13 +850,16 @@ pub(crate) fn downsample_sprite_mip(
 
             let out_rgba = match semantic {
                 ChannelSemantic::TangentNormal { .. } => {
-                    let (mut nx, mut ny, mut nz, mut sum_a, mut w_total) =
+                    let (mut nx_m, mut ny_m, mut nz_m, mut w_masked) =
+                        (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    let (mut nx_u, mut ny_u, mut nz_u, mut sum_a, mut w_total) =
                         (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
                     for sy in sy_start..sy_end {
                         let wy = ((sy + 1) as f32).min(y1) - (sy as f32).max(y0);
                         if wy <= 0.0 {
                             continue;
                         }
+                        let row_off = sy as usize * sw as usize;
                         for sx in sx_start..sx_end {
                             let wx = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
                             let w = wx * wy;
@@ -447,21 +867,33 @@ pub(crate) fn downsample_sprite_mip(
                                 continue;
                             }
                             let p = src.pixel_rgba(sx, sy);
-                            let vx = p[0] as f32 / 127.5 - 1.0;
-                            let vy = p[1] as f32 / 127.5 - 1.0;
+                            let vx = decode_normal_u8(p[0]);
+                            let vy = decode_normal_u8(p[1]);
                             // For RG8 normal maps, reconstruct positive-hemisphere Z instead of reading B=0 as -1!
                             let vz = if src_fmt == PixelFormat::Rg8 {
                                 (1.0 - vx * vx - vy * vy).max(0.0).sqrt()
                             } else {
-                                p[2] as f32 / 127.5 - 1.0
+                                decode_normal_u8(p[2])
                             };
-                            nx += vx * w;
-                            ny += vy * w;
-                            nz += vz * w;
+                            nx_u += vx * w;
+                            ny_u += vy * w;
+                            nz_u += vz * w;
                             sum_a += (p[3] as f32 / 255.0) * w;
                             w_total += w;
+                            if let Some(mask) = mask_opt {
+                                let mw = w * (mask[row_off + sx as usize] as f32 / 255.0);
+                                nx_m += vx * mw;
+                                ny_m += vy * mw;
+                                nz_m += vz * mw;
+                                w_masked += mw;
+                            }
                         }
                     }
+                    let (mut nx, mut ny, mut nz) = if w_masked > 1e-6 {
+                        (nx_m, ny_m, nz_m)
+                    } else {
+                        (nx_u, ny_u, nz_u)
+                    };
                     let len = (nx * nx + ny * ny + nz * nz).sqrt();
                     if len > 1e-6 {
                         nx /= len;
@@ -478,21 +910,25 @@ pub(crate) fn downsample_sprite_mip(
                         1.0
                     };
                     [
-                        ((nx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
-                        ((ny * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
-                        ((nz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8,
+                        encode_normal_u8(nx),
+                        encode_normal_u8(ny),
+                        encode_normal_u8(nz),
                         (avg_a * 255.0).round() as u8,
                     ]
                 }
                 ChannelSemantic::LinearData => {
-                    // Independent uniform area averaging across ALL channels (never alpha-weight ORM/data!).
-                    let (mut sr, mut sg, mut sb, mut sa, mut w_total) =
+                    // When primary alpha mask is provided, weight by primary alpha with
+                    // clean fallback to unweighted area average in fully transparent regions.
+                    let (mut sr_m, mut sg_m, mut sb_m, mut sa_m, mut w_masked) =
+                        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    let (mut sr_u, mut sg_u, mut sb_u, mut sa_u, mut w_total) =
                         (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
                     for sy in sy_start..sy_end {
                         let wy = ((sy + 1) as f32).min(y1) - (sy as f32).max(y0);
                         if wy <= 0.0 {
                             continue;
                         }
+                        let row_off = sy as usize * sw as usize;
                         for sx in sx_start..sx_end {
                             let wx = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
                             let w = wx * wy;
@@ -500,14 +936,32 @@ pub(crate) fn downsample_sprite_mip(
                                 continue;
                             }
                             let p = src.pixel_rgba(sx, sy);
-                            sr += (p[0] as f32 / 255.0) * w;
-                            sg += (p[1] as f32 / 255.0) * w;
-                            sb += (p[2] as f32 / 255.0) * w;
-                            sa += (p[3] as f32 / 255.0) * w;
+                            let r = p[0] as f32 / 255.0;
+                            let g = p[1] as f32 / 255.0;
+                            let b = p[2] as f32 / 255.0;
+                            let a = p[3] as f32 / 255.0;
+                            sr_u += r * w;
+                            sg_u += g * w;
+                            sb_u += b * w;
+                            sa_u += a * w;
                             w_total += w;
+                            if let Some(mask) = mask_opt {
+                                let mw = w * (mask[row_off + sx as usize] as f32 / 255.0);
+                                sr_m += r * mw;
+                                sg_m += g * mw;
+                                sb_m += b * mw;
+                                sa_m += a * mw;
+                                w_masked += mw;
+                            }
                         }
                     }
-                    let inv = if w_total > 0.0 { 1.0 / w_total } else { 0.0 };
+                    let (sr, sg, sb, sa, inv) = if w_masked > 1e-6 {
+                        (sr_m, sg_m, sb_m, sa_m, 1.0 / w_masked)
+                    } else if w_total > 0.0 {
+                        (sr_u, sg_u, sb_u, sa_u, 1.0 / w_total)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, 0.0)
+                    };
                     [
                         ((sr * inv).clamp(0.0, 1.0) * 255.0).round() as u8,
                         ((sg * inv).clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -518,11 +972,13 @@ pub(crate) fn downsample_sprite_mip(
                 ChannelSemantic::ColorSrgb => {
                     let (mut sr, mut sg, mut sb, mut sa, mut w_area, mut w_rgb) =
                         (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                    let (mut sr_u, mut sg_u, mut sb_u) = (0.0f32, 0.0f32, 0.0f32);
                     for sy in sy_start..sy_end {
                         let wy = ((sy + 1) as f32).min(y1) - (sy as f32).max(y0);
                         if wy <= 0.0 {
                             continue;
                         }
+                        let row_off = sy as usize * sw as usize;
                         for sx in sx_start..sx_end {
                             let wx = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
                             let area_w = wx * wy;
@@ -534,13 +990,24 @@ pub(crate) fn downsample_sprite_mip(
                             sa += a * area_w;
                             w_area += area_w;
 
-                            let rgb_w = match alpha_mode {
-                                AlphaMode::Straight => area_w * a,
-                                AlphaMode::Premultiplied => area_w,
+                            let lr = srgb_to_linear(p[0]);
+                            let lg = srgb_to_linear(p[1]);
+                            let lb = srgb_to_linear(p[2]);
+                            sr_u += lr * area_w;
+                            sg_u += lg * area_w;
+                            sb_u += lb * area_w;
+
+                            let rgb_w = if let Some(mask) = mask_opt {
+                                area_w * (mask[row_off + sx as usize] as f32 / 255.0)
+                            } else {
+                                match alpha_mode {
+                                    AlphaMode::Straight => area_w * a,
+                                    AlphaMode::Premultiplied => area_w,
+                                }
                             };
-                            sr += srgb_to_linear(p[0]) * rgb_w;
-                            sg += srgb_to_linear(p[1]) * rgb_w;
-                            sb += srgb_to_linear(p[2]) * rgb_w;
+                            sr += lr * rgb_w;
+                            sg += lg * rgb_w;
+                            sb += lb * rgb_w;
                             w_rgb += rgb_w;
                         }
                     }
@@ -554,6 +1021,12 @@ pub(crate) fn downsample_sprite_mip(
                             (sr / w_rgb).clamp(0.0, 1.0),
                             (sg / w_rgb).clamp(0.0, 1.0),
                             (sb / w_rgb).clamp(0.0, 1.0),
+                        )
+                    } else if mask_opt.is_some() && w_area > 0.0 {
+                        (
+                            (sr_u / w_area).clamp(0.0, 1.0),
+                            (sg_u / w_area).clamp(0.0, 1.0),
+                            (sb_u / w_area).clamp(0.0, 1.0),
                         )
                     } else {
                         (0.0, 0.0, 0.0)
@@ -601,13 +1074,20 @@ fn write_pixel(row: &mut [u8], x: usize, format: PixelFormat, rgba: [u8; 4]) {
 }
 
 #[inline]
+fn decode_normal_u8(v: u8) -> f32 {
+    ((v as f32 - 128.0) / 127.0).clamp(-1.0, 1.0)
+}
+
+#[inline]
+fn encode_normal_u8(v: f32) -> u8 {
+    (v.clamp(-1.0, 1.0) * 127.0 + 128.0)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
 fn srgb_to_linear(v: u8) -> f32 {
-    let s = v as f32 / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    SRGB_TO_LINEAR_LUT[v as usize]
 }
 
 #[inline]

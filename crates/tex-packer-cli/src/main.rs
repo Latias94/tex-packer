@@ -10,8 +10,8 @@ use tex_packer_core::{Atlas, Search};
 use tex_packer_pipeline::discover::{decode_sprites, discover_sprites};
 use tex_packer_pipeline::{
     AtlasDiff, AtlasPreset, BuildMode, BuildReport, BuildRequest, CliOverrides, FindingKind,
-    KeyMode, MetadataFormat, ObjectiveKind, PageShapeKind, ProjectManifest, SearchTier,
-    TextureFormat, advise_directory, estimate_gpu_bytes, execute_build,
+    KeyMode, MetadataFormat, ObjectiveKind, PageGroupMode, PageShapeKind, ProjectManifest,
+    SearchTier, TextureFormat, advise_directory, estimate_gpu_bytes, execute_build,
 };
 
 #[derive(Parser, Debug)]
@@ -99,20 +99,20 @@ enum Command {
         overrides: OverrideArgs,
     },
 
-    /// Inspect a native v3 atlas JSON document (pages, occupancy, channels, deduplication, GPU bytes).
+    /// Inspect a native v4 atlas JSON document (pages, occupancy, channels, deduplication, GPU bytes).
     Inspect {
-        /// Path to native v3 atlas `.json` file.
+        /// Path to native v4 atlas `.json` file.
         atlas: PathBuf,
         /// List every logical sprite entry.
         #[arg(long)]
         sprites: bool,
     },
 
-    /// Compare two native v3 atlas JSON documents (added, removed, moved, resized, GPU byte delta).
+    /// Compare two native v4 atlas JSON documents (added, removed, moved, resized, GPU byte delta).
     Diff {
-        /// Baseline native v3 atlas `.json` file.
+        /// Baseline native v4 atlas `.json` file.
         old: PathBuf,
-        /// New native v3 atlas `.json` file.
+        /// New native v4 atlas `.json` file.
         new: PathBuf,
         /// Exit with non-zero code (2) if any difference is detected.
         #[arg(long)]
@@ -250,6 +250,9 @@ struct OverrideArgs {
     /// Extract tight convex sprite polygons into metadata.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     extract_polygons: Option<bool>,
+    /// Outward safety margin in pixels applied to extracted tight polygons (e.g. `0.5`).
+    #[arg(long)]
+    polygon_inflate: Option<f32>,
 
     /// Number of per-sprite mipmap levels (`>= 1`).
     #[arg(long)]
@@ -257,6 +260,12 @@ struct OverrideArgs {
     /// Bleed opaque RGB colors into transparent pixels to avoid dark fringes.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     alpha_bleed: Option<bool>,
+    /// Alpha threshold (`0..=255`) for alpha bleed and secondary-channel alpha masking.
+    #[arg(long)]
+    bleed_threshold: Option<u8>,
+    /// Use primary channel alpha to mask secondary PBR channel dilation & mip downsampling.
+    #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
+    mask_secondary_channels: Option<bool>,
     /// Premultiply sRGB color channels by alpha.
     #[arg(long, value_name = "BOOL", num_args = 0..=1, default_missing_value = "true")]
     premultiplied_alpha: Option<bool>,
@@ -279,6 +288,9 @@ struct OverrideArgs {
     /// Sprite key naming strategy.
     #[arg(long, value_enum)]
     key_mode: Option<KeyModeArg>,
+    /// Automatic co-page affinity grouping mode (`none`, `source`, `parent-dir`, `top-dir`).
+    #[arg(long, value_enum)]
+    page_group_mode: Option<PageGroupModeArg>,
     /// Traverse source directories recursively (`--recursive false` or `--no-recursive`).
     #[arg(
         long,
@@ -323,8 +335,11 @@ impl OverrideArgs {
             objective: self.objective.map(Into::into),
             max_pages: self.max_pages,
             extract_polygons: self.extract_polygons,
+            polygon_inflate: self.polygon_inflate,
             mip_levels: self.mip_levels,
             alpha_bleed: self.alpha_bleed,
+            bleed_threshold: self.bleed_threshold,
+            mask_secondary_channels: self.mask_secondary_channels,
             premultiplied_alpha: self.premultiplied_alpha,
             block_align: self.block_align,
             texture: self.texture.map(Into::into),
@@ -334,6 +349,7 @@ impl OverrideArgs {
             build_mode: self.build_mode.map(Into::into),
             cache_dir: self.cache_dir,
             key_mode: self.key_mode.map(Into::into),
+            page_group_mode: self.page_group_mode.map(Into::into),
             recursive: if self.no_recursive {
                 Some(false)
             } else {
@@ -494,6 +510,26 @@ impl From<KeyModeArg> for KeyMode {
             KeyModeArg::RelativeStem => Self::RelativeStem,
             KeyModeArg::RelativePath => Self::RelativePath,
             KeyModeArg::FileStem => Self::FileStem,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum PageGroupModeArg {
+    None,
+    Source,
+    #[value(name = "parent-dir")]
+    ParentDir,
+    #[value(name = "top-dir")]
+    TopDir,
+}
+impl From<PageGroupModeArg> for PageGroupMode {
+    fn from(v: PageGroupModeArg) -> Self {
+        match v {
+            PageGroupModeArg::None => Self::None,
+            PageGroupModeArg::Source => Self::Source,
+            PageGroupModeArg::ParentDir => Self::ParentDir,
+            PageGroupModeArg::TopDir => Self::TopDir,
         }
     }
 }
@@ -874,7 +910,7 @@ fn run_advise(
 fn load_atlas_json(path: &Path) -> Result<Atlas> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("read atlas JSON '{}'", path.display()))?;
-    Atlas::from_json(&text).with_context(|| format!("parse native v3 atlas '{}'", path.display()))
+    Atlas::from_json(&text).with_context(|| format!("parse native v4 atlas '{}'", path.display()))
 }
 
 fn print_build_report(report: &BuildReport, as_json: bool) -> Result<()> {

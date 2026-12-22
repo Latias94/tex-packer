@@ -6,6 +6,11 @@ use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
 use crate::options::prev_power_of_two;
 
+/// Upper bound on initial/grown root tiles to prevent pathological extreme-aspect dimensions
+/// (e.g. `3 × u32::MAX` with `min_tile = 1`) from allocating gigabytes of root nodes while
+/// still comfortably supporting `65537 × 65536` strips (`65_537` roots).
+const MAX_BUDDY_ROOTS: usize = 1 << 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuadState {
     Free,
@@ -39,6 +44,10 @@ pub struct QuadtreeBuddyAllocator {
     tickets: TicketSource,
     size: Extent,
     min_tile: u32,
+    tiled_w: u32,
+    tiled_h: u32,
+    /// Present when the entire tiled region is backed by a single power-of-two square root at `(0, 0)`.
+    single_root: Option<u32>,
     max_level: u8,
     nodes: Vec<QuadNode>,
     /// Free leaf buckets indexed by `level` (`0..=max_level`).
@@ -66,16 +75,21 @@ impl QuadtreeBuddyAllocator {
 
         // Partition `size` into disjoint maximal power-of-two square roots (`>= min_tile`).
         let mut root_rects = Vec::new();
-        tile_power_of_two_squares(0, 0, size.width(), size.height(), min_tile, &mut root_rects);
+        tile_power_of_two_squares(
+            0,
+            0,
+            size.width(),
+            size.height(),
+            min_tile,
+            MAX_BUDDY_ROOTS,
+            &mut root_rects,
+        )
+        .map_err(|_| LayoutError::InvalidPageConstraint {
+            reason: "too many buddy roots",
+        })?;
         if root_rects.is_empty() {
             return Err(LayoutError::InvalidPageConstraint {
                 reason: "unable to form any quadtree tile inside page",
-            });
-        }
-
-        if root_rects.len() > u32::MAX as usize {
-            return Err(LayoutError::InvalidPageConstraint {
-                reason: "too many buddy roots",
             });
         }
         let max_side = root_rects.iter().map(|r| r.w).max().unwrap_or(min_tile);
@@ -83,6 +97,15 @@ impl QuadtreeBuddyAllocator {
         let mut free_by_level = vec![Vec::new(); max_level as usize + 1];
         let mut nodes = Vec::with_capacity(root_rects.len() * 4);
         let mut capacity_area = 0u128;
+
+        let tiled_w = (size.width() / min_tile) * min_tile;
+        let tiled_h = (size.height() / min_tile) * min_tile;
+        let single_root = (root_rects.len() == 1
+            && root_rects[0].x == 0
+            && root_rects[0].y == 0
+            && root_rects[0].w == tiled_w
+            && root_rects[0].h == tiled_h)
+            .then_some(0);
 
         for r in root_rects {
             let level = (r.w / min_tile).trailing_zeros() as u8;
@@ -106,6 +129,9 @@ impl QuadtreeBuddyAllocator {
             tickets: TicketSource::default(),
             size,
             min_tile,
+            tiled_w,
+            tiled_h,
+            single_root,
             max_level,
             nodes,
             free_by_level,
@@ -132,20 +158,202 @@ impl QuadtreeBuddyAllocator {
         self.min_tile << level
     }
 
+    /// Expands the quadtree buddy allocator in-place to `new_size` while keeping every
+    /// existing [`AllocToken`] and allocated [`Rect`] valid at its original coordinates.
+    ///
+    /// Power-of-two square doublings (e.g. `512×512 -> 1024×1024 -> 2048×2048`) wrap the
+    /// existing root into the top-left quadrant of a larger parent so future deallocations
+    /// coalesce 4-way all the way up to `new_size`. Non-square or non-power-of-two expansions
+    /// tile the newly exposed L-shaped region into maximal power-of-two roots.
+    pub fn grow(&mut self, new_size: Extent) -> Result<()> {
+        let old_w = self.size.width();
+        let old_h = self.size.height();
+        let new_w = new_size.width();
+        let new_h = new_size.height();
+        if new_w < old_w || new_h < old_h {
+            return Err(LayoutError::InvalidGrow {
+                old_width: old_w,
+                old_height: old_h,
+                new_width: new_w,
+                new_height: new_h,
+            });
+        }
+        if new_w == old_w && new_h == old_h {
+            return Ok(());
+        }
+
+        let new_tiled_w = (new_w / self.min_tile) * self.min_tile;
+        let new_tiled_h = (new_h / self.min_tile) * self.min_tile;
+
+        // Plan exact doubling steps + extra L-region tiles upfront so node capacity can be
+        // checked atomically before mutating any state.
+        let mut sim_w = self.tiled_w;
+        let mut sim_h = self.tiled_h;
+        let mut doublings = 0u8;
+        if self.single_root.is_some() && sim_w == sim_h {
+            while let Some(next_side) = sim_w.checked_mul(2)
+                && next_side <= new_tiled_w
+                && next_side <= new_tiled_h
+            {
+                sim_w = next_side;
+                sim_h = next_side;
+                doublings += 1;
+            }
+        }
+
+        let doubling_nodes = usize::from(doublings) * 4;
+        let max_extra = (u32::MAX as usize)
+            .checked_sub(self.nodes.len())
+            .and_then(|rem| rem.checked_sub(doubling_nodes))
+            .map(|rem| rem.min(MAX_BUDDY_ROOTS))
+            .ok_or(LayoutError::InvalidGrow {
+                old_width: old_w,
+                old_height: old_h,
+                new_width: new_w,
+                new_height: new_h,
+            })?;
+
+        let mut extra_rects = Vec::new();
+        let grow_err = |_| LayoutError::InvalidGrow {
+            old_width: old_w,
+            old_height: old_h,
+            new_width: new_w,
+            new_height: new_h,
+        };
+        if new_tiled_w > sim_w && sim_h >= self.min_tile {
+            tile_power_of_two_squares(
+                sim_w,
+                0,
+                new_tiled_w - sim_w,
+                sim_h,
+                self.min_tile,
+                max_extra,
+                &mut extra_rects,
+            )
+            .map_err(grow_err)?;
+        }
+        if new_tiled_h > sim_h && new_tiled_w >= self.min_tile {
+            tile_power_of_two_squares(
+                0,
+                sim_h,
+                new_tiled_w,
+                new_tiled_h - sim_h,
+                self.min_tile,
+                max_extra,
+                &mut extra_rects,
+            )
+            .map_err(grow_err)?;
+        }
+
+        let mut needed_max_level = self.max_level;
+        if let Some(root_id) = self.single_root
+            && doublings > 0
+        {
+            let target_root_lvl = self.nodes[root_id as usize].level + doublings;
+            needed_max_level = needed_max_level.max(target_root_lvl);
+        }
+        for r in &extra_rects {
+            let lvl = (r.w / self.min_tile).trailing_zeros() as u8;
+            needed_max_level = needed_max_level.max(lvl);
+        }
+        if needed_max_level > self.max_level {
+            self.max_level = needed_max_level;
+            self.free_by_level
+                .resize_with(self.max_level as usize + 1, Vec::new);
+        }
+
+        // Apply power-of-two upward doublings on single root.
+        for _ in 0..doublings {
+            let old_root = self.single_root.expect("single root verified");
+            let child_level = self.nodes[old_root as usize].level;
+            let parent_level = child_level + 1;
+            let half = self.tile_size(child_level);
+            let parent_id = self.alloc_node(0, 0, parent_level, None);
+            let tr = self.alloc_node(half, 0, child_level, Some(parent_id));
+            let bl = self.alloc_node(0, half, child_level, Some(parent_id));
+            let br = self.alloc_node(half, half, child_level, Some(parent_id));
+
+            self.nodes[old_root as usize].parent = Some(parent_id);
+            let parent = &mut self.nodes[parent_id as usize];
+            parent.state = QuadState::Split;
+            parent.children = [old_root, tr, bl, br];
+
+            for &sib in &[br, bl, tr] {
+                self.push_free(sib, child_level);
+            }
+
+            let added_area = 3u128 * (half as u128 * half as u128);
+            self.capacity_area += added_area;
+            self.free_area += added_area;
+            self.single_root = Some(parent_id);
+
+            // If the old root itself was completely free, collapse immediately into `parent_id`.
+            if self.nodes[old_root as usize].state == QuadState::Free {
+                self.coalesce_upwards(old_root);
+            }
+        }
+
+        // Add any remaining L-shaped maximal POT roots.
+        if !extra_rects.is_empty() {
+            self.single_root = None;
+            for r in extra_rects {
+                let lvl = (r.w / self.min_tile).trailing_zeros() as u8;
+                let id = self.alloc_node(r.x, r.y, lvl, None);
+                self.push_free(id, lvl);
+                let area = r.area();
+                self.capacity_area += area;
+                self.free_area += area;
+            }
+        }
+
+        self.size = new_size;
+        self.tiled_w = new_tiled_w;
+        self.tiled_h = new_tiled_h;
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         let mut root_rects = Vec::new();
-        tile_power_of_two_squares(
+        let _ = tile_power_of_two_squares(
             0,
             0,
             self.size.width(),
             self.size.height(),
             self.min_tile,
+            u32::MAX as usize,
             &mut root_rects,
         );
+        let max_side = root_rects
+            .iter()
+            .map(|r| r.w)
+            .max()
+            .unwrap_or(self.min_tile);
+        self.max_level = (max_side / self.min_tile).trailing_zeros() as u8;
+        self.free_by_level
+            .resize_with(self.max_level as usize + 1, Vec::new);
         for bucket in &mut self.free_by_level {
             bucket.clear();
         }
         self.recycled.clear();
+
+        if self.nodes.len() < root_rects.len() {
+            let missing = root_rects.len() - self.nodes.len();
+            self.nodes.reserve(missing);
+            for _ in 0..missing {
+                self.nodes.push(QuadNode {
+                    x: 0,
+                    y: 0,
+                    level: 0,
+                    state: QuadState::Free,
+                    parent: None,
+                    children: [u32::MAX; 4],
+                    generation: 1,
+                    free_pos: u32::MAX,
+                });
+            }
+        }
+
+        let mut capacity_area = 0u128;
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             if idx < root_rects.len() {
                 let r = root_rects[idx];
@@ -159,6 +367,7 @@ impl QuadtreeBuddyAllocator {
                 node.parent = None;
                 node.children = [u32::MAX; 4];
                 node.free_pos = free_pos;
+                capacity_area += r.area();
             } else {
                 node.state = QuadState::Recycled;
                 node.parent = None;
@@ -167,8 +376,18 @@ impl QuadtreeBuddyAllocator {
                 self.recycled.push(idx as u32);
             }
         }
+
+        self.tiled_w = (self.size.width() / self.min_tile) * self.min_tile;
+        self.tiled_h = (self.size.height() / self.min_tile) * self.min_tile;
+        self.single_root = (root_rects.len() == 1
+            && root_rects[0].x == 0
+            && root_rects[0].y == 0
+            && root_rects[0].w == self.tiled_w
+            && root_rects[0].h == self.tiled_h)
+            .then_some(0);
+        self.capacity_area = capacity_area;
         self.allocated_area = 0;
-        self.free_area = self.capacity_area;
+        self.free_area = capacity_area;
         self.live_count = 0;
     }
 
@@ -364,9 +583,76 @@ impl QuadtreeBuddyAllocator {
     }
 }
 
+/// Counts how many maximal power-of-two squares `tile_power_of_two_squares` would emit without
+/// allocating, returning `Err` immediately once the running count exceeds `limit`.
+fn count_power_of_two_squares(w: u32, h: u32, min_tile: u32, limit: usize) -> Result<usize> {
+    let mut stack = vec![(w, h)];
+    let mut total = 0usize;
+    while let Some((rw, rh)) = stack.pop() {
+        if rw < min_tile || rh < min_tile {
+            continue;
+        }
+        let side = prev_power_of_two(rw.min(rh));
+        if side < min_tile {
+            continue;
+        }
+        if rw >= rh {
+            let count = (rw / side) as usize;
+            total = total.saturating_add(count);
+            if total > limit {
+                return Err(LayoutError::InvariantViolation {
+                    reason: "quadtree buddy root count exceeds node capacity",
+                });
+            }
+            let span_w = (rw / side) * side;
+            if rw > span_w {
+                stack.push((rw - span_w, side));
+            }
+            if rh > side {
+                stack.push((rw, rh - side));
+            }
+        } else {
+            let count = (rh / side) as usize;
+            total = total.saturating_add(count);
+            if total > limit {
+                return Err(LayoutError::InvariantViolation {
+                    reason: "quadtree buddy root count exceeds node capacity",
+                });
+            }
+            let span_h = (rh / side) * side;
+            if rh > span_h {
+                stack.push((side, rh - span_h));
+            }
+            if rw > side {
+                stack.push((rw - side, rh));
+            }
+        }
+    }
+    Ok(total)
+}
+
 /// Iteratively decomposes a rectangle `[x, x+w) × [y, y+h)` into disjoint maximal power-of-two
-/// squares `>= min_tile` using an explicit stack and batched strip emission (zero recursion depth).
-fn tile_power_of_two_squares(x: u32, y: u32, w: u32, h: u32, min_tile: u32, out: &mut Vec<Rect>) {
+/// squares `>= min_tile` using an explicit stack and batched strip emission (zero recursion depth),
+/// pre-counting in O(log max(w, h)) before allocating so extreme inputs fail instantaneously.
+fn tile_power_of_two_squares(
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    min_tile: u32,
+    max_rects: usize,
+    out: &mut Vec<Rect>,
+) -> Result<()> {
+    let rem = max_rects.saturating_sub(out.len());
+    let needed = count_power_of_two_squares(w, h, min_tile, rem)?;
+    if needed == 0 {
+        return Ok(());
+    }
+    out.try_reserve(needed)
+        .map_err(|_| LayoutError::InvariantViolation {
+            reason: "quadtree buddy allocation capacity exceeded",
+        })?;
+
     let mut stack = vec![(x, y, w, h)];
     while let Some((rx, ry, rw, rh)) = stack.pop() {
         if rw < min_tile || rh < min_tile {
@@ -402,4 +688,5 @@ fn tile_power_of_two_squares(x: u32, y: u32, w: u32, h: u32, min_tile: u32, out:
             }
         }
     }
+    Ok(())
 }

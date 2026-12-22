@@ -23,14 +23,15 @@ pub use advise::{
 pub use diff::{AtlasDiff, MovedSprite, ResizedSprite, estimate_gpu_bytes};
 pub use discover::{
     DecodedAssetSet, DecodedSprite, DiscoveredSprite, decode_sprites, discover_sprites,
+    discovery_fingerprint,
 };
 pub use encode::{EncodedTexture, encode_ktx2, encode_png, encode_rendered_page, encode_webp};
 pub use error::{PipelineError, Result};
 pub use manifest::{
     AtlasSection, BuildMode, BuildSection, ChannelConfig, ChannelSemanticKind, CliOverrides,
     EmptySpriteKind, GutterModeKind, KeyMode, MetadataFormat, ObjectiveKind, OutputSection,
-    PageShapeKind, PixelFormatKind, PngCompression, ProjectManifest, SamplingSection, SearchTier,
-    SourceSection, TextureFormat,
+    PageGroupMode, PageShapeKind, PixelFormatKind, PngCompression, ProjectManifest,
+    SamplingSection, SearchTier, SourceSection, TextureFormat,
 };
 pub use preset::AtlasPreset;
 pub use publish::{BuildReport, BuildRequest, execute_build, metadata_filename, page_filename};

@@ -1,4 +1,4 @@
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -93,6 +93,7 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
             rw,
             rh,
             allow_rot,
+            page_group: item.page_group,
         });
     }
 
@@ -103,6 +104,57 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
             total: work_items.len(),
         });
     }
+
+    // Partition co-page groups (if any) and reject only provably impossible area overflows upfront.
+    let has_groups = work_items.iter().any(|w| w.page_group.is_some());
+    let (group_specs, ungrouped_indices) = if has_groups {
+        let mut by_group: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        let mut ungrouped = Vec::new();
+        for (idx, w) in work_items.iter().enumerate() {
+            if let Some(gid) = w.page_group {
+                by_group.entry(gid).or_default().push(idx);
+            } else {
+                ungrouped.push(idx);
+            }
+        }
+        let max_grid_area = max_gw as u128 * max_gh as u128;
+        let mut specs = Vec::with_capacity(by_group.len());
+        for (gid, members) in by_group {
+            let total_area: u128 = members
+                .iter()
+                .map(|&i| work_items[i].grid_area() as u128)
+                .sum();
+            let max_side: u32 = members
+                .iter()
+                .map(|&i| work_items[i].max_side())
+                .max()
+                .unwrap_or(0);
+            if total_area > max_grid_area {
+                return Err(LayoutError::GroupTooLarge {
+                    group: gid,
+                    item_count: members.len(),
+                    max_width: max_valid_page.width(),
+                    max_height: max_valid_page.height(),
+                });
+            }
+            specs.push(GroupSpec {
+                group_id: gid,
+                members,
+                total_area,
+                max_side,
+            });
+        }
+        // Deterministic descending group priority: largest total area first, then largest item, then group_id.
+        specs.sort_unstable_by(|a, b| {
+            b.total_area
+                .cmp(&a.total_area)
+                .then_with(|| b.max_side.cmp(&a.max_side))
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        });
+        (specs, ungrouped)
+    } else {
+        (Vec::new(), Vec::new())
+    };
 
     // Build discrete candidate target page sizes (non-monotonic-safe: always includes `max_valid_page`).
     let single_page_plausible = total_reserved_px_area <= max_valid_page.area();
@@ -149,7 +201,20 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
             }
         }
         let order = &orders[job.sort_idx];
-        let raw_pages = run_strategy(&work_items, order, gw, gh, job.strategy, options.max_pages)?;
+        let raw_pages = if has_groups {
+            run_grouped_strategy(
+                &work_items,
+                &group_specs,
+                &ungrouped_indices,
+                order,
+                gw,
+                gh,
+                job.strategy,
+                options.max_pages,
+            )?
+        } else {
+            run_strategy(&work_items, order, gw, gh, job.strategy, options.max_pages)?
+        };
         materialize_and_score(&raw_pages, spacing, options)
     };
 
@@ -217,7 +282,30 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
             }) {
                 continue;
             }
-            if let Some((_, raw_pages)) = optimize_sequences(
+            if has_groups {
+                if let Some((_, raw_pages)) = optimize_grouped_sequences(
+                    &work_items,
+                    &group_specs,
+                    &ungrouped_indices,
+                    &orders[0],
+                    gw,
+                    gh,
+                    per_size_iters,
+                    seed.wrapping_add((t_idx as u64).wrapping_mul(0x9E37_79B9)),
+                    options.max_pages,
+                    |pages| materialize_and_score(pages, spacing, options).map(|(k, _)| k),
+                ) && let Some((score, pages)) =
+                    materialize_and_score(&raw_pages, spacing, options)
+                {
+                    let cand_id = jobs.len() + t_idx;
+                    if best
+                        .as_ref()
+                        .is_none_or(|(bs, bi, _)| (score, cand_id) < (*bs, *bi))
+                    {
+                        best = Some((score, cand_id, pages));
+                    }
+                }
+            } else if let Some((_, raw_pages)) = optimize_sequences(
                 &work_items,
                 &base_orders,
                 SequenceSearchConfig {
@@ -228,7 +316,8 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
                     max_pages: options.max_pages,
                 },
                 |pages| materialize_and_score(pages, spacing, options).map(|(k, _)| k),
-            ) && let Some((score, pages)) = materialize_and_score(&raw_pages, spacing, options)
+            ) && let Some((score, pages)) =
+                materialize_and_score(&raw_pages, spacing, options)
             {
                 let cand_id = jobs.len() + t_idx;
                 if best
@@ -242,6 +331,28 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
     }
 
     let Some((_, _, chosen_pages)) = best else {
+        if has_groups {
+            for spec in &group_specs {
+                if try_fresh_page_for_group(
+                    &work_items,
+                    &spec.members,
+                    &spec.members,
+                    spec.total_area,
+                    max_gw,
+                    max_gh,
+                    Strategy::RectPack2D,
+                )
+                .is_none()
+                {
+                    return Err(LayoutError::GroupTooLarge {
+                        group: spec.group_id,
+                        item_count: spec.members.len(),
+                        max_width: max_valid_page.width(),
+                        max_height: max_valid_page.height(),
+                    });
+                }
+            }
+        }
         return Err(LayoutError::PageLimitExceeded {
             max_pages: options.max_pages.unwrap_or(0),
             placed: 0,
@@ -287,8 +398,452 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
     }
 
     let plan = LayoutPlan::from_validated_parts(plan_pages, plan_placements);
-    plan.validate(options)?;
+    plan.validate_items(items, options)?;
     Ok(plan)
+}
+
+#[derive(Debug, Clone)]
+struct GroupSpec {
+    group_id: u32,
+    members: Vec<usize>,
+    total_area: u128,
+    max_side: u32,
+}
+
+#[derive(Clone)]
+enum PagePacker {
+    RectPack2D(RectPack2D),
+    Skyline(SkylinePacker),
+    MaxRects(MaxRectsPacker),
+}
+
+impl PagePacker {
+    fn from_strategy(strategy: Strategy, gw: u32, gh: u32) -> Self {
+        match strategy {
+            Strategy::RectPack2D => Self::RectPack2D(RectPack2D::new(gw, gh)),
+            Strategy::SkylineBottomLeft => {
+                Self::Skyline(SkylinePacker::new(gw, gh, SkylineMode::BottomLeft, false))
+            }
+            Strategy::SkylineFitness => {
+                Self::Skyline(SkylinePacker::new(gw, gh, SkylineMode::Fitness, false))
+            }
+            Strategy::SkylineFitnessWaste | Strategy::GlobalSkylineFitness => {
+                Self::Skyline(SkylinePacker::new(gw, gh, SkylineMode::Fitness, true))
+            }
+            Strategy::MaxRects(rule) | Strategy::GlobalBestMaxRects(rule) => {
+                Self::MaxRects(MaxRectsPacker::new(gw, gh, rule))
+            }
+            Strategy::FilteredBeam { .. } => {
+                Self::MaxRects(MaxRectsPacker::new(gw, gh, MaxRectsRule::BestShortSideFit))
+            }
+        }
+    }
+
+    #[inline]
+    fn remaining_area(&self) -> u64 {
+        match self {
+            Self::RectPack2D(p) => p.remaining_area(),
+            Self::Skyline(p) => p.remaining_area(),
+            Self::MaxRects(p) => p.remaining_area(),
+        }
+    }
+
+    #[inline]
+    fn try_place(&mut self, item: &WorkItem, work_idx: usize) -> Option<RawPlacement> {
+        match self {
+            Self::RectPack2D(p) => p.try_place(item, work_idx),
+            Self::Skyline(p) => p.try_place(item, work_idx),
+            Self::MaxRects(p) => p.try_place(item, work_idx),
+        }
+    }
+
+    /// Atomically attempts to place all `members` into a clone of this page; returns updated
+    /// packer and placements only if EVERY member fits on this page.
+    fn try_place_group(
+        &self,
+        items: &[WorkItem],
+        members: &[usize],
+        group_area: u128,
+    ) -> Option<(Self, Vec<RawPlacement>)> {
+        if (self.remaining_area() as u128) < group_area {
+            return None;
+        }
+        let mut trial = self.clone();
+        let mut placed = Vec::with_capacity(members.len());
+        for &idx in members {
+            let p = trial.try_place(&items[idx], idx)?;
+            placed.push(p);
+        }
+        Some((trial, placed))
+    }
+}
+
+fn order_subset(subset: &[usize], rank: &[usize]) -> Vec<usize> {
+    let mut out = subset.to_vec();
+    out.sort_unstable_by_key(|&idx| rank[idx]);
+    out
+}
+
+fn try_fresh_page_for_group(
+    items: &[WorkItem],
+    ordered_members: &[usize],
+    original_members: &[usize],
+    group_area: u128,
+    gw: u32,
+    gh: u32,
+    primary_strategy: Strategy,
+) -> Option<(PagePacker, Vec<RawPlacement>)> {
+    if group_area > gw as u128 * gh as u128 {
+        return None;
+    }
+    let primary = PagePacker::from_strategy(primary_strategy, gw, gh);
+    if let Some(res) = primary.try_place_group(items, ordered_members, group_area) {
+        return Some(res);
+    }
+    // Fallback deterministic cascade on an empty page covering original input order and key
+    // geometric orders (Area, MaxSide, Height, Width) so feasible tight groups never falsely fail.
+    let fallbacks = [
+        PagePacker::MaxRects(MaxRectsPacker::new(gw, gh, MaxRectsRule::BestShortSideFit)),
+        PagePacker::MaxRects(MaxRectsPacker::new(gw, gh, MaxRectsRule::BestAreaFit)),
+        PagePacker::MaxRects(MaxRectsPacker::new(gw, gh, MaxRectsRule::BottomLeft)),
+        PagePacker::Skyline(SkylinePacker::new(gw, gh, SkylineMode::Fitness, true)),
+        PagePacker::RectPack2D(RectPack2D::new(gw, gh)),
+    ];
+    let mut area_order = original_members.to_vec();
+    area_order.sort_unstable_by(|&a, &b| {
+        items[b]
+            .grid_area()
+            .cmp(&items[a].grid_area())
+            .then_with(|| items[b].max_side().cmp(&items[a].max_side()))
+            .then_with(|| items[a].id.cmp(&items[b].id))
+    });
+    let mut side_order = original_members.to_vec();
+    side_order.sort_unstable_by(|&a, &b| {
+        items[b]
+            .max_side()
+            .cmp(&items[a].max_side())
+            .then_with(|| items[b].min_side().cmp(&items[a].min_side()))
+            .then_with(|| items[a].id.cmp(&items[b].id))
+    });
+    let mut height_order = original_members.to_vec();
+    height_order.sort_unstable_by(|&a, &b| {
+        items[b]
+            .rh
+            .cmp(&items[a].rh)
+            .then_with(|| items[b].rw.cmp(&items[a].rw))
+            .then_with(|| items[a].id.cmp(&items[b].id))
+    });
+    let mut width_order = original_members.to_vec();
+    width_order.sort_unstable_by(|&a, &b| {
+        items[b]
+            .rw
+            .cmp(&items[a].rw)
+            .then_with(|| items[b].rh.cmp(&items[a].rh))
+            .then_with(|| items[a].id.cmp(&items[b].id))
+    });
+    for fb in &fallbacks {
+        for seq in [
+            ordered_members,
+            original_members,
+            &area_order,
+            &side_order,
+            &height_order,
+            &width_order,
+        ] {
+            if let Some(res) = fb.try_place_group(items, seq, group_area) {
+                return Some(res);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grouped_strategy(
+    items: &[WorkItem],
+    group_specs: &[GroupSpec],
+    ungrouped: &[usize],
+    order: &[usize],
+    gw: u32,
+    gh: u32,
+    strategy: Strategy,
+    max_pages: Option<u32>,
+) -> Option<Vec<Vec<RawPlacement>>> {
+    let group_order: Vec<usize> = (0..group_specs.len()).collect();
+    run_grouped_with_order(
+        items,
+        group_specs,
+        &group_order,
+        ungrouped,
+        order,
+        gw,
+        gh,
+        strategy,
+        max_pages,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grouped_with_order(
+    items: &[WorkItem],
+    group_specs: &[GroupSpec],
+    group_order: &[usize],
+    ungrouped: &[usize],
+    item_order: &[usize],
+    gw: u32,
+    gh: u32,
+    strategy: Strategy,
+    max_pages: Option<u32>,
+) -> Option<Vec<Vec<RawPlacement>>> {
+    let mut rank = vec![0usize; items.len()];
+    for (r, &idx) in item_order.iter().enumerate() {
+        rank[idx] = r;
+    }
+
+    let min_item_area = items
+        .iter()
+        .map(|i| i.grid_area() as u128)
+        .min()
+        .unwrap_or(1);
+    let min_item_side = items.iter().map(|i| i.min_side()).min().unwrap_or(1);
+
+    let mut pages: Vec<(Option<PagePacker>, Vec<RawPlacement>)> = Vec::new();
+    // Only pages with `remaining_area >= min_item_area` stay in `open_pages` (O(1) skip of full pages).
+    let mut open_pages: Vec<usize> = Vec::new();
+
+    // Phase 1: Atomically pack every co-page group onto one page.
+    for &g_idx in group_order {
+        let spec = &group_specs[g_idx];
+        // O(1) linear fast path for single-item groups that monopolize a full page.
+        if spec.members.len() == 1 {
+            let idx = spec.members[0];
+            if let Some((pw, ph, rot)) = items[idx].exclusive_size(gw, gh, min_item_side) {
+                if let Some(cap) = max_pages
+                    && pages.len() >= cap as usize
+                {
+                    return None;
+                }
+                pages.push((
+                    None,
+                    vec![RawPlacement {
+                        work_idx: idx,
+                        gx: 0,
+                        gy: 0,
+                        gw: pw,
+                        gh: ph,
+                        rotated: rot,
+                    }],
+                ));
+                continue;
+            }
+        }
+
+        let ordered_members = order_subset(&spec.members, &rank);
+        let mut placed_page: Option<usize> = None;
+        for &p_idx in &open_pages {
+            let Some(packer) = pages[p_idx].0.as_ref() else {
+                continue;
+            };
+            if let Some((next_packer, mut group_placed)) =
+                packer.try_place_group(items, &ordered_members, spec.total_area)
+            {
+                pages[p_idx].0 = Some(next_packer);
+                pages[p_idx].1.append(&mut group_placed);
+                placed_page = Some(p_idx);
+                break;
+            }
+        }
+        if let Some(p_idx) = placed_page {
+            if pages[p_idx]
+                .0
+                .as_ref()
+                .is_none_or(|pk| (pk.remaining_area() as u128) < min_item_area)
+            {
+                pages[p_idx].0 = None;
+                if let Some(pos) = open_pages.iter().position(|&id| id == p_idx) {
+                    open_pages.remove(pos);
+                }
+            }
+        } else {
+            if let Some(cap) = max_pages
+                && pages.len() >= cap as usize
+            {
+                return None;
+            }
+            let (fresh_packer, fresh_placed) = try_fresh_page_for_group(
+                items,
+                &ordered_members,
+                &spec.members,
+                spec.total_area,
+                gw,
+                gh,
+                strategy,
+            )?;
+            let new_idx = pages.len();
+            let keep_open = (fresh_packer.remaining_area() as u128) >= min_item_area;
+            pages.push((keep_open.then_some(fresh_packer), fresh_placed));
+            if keep_open {
+                open_pages.push(new_idx);
+            }
+        }
+    }
+
+    // Phase 2: Gap-fill ungrouped items into open pages first, with O(1) fast path for full-page items.
+    let ordered_ungrouped = order_subset(ungrouped, &rank);
+    for idx in ordered_ungrouped {
+        let item = &items[idx];
+        if let Some((pw, ph, rot)) = item.exclusive_size(gw, gh, min_item_side) {
+            if let Some(cap) = max_pages
+                && pages.len() >= cap as usize
+            {
+                return None;
+            }
+            pages.push((
+                None,
+                vec![RawPlacement {
+                    work_idx: idx,
+                    gx: 0,
+                    gy: 0,
+                    gw: pw,
+                    gh: ph,
+                    rotated: rot,
+                }],
+            ));
+            continue;
+        }
+        let mut placed_page: Option<usize> = None;
+        for &p_idx in &open_pages {
+            let Some(packer) = pages[p_idx].0.as_mut() else {
+                continue;
+            };
+            if let Some(p) = packer.try_place(item, idx) {
+                pages[p_idx].1.push(p);
+                placed_page = Some(p_idx);
+                break;
+            }
+        }
+        if let Some(p_idx) = placed_page {
+            if pages[p_idx]
+                .0
+                .as_ref()
+                .is_none_or(|pk| (pk.remaining_area() as u128) < min_item_area)
+            {
+                pages[p_idx].0 = None;
+                if let Some(pos) = open_pages.iter().position(|&id| id == p_idx) {
+                    open_pages.remove(pos);
+                }
+            }
+        } else {
+            if let Some(cap) = max_pages
+                && pages.len() >= cap as usize
+            {
+                return None;
+            }
+            let mut packer = PagePacker::from_strategy(strategy, gw, gh);
+            let p = packer.try_place(item, idx)?;
+            let new_idx = pages.len();
+            let keep_open = (packer.remaining_area() as u128) >= min_item_area;
+            pages.push((keep_open.then_some(packer), vec![p]));
+            if keep_open {
+                open_pages.push(new_idx);
+            }
+        }
+    }
+
+    Some(pages.into_iter().map(|(_, p)| p).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_grouped_sequences<F, K>(
+    items: &[WorkItem],
+    group_specs: &[GroupSpec],
+    ungrouped: &[usize],
+    base_item_order: &[usize],
+    gw: u32,
+    gh: u32,
+    iterations: u32,
+    seed: u64,
+    max_pages: Option<u32>,
+    score_pages: F,
+) -> Option<(K, Vec<Vec<RawPlacement>>)>
+where
+    F: Fn(&[Vec<RawPlacement>]) -> Option<K>,
+    K: Ord + Copy,
+{
+    if iterations == 0 || items.len() < 2 {
+        return None;
+    }
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let base_groups: Vec<usize> = (0..group_specs.len()).collect();
+    let mut elite_groups = base_groups.clone();
+    let mut elite_items = base_item_order.to_vec();
+    let mut best: Option<(K, Vec<Vec<RawPlacement>>)> = None;
+
+    for iter in 0..iterations {
+        let mut g_perm = if iter & 1 == 1 {
+            elite_groups.clone()
+        } else {
+            base_groups.clone()
+        };
+        let mut i_perm = if iter & 1 == 1 {
+            elite_items.clone()
+        } else {
+            base_item_order.to_vec()
+        };
+
+        // Perturb group order (when >= 2 groups) and/or item order (within-group + ungrouped).
+        let mode = next_u64() % 3;
+        if g_perm.len() >= 2 && mode != 1 {
+            let gn = g_perm.len();
+            let swaps = 1 + (next_u64() % 3) as usize;
+            for _ in 0..swaps {
+                let a = (next_u64() % gn as u64) as usize;
+                let b = (next_u64() % gn as u64) as usize;
+                g_perm.swap(a, b);
+            }
+        }
+        if i_perm.len() >= 2 && (g_perm.len() < 2 || mode != 0) {
+            let n = i_perm.len();
+            let swaps = 1 + (next_u64() % 4) as usize;
+            for _ in 0..swaps {
+                let a = (next_u64() % n as u64) as usize;
+                let b = (next_u64() % n as u64) as usize;
+                i_perm.swap(a, b);
+            }
+        }
+
+        let strategy = match iter % 3 {
+            0 => Strategy::MaxRects(MaxRectsRule::BestShortSideFit),
+            1 => Strategy::SkylineFitnessWaste,
+            _ => Strategy::RectPack2D,
+        };
+        if let Some(raw_pages) = run_grouped_with_order(
+            items,
+            group_specs,
+            &g_perm,
+            ungrouped,
+            &i_perm,
+            gw,
+            gh,
+            strategy,
+            max_pages,
+        ) && let Some(score) = score_pages(&raw_pages)
+            && best.as_ref().is_none_or(|(bs, _)| score < *bs)
+        {
+            elite_groups = g_perm;
+            elite_items = i_perm;
+            best = Some((score, raw_pages));
+        }
+    }
+    best
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

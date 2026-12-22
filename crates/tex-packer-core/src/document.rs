@@ -8,8 +8,8 @@ use crate::channel::ChannelSpec;
 use crate::error::{Result, TexPackerError};
 use crate::polygon::SpritePolygon;
 
-/// Native reversible persistence schema version (`3` for `v0.4.x` architecture).
-pub const NATIVE_SCHEMA_VERSION: u32 = 3;
+/// Native reversible persistence schema version (`4` for `v0.6.x` architecture).
+pub const NATIVE_SCHEMA_VERSION: u32 = 4;
 
 /// Borrowed zero-copy serialization view for an [`Atlas`] (no String cloning on export).
 #[derive(Debug, Serialize)]
@@ -143,7 +143,7 @@ pub struct SpriteDoc {
 }
 
 impl Atlas {
-    /// Creates a zero-copy borrowed native v3 document view ready for serialization.
+    /// Creates a zero-copy borrowed native v4 document view ready for serialization.
     pub fn as_document(&self) -> AtlasDocumentRef<'_> {
         AtlasDocumentRef {
             schema_version: NATIVE_SCHEMA_VERSION,
@@ -363,6 +363,7 @@ impl AtlasDocument {
             }
             if let Some(ref poly) = s.polygon
                 && (poly.vertices.len() < 3
+                    || poly.vertices.len() > u16::MAX as usize
                     || !poly.area.is_finite()
                     || poly.area < 0.0
                     || !poly.area_savings.is_finite()

@@ -82,13 +82,13 @@ const KNOWN_PBR_SUFFIXES: &[(&str, &str, ChannelSemanticKind, PixelFormatKind)] 
     (
         "_e",
         "emissive",
-        ChannelSemanticKind::Albedo,
+        ChannelSemanticKind::Emissive,
         PixelFormatKind::Rgb8,
     ),
     (
         "_emissive",
         "emissive",
-        ChannelSemanticKind::Albedo,
+        ChannelSemanticKind::Emissive,
         PixelFormatKind::Rgb8,
     ),
     (

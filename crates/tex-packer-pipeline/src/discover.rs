@@ -10,7 +10,7 @@ use tex_packer_core::{ChannelSpec, ColorSpace, Extent, PixelBuffer, PixelFormat,
 use walkdir::WalkDir;
 
 use crate::error::{PipelineError, Result};
-use crate::manifest::{ChannelConfig, KeyMode, ProjectManifest, SourceSection};
+use crate::manifest::{ChannelConfig, KeyMode, PageGroupMode, ProjectManifest, SourceSection};
 
 /// One discovered sprite on disk (primary image + optional matched secondary channels).
 #[derive(Debug, Clone)]
@@ -18,6 +18,12 @@ pub struct DiscoveredSprite {
     pub key: String,
     pub primary_path: PathBuf,
     pub channel_paths: Vec<Option<PathBuf>>,
+    pub page_group: Option<u32>,
+    /// Canonical order-independent group label used to derive [`Self::page_group`] and
+    /// invalidate layout caches when grouping semantics change.
+    pub page_group_label: Option<String>,
+    /// Discovery fingerprint of the manifest/base_dir that produced this item.
+    pub discovery_fingerprint: Option<[u8; 32]>,
 }
 
 /// One decoded sprite with `Arc`-shared pixel buffers (zero pixel cloning across GUI repacks).
@@ -28,9 +34,16 @@ pub struct DecodedSprite {
     /// All disk paths read for this sprite across primary + secondary channels (used for overwrite safety).
     pub source_paths: Vec<PathBuf>,
     /// BLAKE3 fingerprint of primary + all paired channel files and their decoded dimensions/formats.
+    ///
+    /// Strictly reflects pixel/file content (independent of co-page grouping) so incremental
+    /// builds preserve UV stability when unrelated directories or groups are added.
     pub content_hash: [u8; 32],
     /// Aligned 1:1 with `DecodedAssetSet::channel_specs`; `channels[0]` is always `Some`.
     pub channels: Vec<Option<Arc<PixelBuffer>>>,
+    /// Optional deterministic co-page affinity group ID.
+    pub page_group: Option<u32>,
+    /// Canonical order-independent co-page group label, if grouped.
+    pub page_group_label: Option<String>,
 }
 
 /// Deterministically sorted, decoded sprite collection ready for zero-copy `Atlas::prepare`.
@@ -38,8 +51,105 @@ pub struct DecodedSprite {
 pub struct DecodedAssetSet {
     pub sprites: Vec<DecodedSprite>,
     pub channel_specs: Vec<ChannelSpec>,
-    /// BLAKE3 hash covering all sprite keys, per-sprite content hashes, and channel specs.
+    /// BLAKE3 hash covering all sprite keys, per-sprite content hashes, co-page labels, and channel specs.
     pub input_fingerprint: [u8; 32],
+    /// Optional BLAKE3 fingerprint of the discovery inputs (`sources`, `channels`, `base_dir`,
+    /// `page_group_mode`, buffer limits) used to validate `BuildRequest::preloaded_assets`.
+    pub discovery_fingerprint: Option<[u8; 32]>,
+}
+
+/// Computes a deterministic BLAKE3 fingerprint over all manifest & base-dir parameters that affect
+/// sprite discovery, secondary channel pairing, co-page group assignment, or pixel decoding.
+pub fn discovery_fingerprint(manifest: &ProjectManifest, base_dir: &Path) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"tex-packer-discovery-v1\0");
+    h.update(normalize_path_key(base_dir).as_bytes());
+    h.update(&[0u8]);
+    h.update(normalize_path_key(&resolve_path(base_dir, &manifest.output.dir)).as_bytes());
+    h.update(&[0u8]);
+    match &manifest.build.cache_dir {
+        Some(dir) => {
+            h.update(&[1u8]);
+            h.update(normalize_path_key(&resolve_path(base_dir, dir)).as_bytes());
+            h.update(&[0u8]);
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.update(&(manifest.atlas.max_buffer_bytes as u64).to_le_bytes());
+
+    h.update(&(manifest.sources.len() as u64).to_le_bytes());
+    for src in &manifest.sources {
+        h.update(normalize_path_key(&resolve_path(base_dir, &src.root)).as_bytes());
+        h.update(&[0u8, u8::from(src.recursive)]);
+        h.update(&(src.include.len() as u64).to_le_bytes());
+        for pat in &src.include {
+            h.update(pat.as_bytes());
+            h.update(&[0u8]);
+        }
+        h.update(&(src.exclude.len() as u64).to_le_bytes());
+        for pat in &src.exclude {
+            h.update(pat.as_bytes());
+            h.update(&[0u8]);
+        }
+        h.update(&[src.key_mode as u8, src.page_group_mode as u8]);
+        match &src.key_prefix {
+            Some(prefix) => {
+                h.update(&[1u8]);
+                h.update(prefix.as_bytes());
+                h.update(&[0u8]);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+    }
+
+    let specs: Vec<ChannelSpec> = if manifest.channels.is_empty() {
+        vec![ChannelSpec::albedo()]
+    } else {
+        manifest
+            .channels
+            .iter()
+            .map(ChannelConfig::to_spec)
+            .collect()
+    };
+    h.update(&(specs.len() as u64).to_le_bytes());
+    for (idx, spec) in specs.iter().enumerate() {
+        h.update(spec.name.as_bytes());
+        h.update(&[0u8, spec.format as u8]);
+        h.update(&spec.default_fill);
+        match manifest.channels.get(idx).and_then(|c| c.suffix.as_deref()) {
+            Some(suf) => {
+                h.update(&[1u8]);
+                h.update(suf.as_bytes());
+                h.update(&[0u8]);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        let sem_tag: u8 = match spec.semantic {
+            tex_packer_core::ChannelSemantic::ColorSrgb => 0,
+            tex_packer_core::ChannelSemantic::TangentNormal { rotation } => 10 + rotation as u8,
+            tex_packer_core::ChannelSemantic::LinearData => 2,
+        };
+        h.update(&[sem_tag]);
+    }
+
+    *h.finalize().as_bytes()
+}
+
+/// Derives an order-independent, non-zero `u32` group ID from a canonical co-page group label.
+fn stable_page_group_id(label: &str) -> u32 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"tex-packer-page-group-v1\0");
+    h.update(label.as_bytes());
+    let digest = h.finalize();
+    let bytes = digest.as_bytes();
+    let raw = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if raw == 0 { 1 } else { raw }
 }
 
 impl DecodedAssetSet {
@@ -49,6 +159,9 @@ impl DecodedAssetSet {
             .iter()
             .map(|sprite| {
                 let mut input = SpriteInput::multi(sprite.key.clone());
+                if let Some(pg) = sprite.page_group {
+                    input = input.page_group(pg);
+                }
                 for (ch_idx, buf_opt) in sprite.channels.iter().enumerate() {
                     if let Some(buf) = buf_opt {
                         input =
@@ -90,9 +203,10 @@ pub fn discover_sprites(
         .as_ref()
         .map(|d| normalize_path_key(&resolve_path(base_dir, d)));
 
+    let disc_fp = discovery_fingerprint(manifest, base_dir);
     let mut by_key: BTreeMap<String, DiscoveredSprite> = BTreeMap::new();
 
-    for source in &manifest.sources {
+    for (src_idx, source) in manifest.sources.iter().enumerate() {
         let root = resolve_path(base_dir, &source.root);
         if !root.exists() {
             return Err(PipelineError::Walk {
@@ -227,12 +341,34 @@ pub fn discover_sprites(
                 }
             }
 
+            let page_group_label = match source.page_group_mode {
+                PageGroupMode::None => None,
+                PageGroupMode::Source => Some(format!("src:{src_idx}")),
+                PageGroupMode::ParentDir => {
+                    let rel = normalize_rel_path(&root, path);
+                    let dir = rel
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent)
+                        .unwrap_or(".");
+                    Some(format!("src:{src_idx}/parent:{dir}"))
+                }
+                PageGroupMode::TopDir => {
+                    let rel = normalize_rel_path(&root, path);
+                    let top = rel.split_once('/').map(|(first, _)| first).unwrap_or(".");
+                    Some(format!("src:{src_idx}/top:{top}"))
+                }
+            };
+            let page_group = page_group_label.as_deref().map(stable_page_group_id);
+
             by_key.insert(
                 key.clone(),
                 DiscoveredSprite {
                     key,
                     primary_path: path.clone(),
                     channel_paths,
+                    page_group,
+                    page_group_label,
+                    discovery_fingerprint: Some(disc_fp),
                 },
             );
         }
@@ -268,7 +404,7 @@ pub fn decode_sprites(
             }
 
             let mut sprite_hasher = blake3::Hasher::new();
-            sprite_hasher.update(b"tex-packer-sprite-v1\0");
+            sprite_hasher.update(b"tex-packer-sprite-v2\0");
             sprite_hasher.update(item.key.as_bytes());
             sprite_hasher.update(&[0u8]);
 
@@ -343,6 +479,8 @@ pub fn decode_sprites(
                 source_paths,
                 content_hash: *sprite_hasher.finalize().as_bytes(),
                 channels: buffers,
+                page_group: item.page_group,
+                page_group_label: item.page_group_label.clone(),
             })
         })
         .collect();
@@ -353,7 +491,7 @@ pub fn decode_sprites(
     }
 
     let mut set_hasher = blake3::Hasher::new();
-    set_hasher.update(b"tex-packer-asset-set-v1\0");
+    set_hasher.update(b"tex-packer-asset-set-v2\0");
     for spec in &channel_specs {
         set_hasher.update(spec.name.as_bytes());
         set_hasher.update(&[0u8, spec.format as u8]);
@@ -363,12 +501,37 @@ pub fn decode_sprites(
         set_hasher.update(s.key.as_bytes());
         set_hasher.update(&[0u8]);
         set_hasher.update(&s.content_hash);
+        match (&s.page_group_label, s.page_group) {
+            (Some(label), Some(pg)) => {
+                set_hasher.update(&[2u8]);
+                set_hasher.update(&pg.to_le_bytes());
+                set_hasher.update(label.as_bytes());
+                set_hasher.update(&[0u8]);
+            }
+            (None, Some(pg)) => {
+                set_hasher.update(&[1u8]);
+                set_hasher.update(&pg.to_le_bytes());
+            }
+            _ => {
+                set_hasher.update(&[0u8]);
+            }
+        }
     }
+
+    let shared_disc_fp = discovered
+        .first()
+        .and_then(|d| d.discovery_fingerprint)
+        .filter(|fp| {
+            discovered
+                .iter()
+                .all(|d| d.discovery_fingerprint == Some(*fp))
+        });
 
     Ok(DecodedAssetSet {
         sprites,
         channel_specs,
         input_fingerprint: *set_hasher.finalize().as_bytes(),
+        discovery_fingerprint: shared_disc_fp,
     })
 }
 

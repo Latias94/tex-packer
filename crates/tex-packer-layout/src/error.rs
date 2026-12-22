@@ -21,11 +21,25 @@ pub enum LayoutError {
         max_width: u32,
         max_height: u32,
     },
+    /// A co-page affinity group cannot fit onto a single page under the largest legal page size.
+    GroupTooLarge {
+        group: u32,
+        item_count: usize,
+        max_width: u32,
+        max_height: u32,
+    },
     /// Packing exceeded the configured `max_pages` budget.
     PageLimitExceeded {
         max_pages: u32,
         placed: usize,
         total: usize,
+    },
+    /// Attempted to shrink a dynamic allocator along either axis during `grow`.
+    InvalidGrow {
+        old_width: u32,
+        old_height: u32,
+        new_width: u32,
+        new_height: u32,
     },
     /// Internal or deserialized layout invariant failed verification.
     InvariantViolation { reason: &'static str },
@@ -53,6 +67,15 @@ impl fmt::Display for LayoutError {
                 f,
                 "item {id} ({width}x{height}) exceeds largest legal page ({max_width}x{max_height})"
             ),
+            Self::GroupTooLarge {
+                group,
+                item_count,
+                max_width,
+                max_height,
+            } => write!(
+                f,
+                "page group {group} ({item_count} items) cannot fit on a single page ({max_width}x{max_height})"
+            ),
             Self::PageLimitExceeded {
                 max_pages,
                 placed,
@@ -60,6 +83,15 @@ impl fmt::Display for LayoutError {
             } => write!(
                 f,
                 "exceeded max_pages={max_pages} (placed {placed}/{total} items)"
+            ),
+            Self::InvalidGrow {
+                old_width,
+                old_height,
+                new_width,
+                new_height,
+            } => write!(
+                f,
+                "cannot grow allocator from {old_width}x{old_height} to smaller {new_width}x{new_height}"
             ),
             Self::InvariantViolation { reason } => {
                 write!(f, "layout invariant violation: {reason}")

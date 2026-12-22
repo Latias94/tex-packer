@@ -10,6 +10,10 @@ pub struct PolygonOptions {
     pub max_vertices: usize,
     /// Alpha threshold above which a pixel is considered opaque.
     pub alpha_threshold: u8,
+    /// Optional outward safety inflation in pixels (e.g. `0.5` to guard bilinear edge filtering),
+    /// clipped cleanly back to `[0..crop.w, 0..crop.h]`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub inflate_px: f32,
 }
 
 impl Default for PolygonOptions {
@@ -17,6 +21,7 @@ impl Default for PolygonOptions {
         Self {
             max_vertices: 8,
             alpha_threshold: 0,
+            inflate_px: 0.0,
         }
     }
 }
@@ -92,32 +97,71 @@ pub fn extract_tight_polygon(
         .into_iter()
         .map(|[x, y]| [x as f64, y as f64])
         .collect();
-    let mut hull = orig_hull.clone();
-
-    // Conservatively simplify down to `<= max_v` vertices by intersecting adjacent edges outward
-    // (minimum added-triangle-area merge) while strictly verifying every original opaque hull vertex
-    // stays enclosed and within `[0, crop.w] x [0, crop.h]`.
+    let mut enclose_hull = orig_hull.clone();
     let bounds = [crop.w as f64, crop.h as f64];
-    while hull.len() > max_v {
-        if !reduce_one_edge_conservatively(&mut hull, &orig_hull, bounds) {
-            // If no conservative in-bounds merge exists and caller accepts at least a quad (`max_v >= 4`),
-            // fall back cleanly to the exact conservative bounding box.
-            if max_v >= 4 {
-                return Some(rect_polygon(crop.w as f32, crop.h as f32));
-            }
-            break;
+
+    // Optional outward safety inflation (e.g. +0.5px for bilinear filtering) clipped to crop bounds.
+    if opts.inflate_px.is_finite() && opts.inflate_px > 0.0 {
+        let inflated = inflate_convex_polygon(&enclose_hull, opts.inflate_px as f64);
+        let clipped = clip_convex_to_rect(&inflated, bounds);
+        if clipped.len() >= 3 {
+            enclose_hull = clipped;
         }
     }
 
+    let mut hull = enclose_hull.clone();
+
+    // Conservatively simplify down to `<= max_v` vertices by intersecting adjacent edges outward
+    // (minimum added-triangle-area merge) while strictly verifying every original/inflated hull
+    // vertex stays enclosed and within `[0, crop.w] x [0, crop.h]`.
+    // When an edge merge intersects slightly outside crop bounds, clip against the crop rectangle
+    // instead of abandoning the entire contour for a full rectangle.
+    let mut step_budget = hull.len().saturating_mul(2).max(16);
+    while hull.len() > max_v && step_budget > 0 {
+        step_budget -= 1;
+        if reduce_one_edge_conservatively(&mut hull, &enclose_hull, bounds) {
+            continue;
+        }
+        if reduce_one_edge_clipped(&mut hull, &enclose_hull, bounds) {
+            continue;
+        }
+        if max_v >= 4 {
+            return Some(rect_polygon(crop.w as f32, crop.h as f32));
+        }
+        break;
+    }
+
+    if hull.len() > max_v && max_v >= 4 {
+        return Some(rect_polygon(crop.w as f32, crop.h as f32));
+    }
+
+    // Finalize at f32 precision: eliminate any vertices that collapsed together under f64->f32
+    // rounding, re-verify convexity and full containment of the original opaque hull, and fall
+    // back cleanly to the exact crop rectangle if rounding made the contour degenerate.
+    let f32_verts = clean_convex_vertices_f32(
+        hull.into_iter()
+            .map(|[x, y]| [x as f32, y as f32])
+            .collect(),
+    );
+    let f32_as_f64: Vec<[f64; 2]> = f32_verts
+        .iter()
+        .map(|&[x, y]| [x as f64, y as f64])
+        .collect();
     let bbox_area = (crop.w as f64 * crop.h as f64).max(1.0);
-    let area = polygon_area_f64(&hull).clamp(0.0, bbox_area);
+    let area = polygon_area_f64(&f32_as_f64).clamp(0.0, bbox_area);
+
+    if f32_verts.len() < 3
+        || area <= 1e-4
+        || !is_strictly_ccw_convex(&f32_as_f64)
+        || !convex_encloses(&f32_as_f64, &orig_hull)
+    {
+        return Some(rect_polygon(crop.w as f32, crop.h as f32));
+    }
+
     let savings = ((bbox_area - area) / bbox_area).clamp(0.0, 1.0) as f32;
 
     Some(SpritePolygon {
-        vertices: hull
-            .into_iter()
-            .map(|[x, y]| [x as f32, y as f32])
-            .collect(),
+        vertices: f32_verts,
         area: area as f32,
         area_savings: savings,
     })
@@ -235,6 +279,309 @@ fn all_points_on_left(pts: &[[f64; 2]], a: [f64; 2], b: [f64; 2]) -> bool {
     let aby = b[1] - a[1];
     pts.iter()
         .all(|&p| abx * (p[1] - a[1]) - aby * (p[0] - a[0]) >= -1e-4)
+}
+
+/// Checks that every vertex of `inner` lies on or inside the convex CCW polygon `outer`.
+fn convex_encloses(outer: &[[f64; 2]], inner: &[[f64; 2]]) -> bool {
+    if outer.len() < 3 {
+        return false;
+    }
+    for i in 0..outer.len() {
+        let a = outer[i];
+        let b = outer[(i + 1) % outer.len()];
+        if !all_points_on_left(inner, a, b) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parallel outward half-plane inflation of a CCW convex polygon by `inflate_px`.
+fn inflate_convex_polygon(hull: &[[f64; 2]], inflate_px: f64) -> Vec<[f64; 2]> {
+    let n = hull.len();
+    if n < 3 || inflate_px <= 0.0 {
+        return hull.to_vec();
+    }
+    // Precompute shifted edge lines: `(point_on_line, unit_dir, outward_normal)`.
+    let mut lines: Vec<([f64; 2], [f64; 2], [f64; 2])> = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let dir = [dx / len, dy / len];
+        let norm = [dy / len, -dx / len]; // right-hand outward normal for CCW
+        let pt = [a[0] + norm[0] * inflate_px, a[1] + norm[1] * inflate_px];
+        lines.push((pt, dir, norm));
+    }
+    let m = lines.len();
+    if m < 3 {
+        return hull.to_vec();
+    }
+    let max_miter_sq = (inflate_px * 4.0) * (inflate_px * 4.0);
+    let mut out = Vec::with_capacity(m);
+    for i in 0..m {
+        let (p1, d1, n1) = lines[(i + m - 1) % m];
+        let (p2, d2, n2) = lines[i];
+        let denom = d1[0] * d2[1] - d1[1] * d2[0];
+        let v = hull[i.min(n - 1)];
+        if denom.abs() > 1e-6 {
+            let diff = [p2[0] - p1[0], p2[1] - p1[1]];
+            let t = (diff[0] * d2[1] - diff[1] * d2[0]) / denom;
+            let cand = [p1[0] + t * d1[0], p1[1] + t * d1[1]];
+            let dist_sq = (cand[0] - v[0]).powi(2) + (cand[1] - v[1]).powi(2);
+            if dist_sq <= max_miter_sq {
+                out.push(cand);
+                continue;
+            }
+        }
+        // Fallback bevel for near-parallel or ultra-acute corners (prevents miter spikes).
+        out.push([v[0] + n1[0] * inflate_px, v[1] + n1[1] * inflate_px]);
+        out.push([v[0] + n2[0] * inflate_px, v[1] + n2[1] * inflate_px]);
+    }
+    clean_convex_vertices(out)
+}
+
+/// Sutherland–Hodgman convex clipping against `[0, bounds[0]] × [0, bounds[1]]`.
+fn clip_convex_to_rect(poly: &[[f64; 2]], bounds: [f64; 2]) -> Vec<[f64; 2]> {
+    let mut pts = poly.to_vec();
+    // 4 half-planes in order: x >= 0, x <= w, y >= 0, y <= h.
+    pts = clip_half_plane(&pts, |p| p[0] >= 0.0, |a, b| intersect_x(a, b, 0.0));
+    pts = clip_half_plane(
+        &pts,
+        |p| p[0] <= bounds[0],
+        |a, b| intersect_x(a, b, bounds[0]),
+    );
+    pts = clip_half_plane(&pts, |p| p[1] >= 0.0, |a, b| intersect_y(a, b, 0.0));
+    pts = clip_half_plane(
+        &pts,
+        |p| p[1] <= bounds[1],
+        |a, b| intersect_y(a, b, bounds[1]),
+    );
+    for p in &mut pts {
+        p[0] = p[0].clamp(0.0, bounds[0]);
+        p[1] = p[1].clamp(0.0, bounds[1]);
+    }
+    clean_convex_vertices(pts)
+}
+
+fn clip_half_plane(
+    pts: &[[f64; 2]],
+    inside: impl Fn([f64; 2]) -> bool,
+    intersect: impl Fn([f64; 2], [f64; 2]) -> [f64; 2],
+) -> Vec<[f64; 2]> {
+    if pts.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(pts.len() + 1);
+    let mut prev = *pts.last().expect("non-empty");
+    let mut prev_in = inside(prev);
+    for &cur in pts {
+        let cur_in = inside(cur);
+        if cur_in {
+            if !prev_in {
+                out.push(intersect(prev, cur));
+            }
+            out.push(cur);
+        } else if prev_in {
+            out.push(intersect(prev, cur));
+        }
+        prev = cur;
+        prev_in = cur_in;
+    }
+    out
+}
+
+#[inline]
+fn intersect_x(a: [f64; 2], b: [f64; 2], x: f64) -> [f64; 2] {
+    let dx = b[0] - a[0];
+    if dx.abs() < 1e-12 {
+        [x, a[1]]
+    } else {
+        let t = ((x - a[0]) / dx).clamp(0.0, 1.0);
+        [x, a[1] + t * (b[1] - a[1])]
+    }
+}
+
+#[inline]
+fn intersect_y(a: [f64; 2], b: [f64; 2], y: f64) -> [f64; 2] {
+    let dy = b[1] - a[1];
+    if dy.abs() < 1e-12 {
+        [a[0], y]
+    } else {
+        let t = ((y - a[1]) / dy).clamp(0.0, 1.0);
+        [a[0] + t * (b[0] - a[0]), y]
+    }
+}
+
+/// Removes near-duplicate and collinear vertices from a CCW convex polygon.
+fn clean_convex_vertices(pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    let mut dedup: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if let Some(&last) = dedup.last()
+            && (p[0] - last[0]).abs() < 1e-6
+            && (p[1] - last[1]).abs() < 1e-6
+        {
+            continue;
+        }
+        dedup.push(p);
+    }
+    if dedup.len() >= 2 {
+        let first = dedup[0];
+        if let Some(&last) = dedup.last()
+            && (first[0] - last[0]).abs() < 1e-6
+            && (first[1] - last[1]).abs() < 1e-6
+        {
+            dedup.pop();
+        }
+    }
+    let mut changed = true;
+    while changed && dedup.len() > 3 {
+        changed = false;
+        let n = dedup.len();
+        for i in 0..n {
+            let prev = dedup[(i + n - 1) % n];
+            let cur = dedup[i];
+            let next = dedup[(i + 1) % n];
+            let cross =
+                (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0]);
+            if cross.abs() < 1e-6 {
+                dedup.remove(i);
+                changed = true;
+                break;
+            }
+        }
+    }
+    dedup
+}
+
+/// Removes exact/near-duplicate and collinear vertices at final `f32` precision so downstream
+/// GPU mesh triangulation never sees zero-length edges or degenerate triangles.
+fn clean_convex_vertices_f32(pts: Vec<[f32; 2]>) -> Vec<[f32; 2]> {
+    let mut dedup: Vec<[f32; 2]> = Vec::with_capacity(pts.len());
+    for p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        if let Some(&last) = dedup.last()
+            && (p[0] - last[0]).abs() <= 1e-5
+            && (p[1] - last[1]).abs() <= 1e-5
+        {
+            continue;
+        }
+        dedup.push(p);
+    }
+    if dedup.len() >= 2 {
+        let first = dedup[0];
+        if let Some(&last) = dedup.last()
+            && (first[0] - last[0]).abs() <= 1e-5
+            && (first[1] - last[1]).abs() <= 1e-5
+        {
+            dedup.pop();
+        }
+    }
+    let mut changed = true;
+    while changed && dedup.len() > 3 {
+        changed = false;
+        let n = dedup.len();
+        for i in 0..n {
+            let prev = dedup[(i + n - 1) % n];
+            let cur = dedup[i];
+            let next = dedup[(i + 1) % n];
+            let cross = (cur[0] as f64 - prev[0] as f64) * (next[1] as f64 - cur[1] as f64)
+                - (cur[1] as f64 - prev[1] as f64) * (next[0] as f64 - cur[0] as f64);
+            if cross.abs() <= 1e-5 {
+                dedup.remove(i);
+                changed = true;
+                break;
+            }
+        }
+    }
+    dedup
+}
+
+fn is_strictly_ccw_convex(pts: &[[f64; 2]]) -> bool {
+    let n = pts.len();
+    if n < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let prev = pts[(i + n - 1) % n];
+        let cur = pts[i];
+        let next = pts[(i + 1) % n];
+        let cross =
+            (cur[0] - prev[0]) * (next[1] - cur[1]) - (cur[1] - prev[1]) * (next[0] - cur[0]);
+        if cross <= 1e-7 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fallback conservative edge merge that allows an out-of-bounds outward intersection and clips
+/// the resulting convex hull back into `[0, bounds[0]] × [0, bounds[1]]`, accepting only merges
+/// that strictly reduce vertex count while enclosing every vertex of `enclose_hull`.
+fn reduce_one_edge_clipped(
+    hull: &mut Vec<[f64; 2]>,
+    enclose_hull: &[[f64; 2]],
+    bounds: [f64; 2],
+) -> bool {
+    let n = hull.len();
+    if n <= 4 {
+        return false;
+    }
+    let cur_area = polygon_area_f64(hull);
+    let mut best: Option<(f64, Vec<[f64; 2]>)> = None;
+
+    for i in 0..n {
+        let prev = hull[(i + n - 1) % n];
+        let a = hull[i];
+        let b = hull[(i + 1) % n];
+        let next = hull[(i + 2) % n];
+
+        let d1 = [a[0] - prev[0], a[1] - prev[1]];
+        let d2 = [b[0] - next[0], b[1] - next[1]];
+        let denom = d1[0] * d2[1] - d1[1] * d2[0];
+        if denom.abs() < 1e-9 {
+            continue;
+        }
+        let diff = [b[0] - a[0], b[1] - a[1]];
+        let t = (diff[0] * d2[1] - diff[1] * d2[0]) / denom;
+        let u = (diff[0] * d1[1] - diff[1] * d1[0]) / denom;
+        if t < -1e-6 || u < -1e-6 {
+            continue;
+        }
+        let p = [a[0] + t * d1[0], a[1] + t * d1[1]];
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        let mut trial = hull.clone();
+        let j = (i + 1) % n;
+        trial[i] = p;
+        trial.remove(j);
+        let clipped = clip_convex_to_rect(&trial, bounds);
+        if clipped.len() >= n || clipped.len() < 3 {
+            continue;
+        }
+        if !convex_encloses(&clipped, enclose_hull) {
+            continue;
+        }
+        let added_area = (polygon_area_f64(&clipped) - cur_area).max(0.0);
+        if best.as_ref().is_none_or(|(ba, _)| added_area < *ba) {
+            best = Some((added_area, clipped));
+        }
+    }
+
+    if let Some((_, next_hull)) = best {
+        *hull = next_hull;
+        true
+    } else {
+        false
+    }
 }
 
 fn polygon_area_f64(pts: &[[f64; 2]]) -> f64 {

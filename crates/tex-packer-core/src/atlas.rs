@@ -163,6 +163,33 @@ impl SpriteInfo {
     }
 }
 
+/// Texture V-axis origin convention for normalized UV helper methods.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum UvOrigin {
+    /// `v = 0.0` at the top of the image (`wgpu`, Vulkan, DirectX, Metal).
+    #[default]
+    TopLeft,
+    /// `v = 0.0` at the bottom of the image (OpenGL).
+    BottomLeft,
+}
+
+/// One vertex of a ready-to-render tight sprite polygon mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteMeshVertex {
+    /// Pivot-relative 2D position in original source pixels (Y-down image space).
+    pub pos_px: [f32; 2],
+    /// Normalized atlas texture coordinates `[u, v]`.
+    pub uv: [f32; 2],
+}
+
+/// Ready-to-render triangle-fan mesh generated from a sprite's tight convex polygon (or quad fallback).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpritePolygonMesh {
+    pub vertices: Vec<SpriteMeshVertex>,
+    pub indices: Vec<u16>,
+}
+
 /// Zero-cost resolved view joining a logical [`SpriteInfo`] with its physical [`Region`] and [`PageInfo`].
 #[derive(Debug, Clone, Copy)]
 pub struct SpriteView<'a> {
@@ -228,22 +255,182 @@ impl<'a> SpriteView<'a> {
         self.sprite.polygon.as_ref()
     }
 
-    /// Returns normalized GPU UV bounds `[u0, v0, u1, v1]` in `[0.0, 1.0]`.
+    /// Maps a continuous coordinate `(lx, ly)` in cropped unrotated sprite pixel space
+    /// `[0..crop.w, 0..crop.h]` to normalized atlas UV `[u, v]`, automatically accounting for
+    /// [`Orientation::Rotated90Cw`] and [`UvOrigin`].
     #[inline]
-    pub fn uv_rect(&self) -> [f32; 4] {
+    pub fn local_px_to_uv(&self, lx: f32, ly: f32, origin: UvOrigin) -> [f32; 2] {
         let pw = self.page.size.width() as f32;
         let ph = self.page.size.height() as f32;
         let c = self.region.content;
+        let (ax, ay) = match self.region.orientation {
+            Orientation::Upright => (c.x as f32 + lx, c.y as f32 + ly),
+            Orientation::Rotated90Cw => {
+                // `dst(xx, yy) = src(yy, sh - 1 - xx)` => continuous `(lx, ly) -> (sh - ly, lx)`.
+                let sh = self.sprite.source.crop.h as f32;
+                (c.x as f32 + (sh - ly), c.y as f32 + lx)
+            }
+        };
+        let u = ax / pw;
+        let v = match origin {
+            UvOrigin::TopLeft => ay / ph,
+            UvOrigin::BottomLeft => 1.0 - ay / ph,
+        };
+        [u, v]
+    }
+
+    /// Returns normalized GPU UV bounds `[u0, v0, u1, v1]` in `[0.0, 1.0]` using [`UvOrigin::TopLeft`].
+    #[inline]
+    pub fn uv_rect(&self) -> [f32; 4] {
+        self.uv_rect_with_origin(UvOrigin::TopLeft)
+    }
+
+    /// Returns normalized GPU UV bounds `[u0, v0, u1, v1]` with explicit [`UvOrigin`].
+    ///
+    /// Note that for [`UvOrigin::BottomLeft`], `v0` corresponds to the bottom edge of the
+    /// placed atlas rectangle and `v1` to the top edge (`v0 <= v1`).
+    #[inline]
+    pub fn uv_rect_with_origin(&self, origin: UvOrigin) -> [f32; 4] {
+        let pw = self.page.size.width() as f32;
+        let ph = self.page.size.height() as f32;
+        let c = self.region.content;
+        let u0 = c.x as f32 / pw;
+        let u1 = (c.x + c.w) as f32 / pw;
+        match origin {
+            UvOrigin::TopLeft => [u0, c.y as f32 / ph, u1, (c.y + c.h) as f32 / ph],
+            UvOrigin::BottomLeft => [u0, 1.0 - (c.y + c.h) as f32 / ph, u1, 1.0 - c.y as f32 / ph],
+        }
+    }
+
+    /// Returns the 4 corner UVs `[TopLeft, TopRight, BottomRight, BottomLeft]` in logical
+    /// upright sprite order, automatically permuting corners for [`Orientation::Rotated90Cw`].
+    #[inline]
+    pub fn uv_quad(&self, origin: UvOrigin) -> [[f32; 2]; 4] {
+        self.uv_quad_with_inset(origin, 0.0)
+    }
+
+    /// Like [`Self::uv_quad`], but contracts the UV quad inward by `inset_px` logical pixels
+    /// on all four sides (clamped safely below half the shortest crop side) to prevent
+    /// edge sampling bleed when no extrusion gutter is used.
+    #[inline]
+    pub fn uv_quad_with_inset(&self, origin: UvOrigin, inset_px: f32) -> [[f32; 2]; 4] {
+        let cw = self.sprite.source.crop.w as f32;
+        let ch = self.sprite.source.crop.h as f32;
+        let max_inset = (cw.min(ch) * 0.5 - 1e-4).max(0.0);
+        let inset = if inset_px.is_finite() {
+            inset_px.clamp(0.0, max_inset)
+        } else {
+            0.0
+        };
+        let x0 = inset;
+        let y0 = inset;
+        let x1 = cw - inset;
+        let y1 = ch - inset;
         [
-            c.x as f32 / pw,
-            c.y as f32 / ph,
-            (c.x + c.w) as f32 / pw,
-            (c.y + c.h) as f32 / ph,
+            self.local_px_to_uv(x0, y0, origin),
+            self.local_px_to_uv(x1, y0, origin),
+            self.local_px_to_uv(x1, y1, origin),
+            self.local_px_to_uv(x0, y1, origin),
         ]
+    }
+
+    /// Converts the sprite's normalized source pivot (or `fallback`, e.g. `[0.5, 0.5]`) into
+    /// normalized coordinates relative to the trimmed `crop` rectangle.
+    ///
+    /// Values may lie outside `[0.0, 1.0]` when the original pivot falls inside trimmed
+    /// transparent margins—preserving exact animation anchor stability.
+    #[inline]
+    pub fn trimmed_pivot(&self, fallback: [f32; 2]) -> [f32; 2] {
+        let p = self.sprite.pivot.unwrap_or(fallback);
+        let orig_w = self.sprite.source.original.width() as f32;
+        let orig_h = self.sprite.source.original.height() as f32;
+        let crop = self.sprite.source.crop;
+        [
+            (p[0] * orig_w - crop.x as f32) / crop.w as f32,
+            (p[1] * orig_h - crop.y as f32) / crop.h as f32,
+        ]
+    }
+
+    /// Returns the trimmed sprite bounding box `[min_x, min_y, max_x, max_y]` in source pixels
+    /// relative to the sprite's pivot (Y-down image space), ready to build `Sprite3d` / 2D quads.
+    #[inline]
+    pub fn trimmed_bounds_px(&self, fallback_pivot: [f32; 2]) -> [f32; 4] {
+        let p = self.sprite.pivot.unwrap_or(fallback_pivot);
+        let px = p[0] * self.sprite.source.original.width() as f32;
+        let py = p[1] * self.sprite.source.original.height() as f32;
+        let crop = self.sprite.source.crop;
+        let min_x = crop.x as f32 - px;
+        let min_y = crop.y as f32 - py;
+        [min_x, min_y, min_x + crop.w as f32, min_y + crop.h as f32]
+    }
+
+    /// Adjusts source-space 9-slice insets `[left, top, right, bottom]` into trimmed `crop`
+    /// pixel coordinates, saturating at `0` and clamping so opposite edges never cross.
+    #[inline]
+    pub fn trimmed_nine_slice(&self) -> Option<[u32; 4]> {
+        let [l, t, r, b] = self.sprite.nine_slice?;
+        let orig_w = self.sprite.source.original.width();
+        let orig_h = self.sprite.source.original.height();
+        let crop = self.sprite.source.crop;
+        let trim_l = crop.x;
+        let trim_t = crop.y;
+        let trim_r = orig_w.saturating_sub(crop.x.saturating_add(crop.w));
+        let trim_b = orig_h.saturating_sub(crop.y.saturating_add(crop.h));
+
+        let nl = l.saturating_sub(trim_l).min(crop.w);
+        let nr = r.saturating_sub(trim_r).min(crop.w.saturating_sub(nl));
+        let nt = t.saturating_sub(trim_t).min(crop.h);
+        let nb = b.saturating_sub(trim_b).min(crop.h.saturating_sub(nt));
+        Some([nl, nt, nr, nb])
+    }
+
+    /// Builds a ready-to-render triangle-fan mesh (`(pos_px, uv)` + `u16` indices) from the
+    /// sprite's extracted [`SpritePolygon`], or from the exact trimmed quad when no polygon was
+    /// extracted. Positions are in pivot-relative source pixels (Y-down), and UVs automatically
+    /// handle [`Orientation::Rotated90Cw`] and [`UvOrigin`].
+    pub fn polygon_mesh(&self, origin: UvOrigin, fallback_pivot: [f32; 2]) -> SpritePolygonMesh {
+        let p = self.sprite.pivot.unwrap_or(fallback_pivot);
+        let px = p[0] * self.sprite.source.original.width() as f32;
+        let py = p[1] * self.sprite.source.original.height() as f32;
+        let crop = self.sprite.source.crop;
+
+        let local_pts: Vec<[f32; 2]> = match &self.sprite.polygon {
+            Some(poly) if poly.vertices.len() >= 3 && poly.vertices.len() <= u16::MAX as usize => {
+                poly.vertices.clone()
+            }
+            _ => {
+                let cw = crop.w as f32;
+                let ch = crop.h as f32;
+                vec![[0.0, 0.0], [cw, 0.0], [cw, ch], [0.0, ch]]
+            }
+        };
+
+        let n = local_pts.len();
+        let mut vertices = Vec::with_capacity(n);
+        for [lx, ly] in local_pts {
+            vertices.push(SpriteMeshVertex {
+                pos_px: [crop.x as f32 + lx - px, crop.y as f32 + ly - py],
+                uv: self.local_px_to_uv(lx, ly, origin),
+            });
+        }
+
+        let mut indices = Vec::with_capacity(n.saturating_sub(2) * 3);
+        for i in 1..n.saturating_sub(1) {
+            indices.push(0);
+            indices.push(i as u16);
+            indices.push((i + 1) as u16);
+        }
+
+        SpritePolygonMesh { vertices, indices }
     }
 }
 
-/// Descriptive run metadata preserved in native v3 atlas documents.
+#[cfg(feature = "serde")]
+fn default_meta_true() -> bool {
+    true
+}
+
+/// Descriptive run metadata preserved in native v4 atlas documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
     feature = "serde",
@@ -256,6 +443,10 @@ pub struct AtlasMeta {
     pub spacing: [u32; 4], // [border, gap, extrude, align]
     pub mip_levels: u32,
     pub alpha_bleed: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bleed_threshold: u8,
+    #[cfg_attr(feature = "serde", serde(default = "default_meta_true"))]
+    pub mask_secondary_channels: bool,
     pub premultiplied_alpha: bool,
 }
 
@@ -267,6 +458,8 @@ impl Default for AtlasMeta {
             spacing: [0, 2, 0, 1],
             mip_levels: 1,
             alpha_bleed: false,
+            bleed_threshold: 0,
+            mask_secondary_channels: true,
             premultiplied_alpha: false,
         }
     }

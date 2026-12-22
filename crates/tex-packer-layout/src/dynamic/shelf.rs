@@ -2,6 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::{AllocToken, DynamicAlloc, DynamicStats, TicketSource};
+use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +76,40 @@ impl BucketedShelfAllocator {
     #[inline]
     pub const fn size(&self) -> Extent {
         self.size
+    }
+
+    /// Expands the shelf allocator in-place to `new_size` while keeping every existing
+    /// [`AllocToken`] and allocated [`Rect`] strictly valid at its original coordinates.
+    pub fn grow(&mut self, new_size: Extent) -> Result<()> {
+        let old_w = self.size.width();
+        let old_h = self.size.height();
+        let new_w = new_size.width();
+        let new_h = new_size.height();
+        if new_w < old_w || new_h < old_h {
+            return Err(LayoutError::InvalidGrow {
+                old_width: old_w,
+                old_height: old_h,
+                new_width: new_w,
+                new_height: new_h,
+            });
+        }
+        if new_w == old_w && new_h == old_h {
+            return Ok(());
+        }
+        if let Some(dw) = new_w.checked_sub(old_w)
+            && dw > 0
+        {
+            for shelf in self.shelves.iter_mut().flatten() {
+                insert_and_coalesce_span(&mut shelf.free_spans, old_w, dw);
+            }
+        }
+        if let Some(dh) = new_h.checked_sub(old_h)
+            && dh > 0
+        {
+            insert_and_coalesce_band(&mut self.free_bands, old_h, dh);
+        }
+        self.size = new_size;
+        Ok(())
     }
 
     pub fn clear(&mut self) {

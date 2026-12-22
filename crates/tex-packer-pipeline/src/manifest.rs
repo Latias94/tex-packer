@@ -4,14 +4,14 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use tex_packer_core::{
     AlphaMode, ChannelSemantic, ChannelSpec, DuplicateKeys, EmptySpritePolicy, Extent, GutterMode,
-    Objective, Options, PageConstraint, PageShape, PixelFormat, PolygonOptions, RotationPolicy,
-    SamplingOptions, Search, Spacing, TrimMode,
+    NormalRotation, Objective, Options, PageConstraint, PageShape, PixelFormat, PolygonOptions,
+    RotationPolicy, SamplingOptions, Search, Spacing, TrimMode,
 };
 
 use crate::error::{PipelineError, Result};
 
 /// Declarative `atlas.toml` project manifest (schema version 1).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectManifest {
     #[serde(default = "default_manifest_version")]
@@ -188,11 +188,20 @@ impl ProjectManifest {
         if let Some(extract_polygons) = overrides.extract_polygons {
             self.atlas.extract_polygons = extract_polygons;
         }
+        if let Some(inflate) = overrides.polygon_inflate {
+            self.atlas.polygon_inflate = inflate;
+        }
         if let Some(mip_levels) = overrides.mip_levels {
             self.sampling.mip_levels = mip_levels;
         }
         if let Some(alpha_bleed) = overrides.alpha_bleed {
             self.sampling.alpha_bleed = alpha_bleed;
+        }
+        if let Some(bleed_threshold) = overrides.bleed_threshold {
+            self.sampling.bleed_threshold = Some(bleed_threshold);
+        }
+        if let Some(mask_secondary) = overrides.mask_secondary_channels {
+            self.sampling.mask_secondary_channels = mask_secondary;
         }
         if let Some(premul) = overrides.premultiplied_alpha {
             self.sampling.premultiplied_alpha = premul;
@@ -218,6 +227,11 @@ impl ProjectManifest {
         if let Some(key_mode) = overrides.key_mode {
             for src in &mut self.sources {
                 src.key_mode = key_mode;
+            }
+        }
+        if let Some(pg_mode) = overrides.page_group_mode {
+            for src in &mut self.sources {
+                src.page_group_mode = pg_mode;
             }
         }
         if let Some(recursive) = overrides.recursive {
@@ -277,6 +291,11 @@ impl ProjectManifest {
                 reason: "sampling.block_align must be >= 1 when set".into(),
             });
         }
+        if !self.atlas.polygon_inflate.is_finite() || self.atlas.polygon_inflate < 0.0 {
+            return Err(PipelineError::InvalidManifest {
+                reason: "atlas.polygon_inflate must be a finite non-negative number".into(),
+            });
+        }
         if self.sources.is_empty() {
             return Err(PipelineError::InvalidManifest {
                 reason: "manifest must configure at least one [[sources]] entry".into(),
@@ -303,7 +322,10 @@ impl ProjectManifest {
             }
             if matches!(
                 ch.semantic,
-                ChannelSemanticKind::Normal | ChannelSemanticKind::NormalSwizzle
+                ChannelSemanticKind::Normal
+                    | ChannelSemanticKind::NormalDirectX
+                    | ChannelSemanticKind::NormalOpenGl
+                    | ChannelSemanticKind::NormalPreserve
             ) && ch.format == PixelFormatKind::R8
             {
                 return Err(PipelineError::InvalidManifest {
@@ -431,6 +453,8 @@ impl ProjectManifest {
         let sampling = SamplingOptions {
             mip_levels: self.sampling.mip_levels,
             alpha_bleed: self.sampling.alpha_bleed,
+            bleed_threshold: self.sampling.bleed_threshold,
+            mask_secondary_channels: self.sampling.mask_secondary_channels,
             alpha_mode: if self.sampling.premultiplied_alpha {
                 AlphaMode::Premultiplied
             } else {
@@ -448,6 +472,7 @@ impl ProjectManifest {
             Some(PolygonOptions {
                 alpha_threshold: self.atlas.trim_threshold,
                 max_vertices: self.atlas.polygon_max_vertices.max(3) as usize,
+                inflate_px: self.atlas.polygon_inflate,
             })
         } else {
             None
@@ -481,7 +506,7 @@ impl ProjectManifest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AtlasSection {
     #[serde(default = "default_atlas_name")]
@@ -528,6 +553,8 @@ pub struct AtlasSection {
     pub extract_polygons: bool,
     #[serde(default = "default_polygon_max_vertices")]
     pub polygon_max_vertices: u32,
+    #[serde(default)]
+    pub polygon_inflate: f32,
     #[serde(default = "default_max_buffer_bytes")]
     pub max_buffer_bytes: usize,
 }
@@ -557,6 +584,7 @@ impl Default for AtlasSection {
             max_pages: None,
             extract_polygons: false,
             polygon_max_vertices: default_polygon_max_vertices(),
+            polygon_inflate: 0.0,
             max_buffer_bytes: default_max_buffer_bytes(),
         }
     }
@@ -576,6 +604,9 @@ pub struct SourceSection {
     pub key_prefix: Option<String>,
     #[serde(default = "default_true")]
     pub recursive: bool,
+    /// Optional automatic co-page grouping (e.g. `parent-dir` keeps Flipbook folders on one page).
+    #[serde(default)]
+    pub page_group_mode: PageGroupMode,
 }
 
 impl Default for SourceSection {
@@ -587,6 +618,7 @@ impl Default for SourceSection {
             key_mode: KeyMode::RelativeStem,
             key_prefix: None,
             recursive: true,
+            page_group_mode: PageGroupMode::None,
         }
     }
 }
@@ -608,12 +640,20 @@ pub struct ChannelConfig {
 impl ChannelConfig {
     pub fn to_spec(&self) -> ChannelSpec {
         let semantic = match self.semantic {
-            ChannelSemanticKind::Albedo => ChannelSemantic::ColorSrgb,
+            ChannelSemanticKind::Albedo | ChannelSemanticKind::Emissive => {
+                ChannelSemantic::ColorSrgb
+            }
             ChannelSemanticKind::Normal => ChannelSemantic::TangentNormal {
-                swizzle_on_rotate: false,
+                rotation: NormalRotation::Disallow,
             },
-            ChannelSemanticKind::NormalSwizzle => ChannelSemantic::TangentNormal {
-                swizzle_on_rotate: true,
+            ChannelSemanticKind::NormalDirectX => ChannelSemantic::TangentNormal {
+                rotation: NormalRotation::SwizzleDirectX,
+            },
+            ChannelSemanticKind::NormalOpenGl => ChannelSemantic::TangentNormal {
+                rotation: NormalRotation::SwizzleOpenGl,
+            },
+            ChannelSemanticKind::NormalPreserve => ChannelSemantic::TangentNormal {
+                rotation: NormalRotation::Preserve,
             },
             ChannelSemanticKind::LinearData | ChannelSemanticKind::Mask => {
                 ChannelSemantic::LinearData
@@ -626,10 +666,11 @@ impl ChannelConfig {
             PixelFormatKind::R8 => PixelFormat::R8,
         };
         let default_fill = self.default_fill.unwrap_or(match self.semantic {
-            ChannelSemanticKind::Normal | ChannelSemanticKind::NormalSwizzle => {
-                [128, 128, 255, 255]
-            }
-            ChannelSemanticKind::LinearData => [0, 0, 0, 255],
+            ChannelSemanticKind::Normal
+            | ChannelSemanticKind::NormalDirectX
+            | ChannelSemanticKind::NormalOpenGl
+            | ChannelSemanticKind::NormalPreserve => [128, 128, 255, 255],
+            ChannelSemanticKind::Emissive | ChannelSemanticKind::LinearData => [0, 0, 0, 255],
             ChannelSemanticKind::Albedo | ChannelSemanticKind::Mask => [0, 0, 0, 0],
         });
         ChannelSpec {
@@ -649,6 +690,10 @@ pub struct SamplingSection {
     #[serde(default)]
     pub alpha_bleed: bool,
     #[serde(default)]
+    pub bleed_threshold: Option<u8>,
+    #[serde(default = "default_true")]
+    pub mask_secondary_channels: bool,
+    #[serde(default)]
     pub premultiplied_alpha: bool,
     #[serde(default)]
     pub block_align: Option<u32>,
@@ -661,6 +706,8 @@ impl Default for SamplingSection {
         Self {
             mip_levels: 1,
             alpha_bleed: false,
+            bleed_threshold: None,
+            mask_secondary_channels: true,
             premultiplied_alpha: false,
             block_align: None,
             gutter_mode: GutterModeKind::Clamp,
@@ -757,11 +804,30 @@ pub enum KeyMode {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum PageGroupMode {
+    /// No automatic co-page grouping (default).
+    #[default]
+    None,
+    /// Group all sprites discovered from the same `[[sources]]` entry onto one page.
+    Source,
+    /// Group sprites sharing the same immediate parent folder (ideal for Flipbook animations).
+    ParentDir,
+    /// Group sprites sharing the same top-level subdirectory under `source.root`.
+    TopDir,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum ChannelSemanticKind {
     #[default]
     Albedo,
+    Emissive,
     Normal,
-    NormalSwizzle,
+    #[serde(rename = "normal-directx", alias = "normal-swizzle")]
+    NormalDirectX,
+    #[serde(rename = "normal-opengl")]
+    NormalOpenGl,
+    NormalPreserve,
     LinearData,
     Mask,
 }
@@ -851,8 +917,11 @@ pub struct CliOverrides {
     pub objective: Option<ObjectiveKind>,
     pub max_pages: Option<u32>,
     pub extract_polygons: Option<bool>,
+    pub polygon_inflate: Option<f32>,
     pub mip_levels: Option<u32>,
     pub alpha_bleed: Option<bool>,
+    pub bleed_threshold: Option<u8>,
+    pub mask_secondary_channels: Option<bool>,
     pub premultiplied_alpha: Option<bool>,
     pub block_align: Option<u32>,
     pub texture: Option<TextureFormat>,
@@ -860,6 +929,7 @@ pub struct CliOverrides {
     pub build_mode: Option<BuildMode>,
     pub cache_dir: Option<PathBuf>,
     pub key_mode: Option<KeyMode>,
+    pub page_group_mode: Option<PageGroupMode>,
     pub recursive: Option<bool>,
 }
 

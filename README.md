@@ -208,7 +208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [Migration Guide: v0.3 → v0.4](docs/migrations/v0.4.md)
 - [Release Runbook](docs/releasing.md)
 - [Changelog](CHANGELOG.md)
-- JSON Schemas: [Native v3](schemas/tex-packer-atlas-document-v3.schema.json) · [TexturePacker Hash](schemas/tex-packer-atlas-hash.schema.json) · [TexturePacker Array](schemas/tex-packer-atlas-array.schema.json)
+- JSON Schemas: [Native v4](schemas/tex-packer-atlas-document-v4.schema.json) · [TexturePacker Hash](schemas/tex-packer-atlas-hash.schema.json) · [TexturePacker Array](schemas/tex-packer-atlas-array.schema.json)
 
 ## Verification Gates
 

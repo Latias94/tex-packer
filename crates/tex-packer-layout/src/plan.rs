@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use crate::error::{LayoutError, Result};
 use crate::geometry::{Extent, Orientation, Rect};
-use crate::options::LayoutOptions;
+use crate::options::{LayoutItem, LayoutOptions};
 
 /// One physical placement produced by offline layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -255,6 +255,41 @@ impl LayoutPlan {
             return Err(LayoutError::InvariantViolation {
                 reason: "pages do not cover all placements",
             });
+        }
+        Ok(())
+    }
+
+    /// Runs [`Self::validate`] plus item-level checks verifying every input item is placed
+    /// exactly once and all items sharing a non-`None` `page_group` reside on the same page.
+    pub fn validate_items(&self, items: &[LayoutItem], options: &LayoutOptions) -> Result<()> {
+        self.validate(options)?;
+        if self.placements.len() != items.len() {
+            return Err(LayoutError::InvariantViolation {
+                reason: "placement count does not match input item count",
+            });
+        }
+        let mut item_group: BTreeMap<u32, Option<u32>> = BTreeMap::new();
+        for item in items {
+            item_group.insert(item.id, item.page_group);
+        }
+        let mut group_page: BTreeMap<u32, u32> = BTreeMap::new();
+        for p in &self.placements {
+            let Some(&grp_opt) = item_group.get(&p.item_id) else {
+                return Err(LayoutError::InvariantViolation {
+                    reason: "placement references unknown item id",
+                });
+            };
+            if let Some(grp) = grp_opt {
+                if let Some(&expected_page) = group_page.get(&grp) {
+                    if expected_page != p.page_index {
+                        return Err(LayoutError::InvariantViolation {
+                            reason: "co-page group split across multiple pages",
+                        });
+                    }
+                } else {
+                    group_page.insert(grp, p.page_index);
+                }
+            }
         }
         Ok(())
     }

@@ -10,19 +10,21 @@ use crate::atlas::{
     SourceGeometry, SpriteInfo, TrimMode,
 };
 use crate::channel::{ChannelSemantic, ChannelSpec, SpriteInput};
-use crate::compositing::{BlitParams, blit};
+use crate::compositing::{BlitParams, blit, reconstruct_normal_z_u8};
 use crate::error::{Result, TexPackerError};
 use crate::pixel::{PixelBuffer, PixelFormat, PixelView};
 use crate::polygon::{SpritePolygon, extract_tight_polygon};
 use crate::sampling::{
-    AlphaMode, GutterMode, SamplingOptions, alpha_bleed_rgba, downsample_sprite_mip,
-    premultiply_color, premultiply_rgba,
+    AlphaMode, BleedScratch, GutterMode, SamplingOptions, alpha_bleed_rgba_with_scratch,
+    dilate_masked_channel, downsample_alpha_mask, downsample_sprite_mip_masked, premultiply_color,
+    premultiply_rgba,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct ContentFingerprint {
     w: u32,
     h: u32,
+    page_group: Option<u32>,
     hash: u64,
 }
 
@@ -31,11 +33,12 @@ struct PreparedSprite<'a> {
     /// Views indexed by `options.channels` order (`None` means missing optional channel -> fill with `default_fill`).
     channel_views: Vec<Option<PixelView<'a>>>,
     source: SourceGeometry,
-    /// True when collapsed by `EmptySpritePolicy::TransparentPixel` (renders pure `[0,0,0,0]`).
+    /// True when collapsed by `EmptySpritePolicy::TransparentPixel` (renders pure `[0,0,0,0]` on primary, `default_fill` on secondary).
     force_transparent_pixel: bool,
     pivot: Option<[f32; 2]>,
     nine_slice: Option<[u32; 4]>,
     allow_rotation: bool,
+    page_group: Option<u32>,
     polygon: Option<SpritePolygon>,
     group_index: usize,
 }
@@ -44,6 +47,7 @@ struct ContentGroup {
     canonical_sprite: usize,
     content_size: Extent,
     allow_rotation: bool,
+    page_group: Option<u32>,
 }
 
 /// Analyzed, deduplicated, zero-copy intermediate state produced by [`Atlas::prepare`].
@@ -239,6 +243,7 @@ impl<'a> PreparedAtlas<'a> {
                 pivot: input.pivot,
                 nine_slice: input.nine_slice,
                 allow_rotation,
+                page_group: input.page_group,
                 polygon,
                 group_index: 0,
             });
@@ -277,6 +282,7 @@ impl<'a> PreparedAtlas<'a> {
                         canonical_sprite: sprite_idx,
                         content_size,
                         allow_rotation: prepared[sprite_idx].allow_rotation,
+                        page_group: prepared[sprite_idx].page_group,
                     });
                     prepared[sprite_idx].group_index = g_idx;
                     buckets.entry(fp).or_default().push(g_idx);
@@ -292,6 +298,7 @@ impl<'a> PreparedAtlas<'a> {
                     canonical_sprite: sprite_idx,
                     content_size,
                     allow_rotation: sprite.allow_rotation,
+                    page_group: sprite.page_group,
                 });
                 sprite.group_index = g_idx;
             }
@@ -306,6 +313,18 @@ impl<'a> PreparedAtlas<'a> {
         })
     }
 
+    /// Effective alpha threshold used for alpha bleeding and secondary-channel alpha masking.
+    #[inline]
+    fn effective_bleed_threshold(&self) -> u8 {
+        self.options
+            .sampling
+            .bleed_threshold
+            .unwrap_or(match self.options.trim {
+                TrimMode::Alpha { threshold, .. } => threshold,
+                TrimMode::None => 0,
+            })
+    }
+
     /// Runs deterministic geometric layout over unique deduplicated content groups.
     pub fn layout(&self) -> Result<Atlas> {
         let layout_items: Vec<LayoutItem> = self
@@ -315,6 +334,7 @@ impl<'a> PreparedAtlas<'a> {
             .map(|(g_idx, g)| {
                 LayoutItem::from_extent(g_idx as u32, g.content_size)
                     .with_rotation(g.allow_rotation)
+                    .with_optional_page_group(g.page_group)
             })
             .collect();
 
@@ -375,6 +395,8 @@ impl<'a> PreparedAtlas<'a> {
             spacing: [sp.border, sp.gap, sp.extrude, sp.align],
             mip_levels: self.options.sampling.mip_levels,
             alpha_bleed: self.options.sampling.alpha_bleed,
+            bleed_threshold: self.effective_bleed_threshold(),
+            mask_secondary_channels: self.options.sampling.mask_secondary_channels,
             premultiplied_alpha: self.options.sampling.alpha_mode == AlphaMode::Premultiplied,
         };
 
@@ -538,7 +560,37 @@ impl<'a> PreparedAtlas<'a> {
             }
         }
 
-        let mut unpinned: Vec<usize> = (0..self.groups.len())
+        // Enforce co-page affinity invariants across pinned groups: if members of the same
+        // `page_group` were previously split across multiple pages, unpin the entire group
+        // so it can be placed atomically together.
+        let mut pg_pinned_page: HashMap<u32, Option<usize>> = HashMap::new();
+        for (p_idx, regs) in page_placed.iter().enumerate() {
+            for &(g_idx, _) in regs {
+                if let Some(pg) = self.groups[g_idx].page_group {
+                    pg_pinned_page
+                        .entry(pg)
+                        .and_modify(|slot| {
+                            if *slot != Some(p_idx) {
+                                *slot = None;
+                            }
+                        })
+                        .or_insert(Some(p_idx));
+                }
+            }
+        }
+        for regs in &mut page_placed {
+            regs.retain(|&(g_idx, _)| {
+                if let Some(pg) = self.groups[g_idx].page_group
+                    && pg_pinned_page.get(&pg).copied().flatten().is_none()
+                {
+                    pinned_group[g_idx] = false;
+                    return false;
+                }
+                true
+            });
+        }
+
+        let unpinned: Vec<usize> = (0..self.groups.len())
             .filter(|&g_idx| !pinned_group[g_idx])
             .collect();
 
@@ -547,7 +599,18 @@ impl<'a> PreparedAtlas<'a> {
         }
 
         // Pack newly added or changed groups into free gaps on existing pages first.
-        unpinned.sort_by(|&a, &b| {
+        // Co-page groups whose peers are already pinned on a specific page MUST fit atomically
+        // onto that same page; otherwise the entire co-page group is unpinned and packed fresh.
+        let mut unpinned_by_pg: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut unpinned_free: Vec<usize> = Vec::new();
+        for g_idx in unpinned {
+            if let Some(pg) = self.groups[g_idx].page_group {
+                unpinned_by_pg.entry(pg).or_default().push(g_idx);
+            } else {
+                unpinned_free.push(g_idx);
+            }
+        }
+        unpinned_free.sort_by(|&a, &b| {
             let ea = self.groups[a].content_size;
             let eb = self.groups[b].content_size;
             let aa = ea.width() as u64 * ea.height() as u64;
@@ -555,90 +618,133 @@ impl<'a> PreparedAtlas<'a> {
             ab.cmp(&aa).then_with(|| a.cmp(&b))
         });
 
-        let mut remaining = unpinned;
         let min_margin = origin_offset.saturating_add(sp.border);
-        for (p_idx, prev_page) in previous.pages.iter().enumerate() {
-            if remaining.is_empty() {
-                break;
-            }
-            let usable_w = (prev_page.size.width().saturating_sub(min_margin) / align) * align;
-            let usable_h = (prev_page.size.height().saturating_sub(min_margin) / align) * align;
-            if usable_w == 0 || usable_h == 0 {
-                continue;
-            }
-            let mut free_rects = vec![Rect::new(origin_offset, origin_offset, usable_w, usable_h)];
-            for &(_, reg) in &page_placed[p_idx] {
-                subtract_rect_from_free_list(&mut free_rects, reg.allocation);
-            }
+        let mut page_free_rects: Vec<Vec<Rect>> = previous
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(p_idx, prev_page)| {
+                let usable_w = (prev_page.size.width().saturating_sub(min_margin) / align) * align;
+                let usable_h = (prev_page.size.height().saturating_sub(min_margin) / align) * align;
+                if usable_w == 0 || usable_h == 0 {
+                    return Vec::new();
+                }
+                let mut fr = vec![Rect::new(origin_offset, origin_offset, usable_w, usable_h)];
+                for &(_, reg) in &page_placed[p_idx] {
+                    subtract_rect_from_free_list(&mut fr, reg.allocation);
+                }
+                fr
+            })
+            .collect();
 
-            let mut next_remaining = Vec::new();
-            for g_idx in remaining {
-                let g = &self.groups[g_idx];
-                let can_rot = g.allow_rotation && self.options.rotation == RotationPolicy::Allowed;
-                let mut best: Option<(u32, u32, Rect, Orientation)> = None;
-                for &ori in if can_rot {
-                    &[Orientation::Upright, Orientation::Rotated90Cw][..]
-                } else {
-                    &[Orientation::Upright][..]
-                } {
-                    let oriented = ori.apply(g.content_size);
-                    let Some(aw) = oriented
-                        .width()
-                        .checked_add(alloc_extra)
-                        .and_then(|v| v.checked_next_multiple_of(align))
-                    else {
-                        continue;
-                    };
-                    let Some(ah) = oriented
-                        .height()
-                        .checked_add(alloc_extra)
-                        .and_then(|v| v.checked_next_multiple_of(align))
-                    else {
-                        continue;
-                    };
-                    for &fr in &free_rects {
-                        if aw <= fr.w && ah <= fr.h {
-                            let rem_x = fr.w - aw;
-                            let rem_y = fr.h - ah;
-                            let short = rem_x.min(rem_y);
-                            let long = rem_x.max(rem_y);
-                            let cand = Rect::new(fr.x, fr.y, aw, ah);
-                            let is_better = match best {
-                                None => true,
-                                Some((bs, bl, br, _)) => {
-                                    (short, long, cand.y, cand.x) < (bs, bl, br.y, br.x)
-                                }
-                            };
-                            if is_better {
-                                best = Some((short, long, cand, ori));
-                            }
-                        }
+        let mut remaining: Vec<usize> = Vec::new();
+
+        // Try placing unpinned members of co-page groups atomically onto their target page.
+        let mut pg_keys: Vec<u32> = unpinned_by_pg.keys().copied().collect();
+        pg_keys.sort_unstable();
+        for pg in pg_keys {
+            let mut members = unpinned_by_pg.remove(&pg).unwrap_or_default();
+            members.sort_by(|&a, &b| {
+                let ea = self.groups[a].content_size;
+                let eb = self.groups[b].content_size;
+                (eb.width() as u64 * eb.height() as u64)
+                    .cmp(&(ea.width() as u64 * ea.height() as u64))
+                    .then_with(|| a.cmp(&b))
+            });
+            let target_pages: Vec<usize> = match pg_pinned_page.get(&pg).copied().flatten() {
+                Some(p_idx) => vec![p_idx],
+                None => (0..previous.pages.len()).collect(),
+            };
+            let mut placed_atomically = false;
+            for p_idx in target_pages {
+                let mut trial_free = page_free_rects[p_idx].clone();
+                let mut trial_regs = Vec::with_capacity(members.len());
+                let mut all_ok = true;
+                for &g_idx in &members {
+                    if let Some(reg) = place_group_in_free_rects(
+                        &self.groups[g_idx],
+                        self.options.rotation,
+                        p_idx as u32,
+                        alloc_extra,
+                        align,
+                        content_offset,
+                        &mut trial_free,
+                    ) {
+                        trial_regs.push((g_idx, reg));
+                    } else {
+                        all_ok = false;
+                        break;
                     }
                 }
+                if all_ok {
+                    page_free_rects[p_idx] = trial_free;
+                    page_placed[p_idx].extend(trial_regs);
+                    placed_atomically = true;
+                    break;
+                }
+            }
+            if !placed_atomically {
+                // If some peers were already pinned on an existing page, unpin the whole group
+                // so all members travel together into overflow pages.
+                if let Some(p_idx) = pg_pinned_page.get(&pg).copied().flatten() {
+                    let mut extracted = Vec::new();
+                    page_placed[p_idx].retain(|&(g_idx, _)| {
+                        if self.groups[g_idx].page_group == Some(pg) {
+                            pinned_group[g_idx] = false;
+                            extracted.push(g_idx);
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !extracted.is_empty() {
+                        // Rebuild free rects for `p_idx` after unpinning this group.
+                        let prev_page = &previous.pages[p_idx];
+                        let usable_w =
+                            (prev_page.size.width().saturating_sub(min_margin) / align) * align;
+                        let usable_h =
+                            (prev_page.size.height().saturating_sub(min_margin) / align) * align;
+                        let mut fr = if usable_w > 0 && usable_h > 0 {
+                            vec![Rect::new(origin_offset, origin_offset, usable_w, usable_h)]
+                        } else {
+                            Vec::new()
+                        };
+                        for &(_, reg) in &page_placed[p_idx] {
+                            subtract_rect_from_free_list(&mut fr, reg.allocation);
+                        }
+                        page_free_rects[p_idx] = fr;
+                        remaining.extend(extracted);
+                    }
+                }
+                remaining.extend(members);
+            }
+        }
 
-                if let Some((_, _, alloc, ori)) = best {
-                    let oriented = ori.apply(g.content_size);
-                    let content = Rect::from_extent(
-                        alloc.x + content_offset,
-                        alloc.y + content_offset,
-                        oriented,
-                    );
-                    page_placed[p_idx].push((
-                        g_idx,
-                        Region {
-                            page_index: p_idx as u32,
-                            content,
-                            allocation: alloc,
-                            orientation: ori,
-                        },
-                    ));
-                    subtract_rect_from_free_list(&mut free_rects, alloc);
+        // Gap-fill ungrouped sprites onto existing pages.
+        let mut free_rem = unpinned_free;
+        for (p_idx, free_rects) in page_free_rects.iter_mut().enumerate() {
+            if free_rem.is_empty() || free_rects.is_empty() {
+                continue;
+            }
+            let mut next_remaining = Vec::new();
+            for g_idx in free_rem {
+                if let Some(reg) = place_group_in_free_rects(
+                    &self.groups[g_idx],
+                    self.options.rotation,
+                    p_idx as u32,
+                    alloc_extra,
+                    align,
+                    content_offset,
+                    free_rects,
+                ) {
+                    page_placed[p_idx].push((g_idx, reg));
                 } else {
                     next_remaining.push(g_idx);
                 }
             }
-            remaining = next_remaining;
+            free_rem = next_remaining;
         }
+        remaining.extend(free_rem);
 
         // Preserve interior empty pages so pinned sprites on higher page indices NEVER shift page_index!
         // Only trim trailing consecutive empty pages.
@@ -673,6 +779,7 @@ impl<'a> PreparedAtlas<'a> {
                     let g = &self.groups[g_idx];
                     LayoutItem::from_extent(g_idx as u32, g.content_size)
                         .with_rotation(g.allow_rotation)
+                        .with_optional_page_group(g.page_group)
                 })
                 .collect();
             let layout_opts = LayoutOptions {
@@ -753,6 +860,8 @@ impl<'a> PreparedAtlas<'a> {
             spacing: [sp.border, sp.gap, sp.extrude, sp.align],
             mip_levels: self.options.sampling.mip_levels,
             alpha_bleed: self.options.sampling.alpha_bleed,
+            bleed_threshold: self.effective_bleed_threshold(),
+            mask_secondary_channels: self.options.sampling.mask_secondary_channels,
             premultiplied_alpha: self.options.sampling.alpha_mode == AlphaMode::Premultiplied,
         };
 
@@ -795,6 +904,8 @@ impl<'a> PreparedAtlas<'a> {
         let sampling = self.options.sampling;
         if atlas.meta.mip_levels != sampling.mip_levels
             || atlas.meta.alpha_bleed != sampling.alpha_bleed
+            || atlas.meta.bleed_threshold != self.effective_bleed_threshold()
+            || atlas.meta.mask_secondary_channels != sampling.mask_secondary_channels
             || atlas.meta.premultiplied_alpha != (sampling.alpha_mode == AlphaMode::Premultiplied)
         {
             return Err(TexPackerError::InvalidDocument {
@@ -812,8 +923,9 @@ impl<'a> PreparedAtlas<'a> {
         }
         validate_mip_levels_for_pages(atlas)?;
 
-        // Build validated reverse map `region_index -> canonical_sprite`.
+        // Build validated reverse map `region_index -> canonical_sprite` and verify co-page groups.
         let mut region_to_sprite: Vec<Option<usize>> = vec![None; atlas.regions.len()];
+        let mut group_page: HashMap<u32, u32> = HashMap::new();
         for (s_idx, info) in atlas.sprites.iter().enumerate() {
             let prep = &self.sprites[s_idx];
             if info.key != prep.key || info.source != prep.source {
@@ -830,6 +942,20 @@ impl<'a> PreparedAtlas<'a> {
                 .ok_or_else(|| TexPackerError::InvalidDocument {
                     reason: format!("sprite '{}' region_index out of bounds", info.key),
                 })?;
+            if let Some(pg) = prep.page_group {
+                if let Some(&expected_page) = group_page.get(&pg) {
+                    if expected_page != reg.page_index {
+                        return Err(TexPackerError::InvalidDocument {
+                            reason: format!(
+                                "sprite '{}' violates co-page group {} (expected page {}, found page {})",
+                                info.key, pg, expected_page, reg.page_index
+                            ),
+                        });
+                    }
+                } else {
+                    group_page.insert(pg, reg.page_index);
+                }
+            }
             let expected = reg
                 .orientation
                 .apply(Extent::new(prep.source.crop.w, prep.source.crop.h)?);
@@ -896,12 +1022,16 @@ impl<'a> PreparedAtlas<'a> {
 
         let extrude = self.effective_spacing.extrude;
         let gutter_mode = self.options.sampling.gutter_mode;
-        let swizzle_normal = ch_spec.semantic.swizzles_normal_on_rotate();
+        let normal_rotation = ch_spec.semantic.normal_rotation();
         let has_alpha_4ch = matches!(ch_spec.format, PixelFormat::Rgba8 | PixelFormat::Bgra8);
         let is_color_srgb = ch_spec.semantic == ChannelSemantic::ColorSrgb;
-        // Alpha bleed and premultiplication ONLY apply to sRGB color channels (never LinearData / TangentNormal!).
-        let do_alpha_bleed = self.options.sampling.alpha_bleed && is_color_srgb && has_alpha_4ch;
+        let is_secondary = channel_index > 0;
+        let mask_secondary_enabled = is_secondary && self.options.sampling.mask_secondary_channels;
+        let bleed_threshold = self.effective_bleed_threshold();
+
+        // Premultiplication ONLY applies to primary sRGB color channels with alpha.
         let do_premul = self.options.sampling.alpha_mode == AlphaMode::Premultiplied
+            && !is_secondary
             && is_color_srgb
             && has_alpha_4ch;
 
@@ -920,16 +1050,30 @@ impl<'a> PreparedAtlas<'a> {
             self.options.max_buffer_bytes,
         )?;
 
-        // Reusable 1x1 transparent pixel for `EmptySpritePolicy::TransparentPixel`.
-        let transparent_1x1 = PixelBuffer::new_zeroed(
+        // Reusable 1x1 placeholder for `EmptySpritePolicy::TransparentPixel`:
+        // primary channel gets genuine transparent `[0,0,0,0]`, secondary PBR channels keep
+        // their semantic neutral `effective_bg` (e.g. flat normal `[128,128,255,255]`, ORM default).
+        let empty_placeholder_fill = if is_secondary {
+            effective_bg
+        } else {
+            [0, 0, 0, 0]
+        };
+        let transparent_1x1 = PixelBuffer::new_filled(
             Extent::new(1, 1)?,
-            PixelFormat::Rgba8,
+            ch_spec.format,
             ch_spec.semantic.color_space(),
+            empty_placeholder_fill,
             16,
         )?;
 
-        // Prepare per-region base buffers when per-sprite mip generation is requested.
-        let mut per_region_mips: Vec<(Region, PixelBuffer)> = Vec::new();
+        // Single reusable scratch buffer across all sprites and mip levels on this page.
+        let mut bleed_scratch = BleedScratch::new();
+
+        // Prepare per-region physically-oriented base buffers (plus optional rotated primary
+        // silhouette alpha mask) for mip chains. Keeping `per_region_mips` in physical atlas
+        // orientation guarantees odd-width/odd-height Rotated90Cw sprites downsample on the exact
+        // same 2x2 texel grid as the GPU mip pyramid without ever double-swizzling normals.
+        let mut per_region_mips: Vec<(Region, PixelBuffer, Option<Vec<u8>>)> = Vec::new();
 
         for r_idx in page.region_range() {
             let region = atlas.regions[r_idx];
@@ -938,12 +1082,33 @@ impl<'a> PreparedAtlas<'a> {
             };
             let sprite = &self.sprites[canon_idx];
 
+            // Detect per-sprite source primary alpha so RGBA primary views still mask secondary
+            // channels even when the primary output channel is configured as Rgb8.
+            let sprite_primary_has_alpha =
+                sprite.channel_views[0].is_some_and(|v| v.format().has_alpha());
+            let use_primary_mask = mask_secondary_enabled && sprite_primary_has_alpha;
+            let do_primary_bleed = self.options.sampling.alpha_bleed
+                && !use_primary_mask
+                && is_color_srgb
+                && has_alpha_4ch;
+            let do_secondary_dilate = self.options.sampling.alpha_bleed && use_primary_mask;
+
             // Extract or synthesize cropped sprite surface for this channel.
             let crop = sprite.source.crop;
+            let primary_mask: Option<Vec<u8>> = if use_primary_mask
+                && !sprite.force_transparent_pixel
+                && (do_secondary_dilate || mip_levels > 1)
+                && let Some(p_view) = sprite.channel_views[0]
+            {
+                Some(extract_alpha_mask(p_view, crop, bleed_threshold))
+            } else {
+                None
+            };
+
             let sprite_buf_owned: Option<PixelBuffer> = if sprite.force_transparent_pixel {
                 Some(transparent_1x1.clone())
             } else if let Some(view) = sprite.channel_views[channel_index] {
-                if do_alpha_bleed || do_premul || mip_levels > 1 {
+                if do_primary_bleed || do_secondary_dilate || do_premul || mip_levels > 1 {
                     let mut cropped = PixelBuffer::new_zeroed(
                         Extent::new(crop.w, crop.h)?,
                         ch_spec.format,
@@ -960,11 +1125,25 @@ impl<'a> PreparedAtlas<'a> {
                             orientation: Orientation::Upright,
                             extrude: 0,
                             gutter_mode: GutterMode::Transparent,
-                            swizzle_tangent_normal: false,
+                            // Preserve TangentNormal semantic during upright crop so Rg8->Rgb8/Rgba8
+                            // reconstructs positive-hemisphere +Z before dilation or mip generation.
+                            normal_rotation,
                         },
                     )?;
-                    if do_alpha_bleed {
-                        alpha_bleed_rgba(&mut cropped, 0);
+                    if do_primary_bleed {
+                        alpha_bleed_rgba_with_scratch(
+                            &mut cropped,
+                            bleed_threshold,
+                            &mut bleed_scratch,
+                        );
+                    } else if do_secondary_dilate && let Some(mask) = primary_mask.as_deref() {
+                        dilate_masked_channel(
+                            &mut cropped,
+                            ch_spec.semantic,
+                            mask,
+                            bleed_threshold,
+                            &mut bleed_scratch,
+                        );
                     }
                     if do_premul {
                         premultiply_rgba(&mut cropped);
@@ -986,21 +1165,62 @@ impl<'a> PreparedAtlas<'a> {
             };
 
             if let Some(buf) = sprite_buf_owned {
-                blit(
-                    buf.as_view(),
-                    &mut base,
-                    BlitParams {
-                        src_rect: Rect::from_extent(0, 0, buf.size()),
-                        dst_x: region.content.x,
-                        dst_y: region.content.y,
-                        orientation: region.orientation,
-                        extrude,
-                        gutter_mode,
-                        swizzle_tangent_normal: swizzle_normal,
-                    },
-                )?;
-                if mip_levels > 1 {
-                    per_region_mips.push((region, buf));
+                if mip_levels > 1 && region.orientation == Orientation::Rotated90Cw {
+                    // Rotate into physical atlas orientation ONCE (with normal swizzle applied once),
+                    // then blit upright to mip 0 and downsample subsequent mips in physical grid order!
+                    let phys_size = Extent::new(buf.height(), buf.width())?;
+                    let mut phys_buf = PixelBuffer::new_zeroed(
+                        phys_size,
+                        ch_spec.format,
+                        ch_spec.semantic.color_space(),
+                        self.options.max_buffer_bytes,
+                    )?;
+                    blit(
+                        buf.as_view(),
+                        &mut phys_buf,
+                        BlitParams {
+                            src_rect: Rect::from_extent(0, 0, buf.size()),
+                            dst_x: 0,
+                            dst_y: 0,
+                            orientation: Orientation::Rotated90Cw,
+                            extrude: 0,
+                            gutter_mode: GutterMode::Transparent,
+                            normal_rotation,
+                        },
+                    )?;
+                    let phys_mask =
+                        primary_mask.map(|m| rotate_mask_90cw(&m, buf.width(), buf.height()));
+                    blit(
+                        phys_buf.as_view(),
+                        &mut base,
+                        BlitParams {
+                            src_rect: Rect::from_extent(0, 0, phys_buf.size()),
+                            dst_x: region.content.x,
+                            dst_y: region.content.y,
+                            orientation: Orientation::Upright,
+                            extrude,
+                            gutter_mode,
+                            normal_rotation: None,
+                        },
+                    )?;
+                    per_region_mips.push((region, phys_buf, phys_mask));
+                } else {
+                    blit(
+                        buf.as_view(),
+                        &mut base,
+                        BlitParams {
+                            src_rect: Rect::from_extent(0, 0, buf.size()),
+                            dst_x: region.content.x,
+                            dst_y: region.content.y,
+                            orientation: region.orientation,
+                            extrude,
+                            gutter_mode,
+                            normal_rotation,
+                        },
+                    )?;
+                    if mip_levels > 1 {
+                        per_region_mips.push((region, buf, primary_mask));
+                    }
                 }
             } else if let Some(view) = sprite.channel_views[channel_index] {
                 // Direct zero-copy blit straight from caller's borrowed `PixelView`!
@@ -1014,7 +1234,7 @@ impl<'a> PreparedAtlas<'a> {
                         orientation: region.orientation,
                         extrude,
                         gutter_mode,
-                        swizzle_tangent_normal: swizzle_normal,
+                        normal_rotation,
                     },
                 )?;
             }
@@ -1027,6 +1247,7 @@ impl<'a> PreparedAtlas<'a> {
             let mut cur_w = page.size.width();
             let mut cur_h = page.size.height();
             let mut current_sprites = per_region_mips;
+            let clamp_to_grid = gutter_mode == GutterMode::ClampEdge;
 
             for level in 1..mip_levels {
                 cur_w = (cur_w / 2).max(1);
@@ -1044,8 +1265,11 @@ impl<'a> PreparedAtlas<'a> {
                 let mip_extrude = extrude >> shift;
                 let mut next_sprites = Vec::with_capacity(current_sprites.len());
 
-                for (region, prev_buf) in current_sprites {
-                    let mut down = downsample_sprite_mip(
+                for (region, prev_buf, prev_mask) in current_sprites {
+                    let prev_w = prev_buf.width();
+                    let prev_h = prev_buf.height();
+                    let has_mask = prev_mask.is_some();
+                    let mut down = downsample_sprite_mip_masked(
                         prev_buf.as_view(),
                         ch_spec.semantic,
                         if do_premul {
@@ -1053,18 +1277,38 @@ impl<'a> PreparedAtlas<'a> {
                         } else {
                             AlphaMode::Straight
                         },
+                        prev_mask.as_deref(),
                         self.options.max_buffer_bytes,
-                        gutter_mode == GutterMode::ClampEdge,
+                        clamp_to_grid,
                     )?;
-                    if do_alpha_bleed && !do_premul {
-                        alpha_bleed_rgba(&mut down, 0);
+                    let next_mask = prev_mask.map(|m| {
+                        let (dm, _, _) = downsample_alpha_mask(&m, prev_w, prev_h, clamp_to_grid);
+                        dm
+                    });
+                    if self.options.sampling.alpha_bleed {
+                        if has_mask {
+                            if let Some(mask) = next_mask.as_deref() {
+                                dilate_masked_channel(
+                                    &mut down,
+                                    ch_spec.semantic,
+                                    mask,
+                                    bleed_threshold,
+                                    &mut bleed_scratch,
+                                );
+                            }
+                        } else if !do_premul && is_color_srgb && has_alpha_4ch {
+                            alpha_bleed_rgba_with_scratch(
+                                &mut down,
+                                bleed_threshold,
+                                &mut bleed_scratch,
+                            );
+                        }
                     }
                     let dst_x = (region.content.x >> shift).min(cur_w.saturating_sub(1));
                     let dst_y = (region.content.y >> shift).min(cur_h.saturating_sub(1));
-                    let (rw, rh) = match region.orientation {
-                        Orientation::Upright => (down.width(), down.height()),
-                        Orientation::Rotated90Cw => (down.height(), down.width()),
-                    };
+                    // `down` is already in physical atlas orientation!
+                    let rw = down.width();
+                    let rh = down.height();
                     if dst_x + rw <= cur_w && dst_y + rh <= cur_h {
                         let safe_ext = mip_extrude
                             .min(dst_x)
@@ -1078,14 +1322,14 @@ impl<'a> PreparedAtlas<'a> {
                                 src_rect: Rect::from_extent(0, 0, down.size()),
                                 dst_x,
                                 dst_y,
-                                orientation: region.orientation,
+                                orientation: Orientation::Upright,
                                 extrude: safe_ext,
                                 gutter_mode,
-                                swizzle_tangent_normal: swizzle_normal,
+                                normal_rotation: None,
                             },
                         )?;
                     }
-                    next_sprites.push((region, down));
+                    next_sprites.push((region, down, next_mask));
                 }
 
                 mips.push(mip_canvas);
@@ -1197,9 +1441,14 @@ fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> 
                     }
                 }
                 Some(view) => {
+                    let expand_rg8_normal = channels[ch_idx].semantic.normal_rotation().is_some()
+                        && view.format() == PixelFormat::Rg8;
                     for dy in 0..crop.h {
                         for dx in 0..crop.w {
-                            let px = view.pixel_rgba(crop.x + dx, crop.y + dy);
+                            let mut px = view.pixel_rgba(crop.x + dx, crop.y + dy);
+                            if expand_rg8_normal {
+                                px[2] = reconstruct_normal_z_u8(px[0], px[1]);
+                            }
                             let off = dx as usize * 4;
                             row_rgba[off..off + 4].copy_from_slice(&px);
                         }
@@ -1222,8 +1471,99 @@ fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> 
     ContentFingerprint {
         w: crop.w,
         h: crop.h,
+        page_group: sprite.page_group,
         hash: hasher.digest(),
     }
+}
+
+fn extract_alpha_mask(view: PixelView<'_>, crop: Rect, bleed_threshold: u8) -> Vec<u8> {
+    let mut mask = Vec::with_capacity(crop.w as usize * crop.h as usize);
+    for dy in 0..crop.h {
+        let sy = crop.y + dy;
+        for dx in 0..crop.w {
+            let a = view.pixel_alpha(crop.x + dx, sy);
+            mask.push(if a > bleed_threshold { a } else { 0 });
+        }
+    }
+    mask
+}
+
+/// Rotates a 1-byte-per-pixel mask 90° clockwise using the exact same mapping as
+/// `compositing::blit_rotated_90cw_tiled`: `dst(xx, yy) = src(yy, sh - 1 - xx)`.
+fn rotate_mask_90cw(mask: &[u8], sw: u32, sh: u32) -> Vec<u8> {
+    let rw = sh as usize;
+    let rh = sw as usize;
+    let mut out = vec![0u8; rw * rh];
+    for yy in 0..rh {
+        let ix = yy;
+        let drow = yy * rw;
+        for xx in 0..rw {
+            let iy = sh as usize - 1 - xx;
+            out[drow + xx] = mask[iy * sw as usize + ix];
+        }
+    }
+    out
+}
+
+fn place_group_in_free_rects(
+    g: &ContentGroup,
+    rotation: RotationPolicy,
+    page_index: u32,
+    alloc_extra: u32,
+    align: u32,
+    content_offset: u32,
+    free_rects: &mut Vec<Rect>,
+) -> Option<Region> {
+    let can_rot = g.allow_rotation && rotation == RotationPolicy::Allowed;
+    let mut best: Option<(u32, u32, Rect, Orientation)> = None;
+    for &ori in if can_rot {
+        &[Orientation::Upright, Orientation::Rotated90Cw][..]
+    } else {
+        &[Orientation::Upright][..]
+    } {
+        let oriented = ori.apply(g.content_size);
+        let Some(aw) = oriented
+            .width()
+            .checked_add(alloc_extra)
+            .and_then(|v| v.checked_next_multiple_of(align))
+        else {
+            continue;
+        };
+        let Some(ah) = oriented
+            .height()
+            .checked_add(alloc_extra)
+            .and_then(|v| v.checked_next_multiple_of(align))
+        else {
+            continue;
+        };
+        for &fr in free_rects.iter() {
+            if aw <= fr.w && ah <= fr.h {
+                let rem_x = fr.w - aw;
+                let rem_y = fr.h - ah;
+                let short = rem_x.min(rem_y);
+                let long = rem_x.max(rem_y);
+                let cand = Rect::new(fr.x, fr.y, aw, ah);
+                let is_better = match best {
+                    None => true,
+                    Some((bs, bl, br, _)) => (short, long, cand.y, cand.x) < (bs, bl, br.y, br.x),
+                };
+                if is_better {
+                    best = Some((short, long, cand, ori));
+                }
+            }
+        }
+    }
+
+    let (_, _, alloc, ori) = best?;
+    let oriented = ori.apply(g.content_size);
+    let content = Rect::from_extent(alloc.x + content_offset, alloc.y + content_offset, oriented);
+    subtract_rect_from_free_list(free_rects, alloc);
+    Some(Region {
+        page_index,
+        content,
+        allocation: alloc,
+        orientation: ori,
+    })
 }
 
 fn validate_mip_levels_for_pages(atlas: &Atlas) -> Result<()> {
@@ -1256,7 +1596,11 @@ fn sprites_equal_all_channels(
 ) -> bool {
     let ca = a.source.crop;
     let cb = b.source.crop;
-    if ca.w != cb.w || ca.h != cb.h || a.force_transparent_pixel != b.force_transparent_pixel {
+    if ca.w != cb.w
+        || ca.h != cb.h
+        || a.force_transparent_pixel != b.force_transparent_pixel
+        || a.page_group != b.page_group
+    {
         return false;
     }
     if a.force_transparent_pixel {
@@ -1282,11 +1626,20 @@ fn sprites_equal_all_channels(
                         }
                     }
                 } else {
+                    let is_normal = channels[ch_idx].semantic.normal_rotation().is_some();
+                    let expand_a = is_normal && va.format() == PixelFormat::Rg8;
+                    let expand_b = is_normal && vb.format() == PixelFormat::Rg8;
                     for dy in 0..ca.h {
                         for dx in 0..ca.w {
-                            if va.pixel_rgba(ca.x + dx, ca.y + dy)
-                                != vb.pixel_rgba(cb.x + dx, cb.y + dy)
-                            {
+                            let mut pa = va.pixel_rgba(ca.x + dx, ca.y + dy);
+                            let mut pb = vb.pixel_rgba(cb.x + dx, cb.y + dy);
+                            if expand_a {
+                                pa[2] = reconstruct_normal_z_u8(pa[0], pa[1]);
+                            }
+                            if expand_b {
+                                pb[2] = reconstruct_normal_z_u8(pb[0], pb[1]);
+                            }
+                            if pa != pb {
                                 return false;
                             }
                         }
@@ -1295,15 +1648,17 @@ fn sprites_equal_all_channels(
             }
             (Some(v), None) => {
                 let fill = channels[ch_idx].default_fill;
-                let crop = ca;
-                if !view_matches_fill(*v, crop, fill) {
+                let expand = channels[ch_idx].semantic.normal_rotation().is_some()
+                    && v.format() == PixelFormat::Rg8;
+                if !view_matches_fill(*v, ca, fill, expand) {
                     return false;
                 }
             }
             (None, Some(v)) => {
                 let fill = channels[ch_idx].default_fill;
-                let crop = cb;
-                if !view_matches_fill(*v, crop, fill) {
+                let expand = channels[ch_idx].semantic.normal_rotation().is_some()
+                    && v.format() == PixelFormat::Rg8;
+                if !view_matches_fill(*v, cb, fill, expand) {
                     return false;
                 }
             }
@@ -1312,10 +1667,19 @@ fn sprites_equal_all_channels(
     true
 }
 
-fn view_matches_fill(view: PixelView<'_>, crop: Rect, fill: [u8; 4]) -> bool {
+fn view_matches_fill(
+    view: PixelView<'_>,
+    crop: Rect,
+    fill: [u8; 4],
+    expand_rg8_normal: bool,
+) -> bool {
     for dy in 0..crop.h {
         for dx in 0..crop.w {
-            if view.pixel_rgba(crop.x + dx, crop.y + dy) != fill {
+            let mut px = view.pixel_rgba(crop.x + dx, crop.y + dy);
+            if expand_rg8_normal {
+                px[2] = reconstruct_normal_z_u8(px[0], px[1]);
+            }
+            if px != fill {
                 return false;
             }
         }

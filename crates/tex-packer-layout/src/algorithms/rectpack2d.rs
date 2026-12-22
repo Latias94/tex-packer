@@ -10,6 +10,7 @@ use crate::geometry::Rect;
 /// longer leftover axis, and pushes the larger remainder before the smaller one so
 /// the tail of the vector naturally holds the tightest spaces. Zero global pruning
 /// or merging is needed, making this extremely cache-friendly and fast.
+#[derive(Clone)]
 pub(crate) struct RectPack2D {
     spaces: Vec<Rect>,
     remaining_area: u64,

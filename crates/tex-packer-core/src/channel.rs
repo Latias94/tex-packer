@@ -1,9 +1,31 @@
 use crate::pixel::{ColorSpace, PixelFormat, PixelView};
 
+/// How 90° clockwise atlas rotation handles tangent-space normal maps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum NormalRotation {
+    /// Safest default: forbid rotating sprites that contain this normal channel.
+    #[default]
+    Disallow,
+    /// Rotate 90° CW and swizzle `(nx, ny) -> (-ny, +nx)` around center `128`
+    /// (DirectX / WebGPU / Unreal `+Y down` tangent space, for shaders deriving TBN from UVs).
+    SwizzleDirectX,
+    /// Rotate 90° CW and swizzle `(nx, ny) -> (+ny, -nx)` around center `128`
+    /// (OpenGL / Blender / Godot `+Y up` tangent space, for shaders deriving TBN from UVs).
+    SwizzleOpenGl,
+    /// Allow 90° CW rotation without altering normal values (for 2D / HD-2D billboard sprites
+    /// using a fixed upright geometric tangent frame independent of atlas UV rotation).
+    Preserve,
+}
+
 /// Semantic role of an atlas texture channel, governing color space, mip filtering,
 /// and tangent-space normal rotation safety.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
 pub enum ChannelSemantic {
     /// Standard color data stored in sRGB (e.g. albedo, emissive).
     #[default]
@@ -11,11 +33,10 @@ pub enum ChannelSemantic {
     /// Non-color linear data (e.g. ORM: Occlusion/Roughness/Metallic, height, mask).
     LinearData,
     /// Tangent-space normal map (`[128, 128, 255, 255]` = flat `+Z`).
-    ///
-    /// When `swizzle_on_rotate` is `false` (default safe behavior), sprites containing
-    /// this channel automatically disable 90° rotation so shader tangent frames stay aligned.
-    /// When `true`, 90° CW rotation swizzles `(nx, ny) -> (255 - ny, nx)` during compositing.
-    TangentNormal { swizzle_on_rotate: bool },
+    TangentNormal {
+        #[cfg_attr(feature = "serde", serde(default))]
+        rotation: NormalRotation,
+    },
 }
 
 impl ChannelSemantic {
@@ -32,19 +53,17 @@ impl ChannelSemantic {
         matches!(
             self,
             Self::TangentNormal {
-                swizzle_on_rotate: false
+                rotation: NormalRotation::Disallow
             }
         )
     }
 
     #[inline]
-    pub const fn swizzles_normal_on_rotate(self) -> bool {
-        matches!(
-            self,
-            Self::TangentNormal {
-                swizzle_on_rotate: true
-            }
-        )
+    pub const fn normal_rotation(self) -> Option<NormalRotation> {
+        match self {
+            Self::TangentNormal { rotation } => Some(rotation),
+            Self::ColorSrgb | Self::LinearData => None,
+        }
     }
 }
 
@@ -73,11 +92,11 @@ impl ChannelSpec {
         }
     }
 
-    pub fn normal(swizzle_on_rotate: bool) -> Self {
+    pub fn normal(rotation: NormalRotation) -> Self {
         Self {
             name: "normal".into(),
             format: PixelFormat::Rgba8,
-            semantic: ChannelSemantic::TangentNormal { swizzle_on_rotate },
+            semantic: ChannelSemantic::TangentNormal { rotation },
             default_fill: [128, 128, 255, 255],
         }
     }
@@ -116,7 +135,7 @@ impl ChannelSpec {
 pub struct SpriteInput<'a> {
     pub key: String,
     /// Named channels `(channel_name, pixel_view)`. The first configured channel (typically `"albedo"`)
-    /// serves as the primary channel for alpha trimming and polygon extraction.
+    /// serves as the primary channel for alpha trimming, masking, and polygon extraction.
     pub channels: Vec<(String, PixelView<'a>)>,
     /// Optional normalized pivot `[0.0..=1.0, 0.0..=1.0]`.
     pub pivot: Option<[f32; 2]>,
@@ -124,6 +143,9 @@ pub struct SpriteInput<'a> {
     pub nine_slice: Option<[u32; 4]>,
     /// Optional per-sprite rotation override.
     pub allow_rotation: Option<bool>,
+    /// Optional co-page affinity group (all sprites sharing `Some(group)` are guaranteed to be
+    /// placed on the same atlas page, e.g. Flipbook animation frames).
+    pub page_group: Option<u32>,
 }
 
 impl<'a> SpriteInput<'a> {
@@ -135,6 +157,7 @@ impl<'a> SpriteInput<'a> {
             pivot: None,
             nine_slice: None,
             allow_rotation: None,
+            page_group: None,
         }
     }
 
@@ -146,6 +169,7 @@ impl<'a> SpriteInput<'a> {
             pivot: None,
             nine_slice: None,
             allow_rotation: None,
+            page_group: None,
         }
     }
 
@@ -166,6 +190,11 @@ impl<'a> SpriteInput<'a> {
 
     pub fn allow_rotation(mut self, allow: bool) -> Self {
         self.allow_rotation = Some(allow);
+        self
+    }
+
+    pub fn page_group(mut self, group: u32) -> Self {
+        self.page_group = Some(group);
         self
     }
 }

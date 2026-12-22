@@ -1,5 +1,6 @@
 use tex_packer_layout::{Orientation, Rect};
 
+use crate::channel::NormalRotation;
 use crate::error::{Result, TexPackerError};
 use crate::pixel::{PixelBuffer, PixelFormat, PixelView};
 use crate::sampling::GutterMode;
@@ -13,9 +14,10 @@ pub struct BlitParams {
     pub orientation: Orientation,
     pub extrude: u32,
     pub gutter_mode: GutterMode,
-    /// When `true` and `orientation == Rotated90Cw`, swizzles tangent-space normal `(nx, ny)`
-    /// to `(255 - ny, nx)` so normal direction rotates consistently with UV coordinates.
-    pub swizzle_tangent_normal: bool,
+    /// Optional tangent-space normal rotation handling when `orientation == Rotated90Cw`.
+    /// `None`, `Disallow`, or `Preserve` copy pixel values unchanged; `SwizzleDirectX` maps
+    /// `(nx, ny) -> (-ny, +nx)` and `SwizzleOpenGl` maps `(nx, ny) -> (+ny, -nx)` around `128`.
+    pub normal_rotation: Option<NormalRotation>,
 }
 
 /// Validates all source, destination, and extrusion bounds upfront, then performs a fast
@@ -71,14 +73,21 @@ pub fn blit(src: PixelView<'_>, dst: &mut PixelBuffer, params: BlitParams) -> Re
     }
 
     match params.orientation {
-        Orientation::Upright => blit_upright(src, dst, sr, params.dst_x, params.dst_y),
+        Orientation::Upright => blit_upright(
+            src,
+            dst,
+            sr,
+            params.dst_x,
+            params.dst_y,
+            params.normal_rotation.is_some(),
+        ),
         Orientation::Rotated90Cw => blit_rotated_90cw_tiled(
             src,
             dst,
             sr,
             params.dst_x,
             params.dst_y,
-            params.swizzle_tangent_normal,
+            params.normal_rotation,
         ),
     }
 
@@ -97,8 +106,24 @@ pub fn blit(src: PixelView<'_>, dst: &mut PixelBuffer, params: BlitParams) -> Re
     Ok(())
 }
 
+/// Reconstructs positive-hemisphere tangent-space Z from 128-centered RG8 `(nx, ny)`.
+#[inline]
+pub(crate) fn reconstruct_normal_z_u8(nx: u8, ny: u8) -> u8 {
+    let vx = ((nx as f32 - 128.0) / 127.0).clamp(-1.0, 1.0);
+    let vy = ((ny as f32 - 128.0) / 127.0).clamp(-1.0, 1.0);
+    let vz = (1.0 - vx * vx - vy * vy).max(0.0).sqrt();
+    (vz * 127.0 + 128.0).round().clamp(0.0, 255.0) as u8
+}
+
 /// Fast row-oriented upright copy (direct `copy_from_slice` when formats match).
-fn blit_upright(src: PixelView<'_>, dst: &mut PixelBuffer, sr: Rect, dx: u32, dy: u32) {
+fn blit_upright(
+    src: PixelView<'_>,
+    dst: &mut PixelBuffer,
+    sr: Rect,
+    dx: u32,
+    dy: u32,
+    is_tangent_normal: bool,
+) {
     let src_fmt = src.format();
     let dst_fmt = dst.format();
     let dst_bpp = dst_fmt.bytes_per_pixel();
@@ -141,16 +166,51 @@ fn blit_upright(src: PixelView<'_>, dst: &mut PixelBuffer, sr: Rect, dx: u32, dy
         return;
     }
 
+    let expand_rg8_normal =
+        is_tangent_normal && src_fmt == PixelFormat::Rg8 && dst_fmt != PixelFormat::Rg8;
+
     // Generic format conversion path.
     for row in 0..sr.h {
         let sy = sr.y + row;
         let dstart = (dy + row) as usize * dst_stride;
         let drow = &mut dst_bytes[dstart..dstart + dst_stride];
         for col in 0..sr.w {
-            let rgba = src.pixel_rgba(sr.x + col, sy);
+            let mut rgba = src.pixel_rgba(sr.x + col, sy);
+            if expand_rg8_normal {
+                rgba[2] = reconstruct_normal_z_u8(rgba[0], rgba[1]);
+            }
             write_dst_pixel(drow, (dx + col) as usize, dst_fmt, rgba);
         }
     }
+}
+
+/// Symmetric reflection around flat normal center `128`:
+/// `128 -> 128`, `129 <-> 127`, `255 <-> 1`, `0 -> 255`.
+#[inline]
+pub const fn negate_normal_u8(v: u8) -> u8 {
+    let inv = 256u16 - v as u16;
+    if inv > 255 { 255 } else { inv as u8 }
+}
+
+/// Applies the configured 90° CW tangent-space normal swizzle to `[nx, ny, nz, a]`.
+#[inline]
+pub const fn swizzle_normal_90cw(mut rgba: [u8; 4], mode: NormalRotation) -> [u8; 4] {
+    let nx = rgba[0];
+    let ny = rgba[1];
+    match mode {
+        NormalRotation::SwizzleDirectX => {
+            // DirectX / WebGPU (+Y down): (nx, ny) -> (-ny, +nx)
+            rgba[0] = negate_normal_u8(ny);
+            rgba[1] = nx;
+        }
+        NormalRotation::SwizzleOpenGl => {
+            // OpenGL (+Y up): (nx, ny) -> (+ny, -nx)
+            rgba[0] = ny;
+            rgba[1] = negate_normal_u8(nx);
+        }
+        NormalRotation::Disallow | NormalRotation::Preserve => {}
+    }
+    rgba
 }
 
 /// 16×16 cache-tiled 90° clockwise rotation blit:
@@ -161,7 +221,7 @@ fn blit_rotated_90cw_tiled(
     sr: Rect,
     dx: u32,
     dy: u32,
-    swizzle_normal: bool,
+    normal_rotation: Option<NormalRotation>,
 ) {
     const TILE: u32 = 16;
     let rw = sr.h;
@@ -183,12 +243,11 @@ fn blit_rotated_90cw_tiled(
                 for xx in tx..x_end {
                     let iy = sr.y + (sr.h - 1 - xx);
                     let mut rgba = src.pixel_rgba(ix, iy);
-                    if swizzle_normal {
-                        // Rotating UV 90° CW maps tangent vector (nx, ny) -> (-ny, nx).
-                        let nx = rgba[0];
-                        let ny = rgba[1];
-                        rgba[0] = 255u8.saturating_sub(ny);
-                        rgba[1] = nx;
+                    if let Some(mode) = normal_rotation {
+                        if src.format() == PixelFormat::Rg8 && dst_fmt != PixelFormat::Rg8 {
+                            rgba[2] = reconstruct_normal_z_u8(rgba[0], rgba[1]);
+                        }
+                        rgba = swizzle_normal_90cw(rgba, mode);
                     }
                     write_dst_pixel(drow, (dx + xx) as usize, dst_fmt, rgba);
                 }

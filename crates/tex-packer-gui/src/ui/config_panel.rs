@@ -355,6 +355,22 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                 )
                                 .changed();
                             ui.end_row();
+
+                            if app.manifest.atlas.extract_polygons {
+                                ui.label("Polygon Inflate");
+                                changed |= ui
+                                    .add(
+                                        DragValue::new(&mut app.manifest.atlas.polygon_inflate)
+                                            .range(0.0..=8.0)
+                                            .speed(0.1)
+                                            .suffix(" px"),
+                                    )
+                                    .on_hover_text(
+                                        "Outward margin (e.g. 0.5 px) to guard bilinear filtering against polygon clipping",
+                                    )
+                                    .changed();
+                                ui.end_row();
+                            }
                         });
                     });
 
@@ -433,6 +449,22 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                                     )
                                     .changed();
                                 ui.end_row();
+
+                                if app.manifest.sampling.alpha_bleed
+                                    || app.manifest.sampling.mip_levels > 1
+                                {
+                                    ui.label("Mask Secondary");
+                                    changed |= ui
+                                        .checkbox(
+                                            &mut app.manifest.sampling.mask_secondary_channels,
+                                            "By albedo alpha",
+                                        )
+                                        .on_hover_text(
+                                            "Dilate & mip-weight Normal/ORM/Emissive channels using the primary albedo silhouette",
+                                        )
+                                        .changed();
+                                    ui.end_row();
+                                }
 
                                 ui.label("Premultiplied");
                                 changed |= ui
@@ -538,7 +570,7 @@ pub fn render_config_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                             .contains(&MetadataFormat::TpArray);
 
                         let mut meta_changed = false;
-                        meta_changed |= ui.checkbox(&mut has_native, "Native v3 JSON").changed();
+                        meta_changed |= ui.checkbox(&mut has_native, "Native v4 JSON").changed();
                         meta_changed |= ui
                             .checkbox(&mut has_tph, "TexturePacker JSON Hash")
                             .changed();

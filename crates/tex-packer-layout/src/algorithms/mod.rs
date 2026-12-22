@@ -21,6 +21,7 @@ pub(crate) struct WorkItem {
     /// Reserved height in grid units (`ceil((h + extra) / align)`).
     pub(crate) rh: u32,
     pub(crate) allow_rot: bool,
+    pub(crate) page_group: Option<u32>,
 }
 
 impl WorkItem {

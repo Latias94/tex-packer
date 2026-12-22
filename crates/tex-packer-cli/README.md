@@ -19,5 +19,5 @@ cargo install tex-packer-cli
 | `tex-packer pack <dir> -o <out> [--auto \| --preset ...]` | Ad-hoc pack a folder with full override flags (`--no-rotation`, `--trim false`, `--texture ktx2`, `--save-manifest`) |
 | `tex-packer watch [atlas.toml]` | Debounced incremental rebuilds on asset or manifest edits |
 | `tex-packer inspect <atlas.json>` | Report pages, fill efficiency, channels, deduplication savings, and GPU memory |
-| `tex-packer diff <old.json> <new.json>` | Diff two native v3 atlases (`--fail-on-change` exits with code `2` for CI gates) |
+| `tex-packer diff <old.json> <new.json>` | Diff two native v4 atlases (`--fail-on-change` exits with code `2` for CI gates) |
 | `tex-packer bench <dir>` | Benchmark `Fast`, `Balanced`, `Thorough`, and optional `Insane` tiers with decode isolated from layout timing |

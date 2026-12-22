@@ -403,6 +403,9 @@ pub struct LayoutItem {
     pub size: Extent,
     /// Per-item rotation permission (intersected with `LayoutOptions::rotation`).
     pub allow_rotation: bool,
+    /// Optional co-page affinity group. All items sharing `Some(group)` are strictly
+    /// guaranteed to be placed on the exact same output page (e.g. Flipbook animations).
+    pub page_group: Option<u32>,
 }
 
 impl LayoutItem {
@@ -413,6 +416,7 @@ impl LayoutItem {
                 id,
                 size,
                 allow_rotation: true,
+                page_group: None,
             }),
             Err(err) => Err(err),
         }
@@ -424,12 +428,25 @@ impl LayoutItem {
             id,
             size,
             allow_rotation: true,
+            page_group: None,
         }
     }
 
     #[inline]
     pub const fn with_rotation(mut self, allow_rotation: bool) -> Self {
         self.allow_rotation = allow_rotation;
+        self
+    }
+
+    #[inline]
+    pub const fn with_page_group(mut self, group: u32) -> Self {
+        self.page_group = Some(group);
+        self
+    }
+
+    #[inline]
+    pub const fn with_optional_page_group(mut self, group: Option<u32>) -> Self {
+        self.page_group = group;
         self
     }
 }

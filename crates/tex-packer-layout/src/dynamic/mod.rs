@@ -145,6 +145,16 @@ impl DynamicAllocator {
         }
     }
 
+    /// Expands the allocator in-place to `new_size` (`new_size.w >= old.w && new_size.h >= old.h`)
+    /// without invalidating or moving any existing [`AllocToken`] or allocated [`Rect`].
+    pub fn grow(&mut self, new_size: Extent) -> Result<()> {
+        match self {
+            Self::BucketedShelf(a) => a.grow(new_size),
+            Self::SplitTreeGuillotine(a) => a.grow(new_size),
+            Self::QuadtreeBuddy(a) => a.grow(new_size),
+        }
+    }
+
     pub fn allocate(&mut self, size: Extent, allow_rotation: bool) -> Option<DynamicAlloc> {
         match self {
             Self::BucketedShelf(a) => a.allocate(size, allow_rotation),

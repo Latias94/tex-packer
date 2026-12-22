@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use tex_packer_core::document::{
     export_texturepacker_array, export_texturepacker_hash, export_texturepacker_hash_page,
 };
-use tex_packer_core::{Atlas, RenderedPage};
+use tex_packer_core::{Atlas, ChannelSpec, RenderedPage};
 
 use crate::cache::{
     BuildCache, BuildCacheState, PageHashIndex, bytes_blake3_hex, hex_encode,
@@ -16,11 +16,12 @@ use crate::cache::{
 };
 use crate::diff::AtlasDiff;
 use crate::discover::{
-    DecodedAssetSet, decode_sprites, discover_sprites, normalize_path_key, resolve_path,
+    DecodedAssetSet, decode_sprites, discover_sprites, discovery_fingerprint, normalize_path_key,
+    resolve_path,
 };
 use crate::encode::{EncodedTexture, encode_rendered_page};
 use crate::error::{PipelineError, Result};
-use crate::manifest::{BuildMode, MetadataFormat, ProjectManifest, TextureFormat};
+use crate::manifest::{BuildMode, ChannelConfig, MetadataFormat, ProjectManifest, TextureFormat};
 
 /// Execution request for a complete pipeline build or dry-run check.
 pub struct BuildRequest<'a> {
@@ -94,18 +95,35 @@ pub fn execute_build_with_manifest(
         .as_ref()
         .and_then(|s| Atlas::from_json(&s.atlas_json).ok());
 
-    // 1. Discover & decode (or reuse preloaded Arc asset set).
+    // 1. Discover & decode (or reuse preloaded Arc asset set when discovery & channel config still match).
+    let expected_disc_fp = discovery_fingerprint(req.manifest, req.base_dir);
+    let expected_specs: Vec<ChannelSpec> = if req.manifest.channels.is_empty() {
+        vec![ChannelSpec::albedo()]
+    } else {
+        req.manifest
+            .channels
+            .iter()
+            .map(ChannelConfig::to_spec)
+            .collect()
+    };
     let assets: Arc<DecodedAssetSet> = match req.preloaded_assets {
-        Some(pre) => pre,
-        None => {
+        Some(pre)
+            if pre.discovery_fingerprint == Some(expected_disc_fp)
+                && pre.channel_specs == expected_specs =>
+        {
+            pre
+        }
+        _ => {
             let discovered = discover_sprites(req.manifest, req.base_dir)?;
             check_cancelled(req.cancel)?;
-            Arc::new(decode_sprites(
+            let mut decoded = decode_sprites(
                 &discovered,
                 &req.manifest.channels,
                 req.manifest.atlas.max_buffer_bytes,
                 req.cancel,
-            )?)
+            )?;
+            decoded.discovery_fingerprint = Some(expected_disc_fp);
+            Arc::new(decoded)
         }
     };
     check_cancelled(req.cancel)?;

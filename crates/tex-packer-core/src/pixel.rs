@@ -122,13 +122,27 @@ impl<'a> PixelView<'a> {
         format: PixelFormat,
         bytes: &'a [u8],
     ) -> Result<Self> {
+        let default_color_space = match format {
+            PixelFormat::R8 | PixelFormat::Rg8 => ColorSpace::Linear,
+            PixelFormat::Rgb8 | PixelFormat::Rgba8 | PixelFormat::Bgra8 => ColorSpace::Srgb,
+        };
+        Self::from_packed_with_color_space(width, height, format, default_color_space, bytes)
+    }
+
+    pub fn from_packed_with_color_space(
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        bytes: &'a [u8],
+    ) -> Result<Self> {
         let size = Extent::new(width, height)?;
         let stride = (width as usize)
             .checked_mul(format.bytes_per_pixel())
             .ok_or_else(|| TexPackerError::InvalidPixelBuffer {
                 reason: "row stride overflow".into(),
             })?;
-        Self::from_strided(size, stride, format, ColorSpace::Srgb, bytes)
+        Self::from_strided(size, stride, format, color_space, bytes)
     }
 
     pub fn from_rgba8(width: u32, height: u32, bytes: &'a [u8]) -> Result<Self> {

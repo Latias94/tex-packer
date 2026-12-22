@@ -21,8 +21,8 @@ exclude = [
 maintenance = { status = "actively-developed" }
 
 [dependencies]
-tex-packer-core = { path = "../tex-packer-core", version = "0.5.0", features = ["image", "serde", "parallel"] }
-tex-packer-pipeline = { path = "../tex-packer-pipeline", version = "0.5.0" }
+tex-packer-core = { path = "../tex-packer-core", version = "0.6.0", features = ["image", "serde", "parallel"] }
+tex-packer-pipeline = { path = "../tex-packer-pipeline", version = "0.6.0" }
 eframe = "0.38"
 egui = "0.38"
 rfd = "0.18"

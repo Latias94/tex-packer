@@ -16,7 +16,10 @@ let inputs = [
 ];
 
 let opts = Options {
-    channels: vec![ChannelSpec::albedo(), ChannelSpec::normal(false)],
+    channels: vec![
+        ChannelSpec::albedo(),
+        ChannelSpec::normal(NormalRotation::Disallow),
+    ],
     sampling: SamplingOptions::mipmapped(4)
         .with_alpha_bleed(true)
         .with_alpha_mode(AlphaMode::Premultiplied)

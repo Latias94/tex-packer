@@ -747,3 +747,241 @@ fn presets_and_asset_advisor_respect_engine_contracts_and_detect_art_styles() {
         "FastDev must preserve explicit PMA shader contract"
     );
 }
+
+#[test]
+fn page_group_mode_parent_dir_and_emissive_normal_toml_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprites = dir.path().join("sprites");
+
+    // Two Flipbook directories (`anim_a`, `anim_b`) with albedo + `_n` + `_e` maps.
+    for anim in ["anim_a", "anim_b"] {
+        for frame in 0..2 {
+            let base = sprites.join(anim).join(format!("f{frame}.png"));
+            let nrm = sprites.join(anim).join(format!("f{frame}_n.png"));
+            let emi = sprites.join(anim).join(format!("f{frame}_e.png"));
+            let c = if anim == "anim_a" {
+                [220, 50 + frame * 30, 50, 255]
+            } else {
+                [50, 50 + frame * 30, 220, 255]
+            };
+            write_solid_png(&base, 40, 40, c);
+            write_solid_png(&nrm, 40, 40, [180, 128, 220, 255]);
+            write_solid_png(&emi, 40, 40, [0, 200, 200, 255]);
+        }
+    }
+
+    // Advisor should classify `_e` as `ChannelSemanticKind::Emissive`!
+    let advice = advise_directory(&sprites, dir.path().join("out_adv")).unwrap();
+    assert!(
+        advice
+            .metrics
+            .detected_pbr_channels
+            .iter()
+            .any(|c| c.name == "emissive" && c.semantic == ChannelSemanticKind::Emissive),
+        "advisor must detect _e as Emissive semantic, got {:?}",
+        advice.metrics.detected_pbr_channels
+    );
+
+    // Declarative TOML using v0.6 fields: page_group_mode, normal-opengl, emissive, bleed_threshold, polygon_inflate.
+    let toml_text = r#"
+version = 1
+
+[atlas]
+name = "flipbook"
+max_width = 88
+max_height = 48
+fixed_size = true
+gap = 2
+allow_rotation = true
+trim = false
+extract_polygons = true
+polygon_inflate = 0.5
+
+[[sources]]
+root = "sprites"
+page_group_mode = "parent-dir"
+
+[[channels]]
+name = "albedo"
+semantic = "albedo"
+format = "rgba8"
+
+[[channels]]
+name = "normal"
+semantic = "normal-opengl"
+format = "rgb8"
+suffix = "_n"
+
+[[channels]]
+name = "emissive"
+semantic = "emissive"
+format = "rgb8"
+suffix = "_e"
+
+[sampling]
+mip_levels = 1
+alpha_bleed = true
+bleed_threshold = 2
+mask_secondary_channels = true
+
+[output]
+dir = "out"
+texture = "png"
+metadata = ["native"]
+"#;
+
+    let manifest = ProjectManifest::from_toml_str(toml_text, Path::new("atlas.toml")).unwrap();
+    let report = execute_build(BuildRequest {
+        manifest: &manifest,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+
+    assert_eq!(report.atlas.pages().len(), 2);
+    let a0 = report.atlas.sprite("anim_a/f0").unwrap().page_index();
+    let a1 = report.atlas.sprite("anim_a/f1").unwrap().page_index();
+    let b0 = report.atlas.sprite("anim_b/f0").unwrap().page_index();
+    let b1 = report.atlas.sprite("anim_b/f1").unwrap().page_index();
+    assert_eq!(a0, a1, "anim_a frames must share one page");
+    assert_eq!(b0, b1, "anim_b frames must share one page");
+    assert_ne!(
+        a0, b0,
+        "tight 88x48 pages must split anim_a and anim_b onto distinct pages"
+    );
+
+    // Verify native JSON document round-trips with new metadata & NormalRotation fields!
+    let json = report.atlas.to_json_pretty().unwrap();
+    let parsed = Atlas::from_json(&json).unwrap();
+    assert_eq!(parsed, report.atlas);
+    assert_eq!(parsed.meta().bleed_threshold, 2);
+    assert!(parsed.meta().mask_secondary_channels);
+}
+
+#[test]
+fn page_group_ids_are_order_independent_and_preloaded_assets_revalidate() {
+    use std::path::PathBuf;
+    use tex_packer_pipeline::PageGroupMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sprites = dir.path().join("sprites");
+    let cache = dir.path().join(".cache");
+    write_solid_png(&sprites.join("z").join("b.png"), 32, 32, [200, 40, 40, 255]);
+
+    let mut manifest = ProjectManifest::ad_hoc(PathBuf::from("sprites"), PathBuf::from("out"));
+    manifest.atlas.max_width = 128;
+    manifest.atlas.max_height = 128;
+    manifest.atlas.fixed_size = true;
+    manifest.atlas.trim = false;
+    manifest.build.mode = BuildMode::Incremental;
+    manifest.build.cache_dir = Some(cache.clone());
+    manifest.sources[0].page_group_mode = PageGroupMode::ParentDir;
+
+    let r1 = execute_build(BuildRequest {
+        manifest: &manifest,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    let z_before = r1.assets.sprites.iter().find(|s| s.key == "z/b").unwrap();
+    let z_reg_before = r1.atlas.sprite("z/b").unwrap().region;
+
+    // Add a lexicographically earlier folder `a/first.png`.
+    write_solid_png(
+        &sprites.join("a").join("first.png"),
+        32,
+        32,
+        [40, 200, 40, 255],
+    );
+    let r2 = execute_build(BuildRequest {
+        manifest: &manifest,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    let z_after = r2.assets.sprites.iter().find(|s| s.key == "z/b").unwrap();
+    assert_eq!(
+        z_before.page_group, z_after.page_group,
+        "adding an earlier directory must not shift z/b's page_group ID"
+    );
+    assert_eq!(
+        z_before.content_hash, z_after.content_hash,
+        "content_hash must stay strictly pixel/file content"
+    );
+    assert_eq!(
+        r2.atlas.sprite("z/b").unwrap().region,
+        z_reg_before,
+        "incremental build must preserve z/b's exact region/UV"
+    );
+
+    // Preloaded assets from `page_group_mode = None` must be invalidated automatically when
+    // `manifest.sources[0].page_group_mode` switches to `ParentDir`.
+    write_solid_png(
+        &sprites.join("a").join("second.png"),
+        40,
+        40,
+        [40, 120, 220, 255],
+    );
+    write_solid_png(
+        &sprites.join("z").join("c.png"),
+        40,
+        40,
+        [220, 120, 40, 255],
+    );
+
+    let mut ungrouped = ProjectManifest::ad_hoc(PathBuf::from("sprites"), PathBuf::from("out_pg"));
+    ungrouped.atlas.max_width = 88;
+    ungrouped.atlas.max_height = 48;
+    ungrouped.atlas.fixed_size = true;
+    ungrouped.atlas.gap = 2;
+    ungrouped.atlas.trim = false;
+    ungrouped.sources[0].page_group_mode = PageGroupMode::None;
+
+    let r_none = execute_build(BuildRequest {
+        manifest: &ungrouped,
+        base_dir: dir.path(),
+        dry_run: true,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert!(r_none.assets.sprites.iter().all(|s| s.page_group.is_none()));
+
+    let mut grouped = ungrouped.clone();
+    grouped.sources[0].page_group_mode = PageGroupMode::ParentDir;
+    let r_grouped = execute_build(BuildRequest {
+        manifest: &grouped,
+        base_dir: dir.path(),
+        dry_run: true,
+        cancel: None,
+        preloaded_assets: Some(r_none.assets.clone()),
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert!(
+        r_grouped
+            .assets
+            .sprites
+            .iter()
+            .all(|s| s.page_group.is_some()),
+        "execute_build must ignore stale preloaded_assets when page_group_mode changed"
+    );
+    assert_eq!(
+        r_grouped.atlas.sprite("a/first").unwrap().page_index(),
+        r_grouped.atlas.sprite("a/second").unwrap().page_index(),
+    );
+    assert_eq!(
+        r_grouped.atlas.sprite("z/b").unwrap().page_index(),
+        r_grouped.atlas.sprite("z/c").unwrap().page_index(),
+    );
+}

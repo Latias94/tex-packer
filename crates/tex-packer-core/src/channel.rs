@@ -128,6 +128,26 @@ impl ChannelSpec {
             default_fill: [0, 0, 0, 255],
         }
     }
+
+    /// 16-bit single-channel height/displacement map (`R16`, linear).
+    pub fn height_r16(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            format: PixelFormat::R16,
+            semantic: ChannelSemantic::LinearData,
+            default_fill: [0, 0, 0, 255],
+        }
+    }
+
+    /// 16-bit float linear HDR emissive map (`Rgba16F`, supports `> 1.0` bloom intensity).
+    pub fn emissive_hdr() -> Self {
+        Self {
+            name: "emissive".into(),
+            format: PixelFormat::Rgba16F,
+            semantic: ChannelSemantic::LinearData,
+            default_fill: [0, 0, 0, 255],
+        }
+    }
 }
 
 /// Borrowed logical sprite input supporting single-channel or multi-channel PBR sets.

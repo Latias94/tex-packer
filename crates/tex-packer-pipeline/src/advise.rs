@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use tex_packer_core::PixelView;
 use walkdir::WalkDir;
 
-use crate::discover::{DecodedAssetSet, decode_sprites, discover_sprites};
+use crate::discover::{DecodedAssetSet, decode_sprites, discover_sprites, normalize_path_key};
 use crate::error::Result;
 use crate::manifest::{
     ChannelConfig, ChannelSemanticKind, PixelFormatKind, ProjectManifest, SourceSection,
@@ -131,9 +131,9 @@ pub fn detect_pbr_channels(
         PixelFormatKind,
     )> = Vec::new();
     let mut used_names: HashSet<&'static str> = HashSet::new();
-    let excluded_norm: Vec<PathBuf> = excluded_dirs
+    let excluded_norm: Vec<String> = excluded_dirs
         .iter()
-        .map(|d| std::fs::canonicalize(d).unwrap_or_else(|_| d.clone()))
+        .map(|d| normalize_path_key(d))
         .collect();
 
     // Collect stems grouped by parent dir across all configured sources.
@@ -147,7 +147,7 @@ pub fn detect_pbr_channels(
         if !root.is_dir() {
             continue;
         }
-        let root_norm = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let root_norm = normalize_path_key(&root);
         let mut walker = WalkDir::new(&root).sort_by_file_name();
         if !source.recursive {
             walker = walker.max_depth(1);
@@ -156,8 +156,7 @@ pub fn detect_pbr_channels(
             if entry.depth() == 0 {
                 return true;
             }
-            let p_norm =
-                std::fs::canonicalize(entry.path()).unwrap_or_else(|_| entry.path().to_path_buf());
+            let p_norm = normalize_path_key(entry.path());
             !excluded_norm
                 .iter()
                 .any(|ex| *ex != root_norm && p_norm == *ex)

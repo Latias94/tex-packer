@@ -26,15 +26,15 @@
         "spacing": {
           "type": "array",
           "prefixItems": [
-            { "type": "integer", "minimum": 0 },
-            { "type": "integer", "minimum": 0 },
-            { "type": "integer", "minimum": 0 },
-            { "type": "integer", "minimum": 1 }
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+            { "type": "integer", "minimum": 1, "maximum": 4294967295 }
           ],
           "minItems": 4,
           "maxItems": 4
         },
-        "mip_levels": { "type": "integer", "minimum": 1 },
+        "mip_levels": { "type": "integer", "minimum": 1, "maximum": 16 },
         "alpha_bleed": { "type": "boolean" },
         "bleed_threshold": { "type": "integer", "minimum": 0, "maximum": 255 },
         "mask_secondary_channels": { "type": "boolean" },
@@ -49,8 +49,10 @@
         "additionalProperties": false,
         "required": ["name", "format", "semantic", "default_fill"],
         "properties": {
-          "name": { "type": "string", "minLength": 1 },
-          "format": { "enum": ["R8", "Rg8", "Rgb8", "Rgba8", "Bgra8"] },
+          "name": { "type": "string", "minLength": 1, "pattern": "\\S" },
+          "format": {
+            "enum": ["R8", "Rg8", "Rgb8", "Rgba8", "Bgra8", "R16", "Rgba16", "Rgba16F"]
+          },
           "semantic": {
             "oneOf": [
               { "enum": ["ColorSrgb", "LinearData"] },
@@ -62,10 +64,10 @@
                   "TangentNormal": {
                     "type": "object",
                     "additionalProperties": false,
-                    "required": ["rotation"],
                     "properties": {
                       "rotation": {
-                        "enum": ["Disallow", "SwizzleDirectX", "SwizzleOpenGl", "Preserve"]
+                        "enum": ["Disallow", "SwizzleDirectX", "SwizzleOpenGl", "Preserve"],
+                        "default": "Disallow"
                       }
                     }
                   }
@@ -79,6 +81,13 @@
             "minItems": 4,
             "maxItems": 4
           }
+        },
+        "not": {
+          "properties": {
+            "format": { "enum": ["R8", "R16"] },
+            "semantic": { "type": "object", "required": ["TangentNormal"] }
+          },
+          "required": ["format", "semantic"]
         }
       }
     },
@@ -155,11 +164,126 @@
                   "maxItems": 2
                 }
               },
-              "area": { "type": "number", "minimum": 0 },
+              "area": { "type": "number", "exclusiveMinimum": 0 },
               "area_savings": { "type": "number", "minimum": 0, "maximum": 1 }
             }
           }
         }
+      }
+    },
+    "animations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "frames"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "pattern": "\\S" },
+          "direction": {
+            "enum": ["forward", "reverse", "ping_pong", "ping_pong_reverse"]
+          },
+          "repeat": { "type": ["integer", "null"], "minimum": 0, "maximum": 4294967295 },
+          "frames": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["sprite_index", "duration_ms"],
+              "properties": {
+                "sprite_index": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+                "duration_ms": { "type": "integer", "minimum": 0, "maximum": 4294967295 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "textures": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["channel", "container", "gpu_format", "is_array", "files"],
+        "properties": {
+          "channel": { "type": "string", "minLength": 1, "pattern": "\\S" },
+          "container": { "enum": ["png", "webp", "ktx2"] },
+          "gpu_format": {
+            "enum": [
+              "r8_unorm",
+              "r8_srgb",
+              "rg8_unorm",
+              "rg8_srgb",
+              "rgb8_unorm",
+              "rgb8_srgb",
+              "rgba8_unorm",
+              "rgba8_srgb",
+              "bgra8_unorm",
+              "bgra8_srgb",
+              "r16_unorm",
+              "rgba16_unorm",
+              "rgba16_srgb",
+              "rgba16_float",
+              "bc4_unorm",
+              "bc5_unorm",
+              "bc6h_ufloat",
+              "bc7_unorm",
+              "bc7_srgb",
+              "uastc",
+              "astc4x4_unorm",
+              "astc4x4_srgb"
+            ]
+          },
+          "is_array": { "type": "boolean" },
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^/\\\\:\\u0000-\\u001f]+$",
+              "not": { "enum": [".", ".."] }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "is_array": { "const": true } } },
+            "then": {
+              "properties": {
+                "container": { "const": "ktx2" },
+                "files": { "maxItems": 1 }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "container": { "const": "png" } } },
+            "then": {
+              "properties": {
+                "gpu_format": {
+                  "enum": [
+                    "r8_unorm", "r8_srgb", "rg8_unorm", "rg8_srgb",
+                    "rgb8_unorm", "rgb8_srgb", "rgba8_unorm", "rgba8_srgb",
+                    "bgra8_unorm", "bgra8_srgb", "r16_unorm", "rgba16_unorm", "rgba16_srgb"
+                  ]
+                }
+              }
+            }
+          },
+          {
+            "if": { "properties": { "container": { "const": "webp" } } },
+            "then": {
+              "properties": {
+                "gpu_format": {
+                  "enum": [
+                    "r8_unorm", "r8_srgb", "rg8_unorm", "rg8_srgb",
+                    "rgb8_unorm", "rgb8_srgb", "rgba8_unorm", "rgba8_srgb",
+                    "bgra8_unorm", "bgra8_srgb"
+                  ]
+                }
+              }
+            }
+          }
+        ]
       }
     }
   },

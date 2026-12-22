@@ -21,6 +21,7 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
             return;
         };
         let aliases_map = app.region_aliases.clone();
+        let groups_map = app.region_page_groups.clone();
 
         let Some(page) = atlas.pages().get(app.current_page).cloned() else {
             return;
@@ -174,6 +175,10 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                     Color32::from_rgb(255, 220, 60)
                 } else if app.overlays.highlight_aliases && alias_count > 1 {
                     Color32::from_rgb(190, 120, 255)
+                } else if app.overlays.highlight_page_groups
+                    && let Some(Some(pg)) = groups_map.get(r_idx)
+                {
+                    page_group_color(*pg)
                 } else {
                     Color32::from_rgba_unmultiplied(60, 220, 190, 185)
                 };
@@ -188,28 +193,108 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                 }
             }
 
-            if app.overlays.show_polygons
-                && let Some(&first_si) = alias_slice.first()
-                && let Some(poly) = atlas.sprite_infos()[first_si].polygon.as_ref()
-                && poly.vertices.len() >= 3
-            {
-                let crop_h = atlas.sprite_infos()[first_si].source.crop.h as f32;
-                let pts: Vec<Pos2> = poly
-                    .vertices
-                    .iter()
-                    .map(|&[vx, vy]| {
-                        let (lx, ly) = match reg.orientation {
-                            Orientation::Upright => (vx, vy),
-                            Orientation::Rotated90Cw => (crop_h - vy, vx),
-                        };
-                        to_screen_f(reg.content.x as f32 + lx, reg.content.y as f32 + ly)
-                    })
-                    .collect();
-                painter.add(egui::Shape::closed_line(
-                    pts,
-                    Stroke::new(1.5, Color32::from_rgb(220, 110, 255)),
-                ));
+            // Prefer the explicitly selected logical alias when inspecting deduplicated regions!
+            let display_si = app
+                .selected_sprite_key
+                .as_deref()
+                .and_then(|sel_key| {
+                    alias_slice
+                        .iter()
+                        .copied()
+                        .find(|&si| atlas.sprite_infos()[si].key() == sel_key)
+                })
+                .or_else(|| alias_slice.first().copied());
+            if let Some(first_si) = display_si {
+                let info = &atlas.sprite_infos()[first_si];
+                let crop = info.source.crop;
+                let crop_h = crop.h as f32;
+                let map_local = |lx: f32, ly: f32| -> Pos2 {
+                    let (ax, ay) = match reg.orientation {
+                        Orientation::Upright => (lx, ly),
+                        Orientation::Rotated90Cw => (crop_h - ly, lx),
+                    };
+                    to_screen_f(reg.content.x as f32 + ax, reg.content.y as f32 + ay)
+                };
+
+                if app.overlays.show_polygons
+                    && let Some(poly) = info.polygon.as_ref()
+                    && poly.vertices.len() >= 3
+                {
+                    let pts: Vec<Pos2> = poly
+                        .vertices
+                        .iter()
+                        .map(|&[vx, vy]| map_local(vx, vy))
+                        .collect();
+                    painter.add(egui::Shape::closed_line(
+                        pts,
+                        Stroke::new(1.5, Color32::from_rgb(220, 110, 255)),
+                    ));
+                }
+
+                if app.overlays.show_nine_slice
+                    && let Some([l, t, r, b]) = info.nine_slice
+                {
+                    let orig_w = info.source.original.width();
+                    let orig_h = info.source.original.height();
+                    let trim_l = crop.x;
+                    let trim_t = crop.y;
+                    let trim_r = orig_w.saturating_sub(crop.x.saturating_add(crop.w));
+                    let trim_b = orig_h.saturating_sub(crop.y.saturating_add(crop.h));
+                    let nl = l.saturating_sub(trim_l).min(crop.w) as f32;
+                    let nr =
+                        (crop.w.saturating_sub(r.saturating_sub(trim_r))).max(nl as u32) as f32;
+                    let nt = t.saturating_sub(trim_t).min(crop.h) as f32;
+                    let nb =
+                        (crop.h.saturating_sub(b.saturating_sub(trim_b))).max(nt as u32) as f32;
+                    let cw = crop.w as f32;
+                    let ch = crop.h as f32;
+                    let stroke =
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(110, 210, 255, 200));
+                    painter.line_segment([map_local(nl, 0.0), map_local(nl, ch)], stroke);
+                    painter.line_segment([map_local(nr, 0.0), map_local(nr, ch)], stroke);
+                    painter.line_segment([map_local(0.0, nt), map_local(cw, nt)], stroke);
+                    painter.line_segment([map_local(0.0, nb), map_local(cw, nb)], stroke);
+                }
+
+                if app.overlays.show_pivots
+                    && let Some([px, py]) = info.pivot
+                {
+                    let lx = px * info.source.original.width() as f32 - crop.x as f32;
+                    let ly = py * info.source.original.height() as f32 - crop.y as f32;
+                    let center = map_local(lx, ly);
+                    let r = 5.0;
+                    let stroke = Stroke::new(1.5, Color32::from_rgb(255, 110, 80));
+                    painter.line_segment(
+                        [
+                            Pos2::new(center.x - r, center.y),
+                            Pos2::new(center.x + r, center.y),
+                        ],
+                        stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(center.x, center.y - r),
+                            Pos2::new(center.x, center.y + r),
+                        ],
+                        stroke,
+                    );
+                    painter.circle_stroke(center, 2.5, stroke);
+                }
             }
         }
     });
+}
+
+fn page_group_color(group_id: u32) -> Color32 {
+    const PALETTE: [Color32; 8] = [
+        Color32::from_rgb(80, 220, 140),
+        Color32::from_rgb(255, 165, 70),
+        Color32::from_rgb(90, 185, 255),
+        Color32::from_rgb(255, 110, 165),
+        Color32::from_rgb(175, 235, 75),
+        Color32::from_rgb(245, 210, 85),
+        Color32::from_rgb(120, 240, 230),
+        Color32::from_rgb(255, 130, 95),
+    ];
+    PALETTE[(group_id as usize) % PALETTE.len()]
 }

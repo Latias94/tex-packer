@@ -2,7 +2,7 @@
 name = "tex-packer-pipeline"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.98"
 license.workspace = true
 repository.workspace = true
 readme = "README.md"
@@ -14,16 +14,19 @@ categories = ["graphics", "game-development", "multimedia::images"]
 tex-packer-core = { version = "0.6.0", path = "../tex-packer-core", features = ["image", "serde", "parallel"] }
 tex-packer-layout = { version = "0.6.0", path = "../tex-packer-layout", features = ["parallel"] }
 blake3 = "1.8"
+flate2 = "1.1"
 globset = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tga", "gif"] }
+image = { workspace = true, features = ["png", "jpeg", "webp", "bmp", "tga", "gif", "exr", "hdr"] }
 png = "0.18"
-rayon = "1.12"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-thiserror = "2"
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+texture-compressor = { version = "0.2.4", features = ["parallel"] }
+thiserror = { workspace = true }
 toml = "1.2"
 walkdir = "3"
 
 [dev-dependencies]
 ktx2 = "0.5"
-tempfile = "3"
+pnblock = "0.1"
+tempfile = { workspace = true }

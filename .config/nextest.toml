@@ -1,0 +1,23 @@
+[test-groups]
+gpu = { max-threads = 2 }
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "30s", terminate-after = 4 }
+leak-timeout = "200ms"
+
+[[profile.default.overrides]]
+filter = 'test(/(gpu|wgpu)/)'
+test-group = "gpu"
+
+[profile.fast]
+inherits = "default"
+fail-fast = true
+slow-timeout = { period = "15s", terminate-after = 2 }
+
+[profile.ci]
+inherits = "default"
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 3 }
+status-level = "pass"
+final-status-level = "flaky"

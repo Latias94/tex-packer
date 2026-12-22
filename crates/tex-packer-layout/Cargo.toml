@@ -12,7 +12,7 @@ keywords = ["bin-packing", "rectangle-packing", "texture-atlas", "no-std", "allo
 categories = ["algorithms", "graphics", "no-std"]
 
 [dependencies]
-rayon = { version = "1.12", optional = true }
+rayon = { workspace = true, optional = true }
 
 [features]
 default = []

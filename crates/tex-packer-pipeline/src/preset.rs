@@ -232,6 +232,7 @@ impl AtlasPreset {
                 }
             }
         }
+        manifest.normalize_output_constraints();
     }
 
     /// Constructs a ready-to-build [`ProjectManifest`] from this preset and source/output paths.

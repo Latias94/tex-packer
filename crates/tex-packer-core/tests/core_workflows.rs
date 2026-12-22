@@ -1743,14 +1743,17 @@ fn rotated_odd_height_mip_rg8_normal_z_bleed_threshold_and_schema_v4_guards() {
     );
 
     // 5. Legacy v3 JSON and unknown `swizzle_on_rotate` field must both be rejected cleanly.
-    let v4_json = nrm_out.atlas.to_json_pretty().unwrap();
-    let v3_json = v4_json.replacen("\"schema_version\": 4", "\"schema_version\": 3", 1);
-    assert!(Atlas::from_json(&v3_json).is_err());
-    let legacy_field = v4_json.replace(
-        "\"rotation\": \"SwizzleOpenGl\"",
-        "\"swizzle_on_rotate\": true",
-    );
-    assert!(Atlas::from_json(&legacy_field).is_err());
+    #[cfg(feature = "serde")]
+    {
+        let v4_json = nrm_out.atlas.to_json_pretty().unwrap();
+        let v3_json = v4_json.replacen("\"schema_version\": 4", "\"schema_version\": 3", 1);
+        assert!(Atlas::from_json(&v3_json).is_err());
+        let legacy_field = v4_json.replace(
+            "\"rotation\": \"SwizzleOpenGl\"",
+            "\"swizzle_on_rotate\": true",
+        );
+        assert!(Atlas::from_json(&legacy_field).is_err());
+    }
 
     // 6. High-coordinate polygon inflation (1024x1024, inflate_px=0.7071) emits clean non-degenerate vertices.
     let big_sq = solid_rgba(1024, 1024, [255, 255, 255, 255]);
@@ -1784,4 +1787,775 @@ fn rotated_odd_height_mip_rg8_normal_z_bleed_threshold_and_schema_v4_guards() {
             "degenerate zero-length edge in polygon_mesh: {a:?} -> {b:?}"
         );
     }
+}
+
+#[test]
+fn high_precision_r16_rgba16_and_rgba16f_hdr_pipeline_preserves_range_and_mips() {
+    use tex_packer_core::{ChannelSpec, PixelFormat, SamplingOptions, f16_to_f32, f32_to_f16};
+
+    // 1. IEEE-754 binary16 bit-exact edge cases (including smallest subnormal rounding boundary!).
+    assert_eq!(f32_to_f16(0.0), 0x0000);
+    assert_eq!(f32_to_f16(-0.0), 0x8000);
+    assert_eq!(f32_to_f16(1.0), 0x3C00);
+    assert_eq!(f32_to_f16(-1.0), 0xBC00);
+    assert_eq!(f32_to_f16(65504.0), 0x7BFF);
+    assert_eq!(f32_to_f16(2.0f32.powi(-25)), 0x0000); // exact midpoint -> round to even 0
+    assert_eq!(f32_to_f16(3.0 * 2.0f32.powi(-26)), 0x0001); // (2^-25, 2^-24) -> smallest subnormal
+    assert_eq!(f32_to_f16(-3.0 * 2.0f32.powi(-26)), 0x8001);
+    assert_eq!(f32_to_f16(2.0f32.powi(-24)), 0x0001);
+    assert_eq!(f16_to_f32(0x0001), 2.0f32.powi(-24));
+    assert_eq!(f16_to_f32(0x7BFF), 65504.0);
+
+    // 2. Pack HDR sprites differing ONLY in HDR bloom (2.0 vs 6.0) AND independently R16 heightmaps
+    //    differing ONLY in 16-bit LSB: dedup must keep BOTH pairs distinct!
+    let alb = solid_rgba(4, 4, [255, 255, 255, 255]);
+    let make_hdr = |r: f32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 * 4 * 8);
+        for _ in 0..16 {
+            for c in [r, 0.5, 0.0, 1.0] {
+                out.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+            }
+        }
+        out
+    };
+    let make_r16 = |val: u16| -> Vec<u8> {
+        let mut out = Vec::with_capacity(4 * 4 * 2);
+        for _ in 0..16 {
+            out.extend_from_slice(&val.to_le_bytes());
+        }
+        out
+    };
+    let hdr_low = make_hdr(2.0);
+    let hdr_high = make_hdr(6.0);
+    let h16_a = make_r16(10000);
+    let h16_b = make_r16(10002);
+
+    let opts = Options {
+        page: PageConstraint::fixed_size(Extent::new(32, 32).unwrap()),
+        spacing: Spacing::ZERO,
+        rotation: RotationPolicy::Disallowed,
+        trim: TrimMode::None,
+        deduplicate: true,
+        channels: vec![
+            ChannelSpec::albedo(),
+            ChannelSpec::emissive_hdr(),
+            ChannelSpec::height_r16("height"),
+        ],
+        sampling: SamplingOptions {
+            mip_levels: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sprites = [
+        SpriteInput::multi("glow_low")
+            .channel("albedo", PixelView::from_rgba8(4, 4, &alb).unwrap())
+            .channel("emissive", PixelView::from_rgba16f(4, 4, &hdr_low).unwrap())
+            .channel("height", PixelView::from_r16(4, 4, &h16_a).unwrap()),
+        SpriteInput::multi("glow_high")
+            .channel("albedo", PixelView::from_rgba8(4, 4, &alb).unwrap())
+            .channel(
+                "emissive",
+                PixelView::from_rgba16f(4, 4, &hdr_high).unwrap(),
+            )
+            .channel("height", PixelView::from_r16(4, 4, &h16_a).unwrap()),
+        SpriteInput::multi("height_diff")
+            .channel("albedo", PixelView::from_rgba8(4, 4, &alb).unwrap())
+            .channel("emissive", PixelView::from_rgba16f(4, 4, &hdr_low).unwrap())
+            .channel("height", PixelView::from_r16(4, 4, &h16_b).unwrap()),
+    ];
+    let out = Atlas::pack(&sprites, &opts).unwrap();
+    assert_eq!(
+        out.atlas.regions().len(),
+        3,
+        "HDR-only and R16-LSB-only differences must each stay distinct under dedup"
+    );
+
+    let sv_high = out.atlas.sprite("glow_high").unwrap();
+    let emi_page = out.page(0, "emissive").unwrap();
+    assert_eq!(emi_page.base().format(), PixelFormat::Rgba16F);
+    let px0 = emi_page
+        .base()
+        .as_view()
+        .pixel_rgba_f32(sv_high.content().x, sv_high.content().y);
+    assert!(
+        (px0[0] - 6.0).abs() < 0.05,
+        "mip 0 HDR red should preserve 6.0, got {}",
+        px0[0]
+    );
+    let px1 = emi_page.mips[1]
+        .as_view()
+        .pixel_rgba_f32(sv_high.content().x / 2, sv_high.content().y / 2);
+    assert!(
+        (px1[0] - 6.0).abs() < 0.05,
+        "mip 1 HDR red should preserve 6.0 without [0..1] clamping, got {}",
+        px1[0]
+    );
+
+    let sv_h = out.atlas.sprite("height_diff").unwrap();
+    let h_page = out.page(0, "height").unwrap();
+    assert_eq!(h_page.base().format(), PixelFormat::R16);
+    let h_off =
+        (sv_h.content().y as usize * h_page.base().stride()) + sv_h.content().x as usize * 2;
+    let stored_u16 = u16::from_le_bytes([
+        h_page.base().bytes()[h_off],
+        h_page.base().bytes()[h_off + 1],
+    ]);
+    assert_eq!(stored_u16, 10002, "R16 height must stay bit-exact");
+
+    // 3. Default TrimMode::Alpha on 1x1 and 2x1 opaque black Rgba16/Rgba16F must NOT panic or drop pixels!
+    let mut black_1x1_u16 = Vec::new();
+    for v in [0u16, 0, 0, 65535] {
+        black_1x1_u16.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut black_2x1_u16 = black_1x1_u16.clone();
+    black_2x1_u16.extend_from_slice(&black_1x1_u16);
+    let trim_opts = Options {
+        trim: TrimMode::Alpha {
+            threshold: 0,
+            empty: EmptySpritePolicy::TransparentPixel,
+        },
+        channels: vec![ChannelSpec {
+            name: "albedo".into(),
+            format: PixelFormat::Rgba16,
+            semantic: tex_packer_core::ChannelSemantic::ColorSrgb,
+            default_fill: [0, 0, 0, 0],
+        }],
+        ..Default::default()
+    };
+    let trimmed_out = Atlas::pack(
+        &[
+            SpriteInput::single("p1", PixelView::from_rgba16(1, 1, &black_1x1_u16).unwrap()),
+            SpriteInput::single("p2", PixelView::from_rgba16(2, 1, &black_2x1_u16).unwrap()),
+        ],
+        &trim_opts,
+    )
+    .unwrap();
+    assert_eq!(
+        trimmed_out.atlas.sprite("p1").unwrap().sprite.source.crop,
+        Rect::new(0, 0, 1, 1)
+    );
+    assert_eq!(
+        trimmed_out.atlas.sprite("p2").unwrap().sprite.source.crop,
+        Rect::new(0, 0, 2, 1)
+    );
+
+    // 4. High-precision ColorSrgb mip downsampling must average in linear light (~48192, not ~32768).
+    let mut bw_u16 = Vec::with_capacity(16);
+    for v in [0u16, 0, 0, 65535, 65535, 65535, 65535, 65535] {
+        bw_u16.extend_from_slice(&v.to_le_bytes());
+    }
+    let mip1 = tex_packer_core::sampling::downsample_mip(
+        PixelView::from_rgba16(2, 1, &bw_u16).unwrap(),
+        tex_packer_core::ChannelSemantic::ColorSrgb,
+        tex_packer_core::AlphaMode::Straight,
+        1024,
+    )
+    .unwrap();
+    let r16 = u16::from_le_bytes([mip1.bytes()[0], mip1.bytes()[1]]);
+    assert!(
+        (r16 as i32 - 48192).abs() <= 64,
+        "Rgba16 ColorSrgb mip of black+white must average in linear light (~48192), got {r16}"
+    );
+
+    // 5. 16-bit normal center consistency: opposite [1, 32768, 32768] and [65535, 32768, 32768]
+    //    must cancel to exact flat +Z [32768, 32768, 65535]!
+    let mut opp_nrm = Vec::with_capacity(16);
+    for v in [1u16, 32768, 32768, 65535, 65535, 32768, 32768, 65535] {
+        opp_nrm.extend_from_slice(&v.to_le_bytes());
+    }
+    let nrm_mip = tex_packer_core::sampling::downsample_mip(
+        PixelView::from_rgba16(2, 1, &opp_nrm).unwrap(),
+        tex_packer_core::ChannelSemantic::TangentNormal {
+            rotation: tex_packer_core::NormalRotation::Disallow,
+        },
+        tex_packer_core::AlphaMode::Straight,
+        1024,
+    )
+    .unwrap();
+    let nx16 = u16::from_le_bytes([nrm_mip.bytes()[0], nrm_mip.bytes()[1]]);
+    let ny16 = u16::from_le_bytes([nrm_mip.bytes()[2], nrm_mip.bytes()[3]]);
+    let nz16 = u16::from_le_bytes([nrm_mip.bytes()[4], nrm_mip.bytes()[5]]);
+    assert_eq!([nx16, ny16, nz16], [32768, 32768, 65535]);
+}
+
+#[test]
+fn animation_clips_and_compact_tpat_binary_round_trip_and_strict_bounds() {
+    use tex_packer_core::{AnimationClip, AnimationDirection, AnimationFrame};
+
+    let a = solid_rgba(16, 16, [255, 0, 0, 255]);
+    let b = solid_rgba(16, 16, [0, 255, 0, 255]);
+    let sprites = [
+        SpriteInput::single("walk_0", PixelView::from_rgba8(16, 16, &a).unwrap())
+            .pivot(0.5, 1.0)
+            .nine_slice(2, 2, 2, 2)
+            .page_group(1),
+        SpriteInput::single("walk_1", PixelView::from_rgba8(16, 16, &b).unwrap())
+            .pivot(0.5, 1.0)
+            .page_group(1),
+    ];
+    let opts = Options {
+        extract_polygons: Some(PolygonOptions::default()),
+        ..Default::default()
+    };
+    let mut atlas = Atlas::pack(&sprites, &opts).unwrap().atlas;
+    atlas
+        .set_animations(vec![AnimationClip {
+            name: "walk".into(),
+            frames: vec![
+                AnimationFrame {
+                    sprite_index: 0,
+                    duration_ms: 80,
+                },
+                AnimationFrame {
+                    sprite_index: 1,
+                    duration_ms: 120,
+                },
+            ],
+            direction: AnimationDirection::PingPong,
+            repeat: Some(3),
+        }])
+        .unwrap();
+
+    let clip = atlas.animation("walk").unwrap();
+    assert_eq!(atlas.animation_page_index(clip), Some(0));
+
+    // Binary TPAT round-trip (always works even under --no-default-features!).
+    let bin = atlas.to_bytes().unwrap();
+    assert_eq!(Atlas::from_bytes(&bin).unwrap(), atlas);
+    #[cfg(feature = "serde")]
+    {
+        let json = atlas.to_json_pretty().unwrap();
+        assert!(
+            bin.len() < json.len() / 2,
+            "compact TPAT binary ({} B) should be much smaller than pretty JSON ({} B)",
+            bin.len(),
+            json.len()
+        );
+        assert_eq!(Atlas::from_json(&json).unwrap(), atlas);
+    }
+
+    // Malformed / truncated / trailing-garbage / bad-magic binary inputs must fail cleanly.
+    assert!(Atlas::from_bytes(b"NOPE").is_err());
+    assert!(Atlas::from_bytes(&bin[..bin.len() - 1]).is_err());
+    let mut trailing = bin.clone();
+    trailing.push(0xAA);
+    assert!(Atlas::from_bytes(&trailing).is_err());
+}
+
+#[test]
+fn runtime_atlas_lru_eviction_multichannel_pbr_and_wgpu_256b_alignment() {
+    use tex_packer_core::runtime::{WGPU_COPY_BYTES_PER_ROW_ALIGNMENT, align_upload_rows};
+    use tex_packer_core::{ChannelSemantic, ChannelSpec, NormalRotation, PixelFormat};
+
+    // 1. LRU frame clock + min_idle_frames + fence reclamation.
+    let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+        page_size: Extent::new(64, 64).unwrap(),
+        spacing: Spacing::ZERO,
+        rotation: RotationPolicy::Disallowed,
+        ..Default::default()
+    })
+    .unwrap();
+
+    rt.begin_frame(1);
+    let h1 = rt.allocate(Extent::new(32, 32).unwrap()).unwrap();
+    rt.begin_frame(2);
+    let h2 = rt.allocate(Extent::new(32, 32).unwrap()).unwrap();
+    rt.begin_frame(10);
+    assert!(rt.touch(h1)); // h1 is now hot (frame 10); h2 is cold (frame 2)
+
+    // With min_idle_frames=5, only h2 (idle 8 frames) should be evicted, NOT h1!
+    let evicted = rt.evict_lru(4, 5, 42);
+    assert_eq!(evicted, vec![h2]);
+    assert!(rt.resolve(h1).is_some());
+    assert!(rt.resolve(h2).is_none());
+    assert_eq!(rt.advance_fence(41), 0);
+    assert_eq!(rt.advance_fence(42), 1);
+
+    // 2. Synchronized multi-channel PBR runtime atlas (Albedo + DirectX Normal) + grow + compact.
+    let channels = vec![
+        ChannelSpec::albedo(),
+        ChannelSpec {
+            name: "normal".into(),
+            format: PixelFormat::Rgba8,
+            semantic: ChannelSemantic::TangentNormal {
+                rotation: NormalRotation::SwizzleDirectX,
+            },
+            default_fill: [128, 128, 255, 255],
+        },
+    ];
+    let mut opts = RuntimeAtlasOptions::multi_channel(Extent::new(64, 64).unwrap(), channels);
+    opts.max_page_size = Some(Extent::new(128, 128).unwrap());
+    opts.cpu_mirror = true;
+    opts.spacing = Spacing::ZERO;
+    let mut pbr = RuntimeAtlas::new(opts).unwrap();
+
+    let alb = solid_rgba(32, 32, [200, 100, 50, 255]);
+    let nrm = solid_rgba(32, 32, [180, 128, 220, 255]);
+    let hd = pbr
+        .insert_channels(
+            Some("decal".into()),
+            &[
+                ("albedo", PixelView::from_rgba8(32, 32, &alb).unwrap()),
+                ("normal", PixelView::from_rgba8(32, 32, &nrm).unwrap()),
+            ],
+        )
+        .unwrap();
+    let reg = pbr.resolve(hd).unwrap();
+    assert_eq!(
+        pbr.page_channel_pixels(reg.page, 0)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(reg.content.x, reg.content.y),
+        [200, 100, 50, 255]
+    );
+    assert_eq!(
+        pbr.page_channel_pixels(reg.page, 1)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(reg.content.x, reg.content.y),
+        [180, 128, 220, 255]
+    );
+    let cmds = pbr.drain_updates();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AtlasUpdate::CreatePage {
+            channel_count: 2,
+            ..
+        }
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AtlasUpdate::Upload {
+            channel_index: 0,
+            ..
+        }
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AtlasUpdate::Upload {
+            channel_index: 1,
+            ..
+        }
+    )));
+
+    // 2b. Atomic update_channels failure rollback: valid albedo + bad-sized normal must leave
+    //     CPU mirrors and command queue completely untouched!
+    let alb_new = solid_rgba(32, 32, [10, 20, 30, 255]);
+    let nrm_bad = solid_rgba(31, 32, [90, 90, 255, 255]);
+    assert!(
+        pbr.update_channels(
+            hd,
+            &[
+                ("albedo", PixelView::from_rgba8(32, 32, &alb_new).unwrap()),
+                ("normal", PixelView::from_rgba8(31, 32, &nrm_bad).unwrap()),
+            ],
+        )
+        .is_err()
+    );
+    assert!(pbr.drain_updates().is_empty());
+    assert_eq!(
+        pbr.page_channel_pixels(reg.page, 0)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(reg.content.x, reg.content.y),
+        [200, 100, 50, 255],
+        "atomic update_channels failure must not mutate albedo mirror"
+    );
+
+    // 2c. Evict with clear_on_evict=false and reuse same slot with albedo-only insert ->
+    //     omitted normal channel MUST be reset to flat default_fill [128,128,255,255]!
+    assert!(pbr.evict_immediate(hd));
+    let _ = pbr.drain_updates();
+    let hd_reused = pbr
+        .insert_channels(
+            Some("albedo_only".into()),
+            &[("albedo", PixelView::from_rgba8(32, 32, &alb_new).unwrap())],
+        )
+        .unwrap();
+    let reg_reused = pbr.resolve(hd_reused).unwrap();
+    assert_eq!(
+        pbr.page_channel_pixels(reg_reused.page, 1)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(reg_reused.content.x, reg_reused.content.y),
+        [128, 128, 255, 255],
+        "reused slot must reset omitted secondary channel back to default_fill"
+    );
+    let reuse_cmds = pbr.drain_updates();
+    assert!(reuse_cmds.iter().any(|c| matches!(
+        c,
+        AtlasUpdate::Clear {
+            channel_index: 1,
+            color: [128, 128, 255, 255],
+            ..
+        }
+    )));
+
+    // 2d. Trigger actual multi-channel grow_page and compact, verifying pixel survival.
+    pbr.grow_page(reg_reused.page, Extent::new(128, 128).unwrap())
+        .unwrap();
+    let grow_cmds = pbr.drain_updates();
+    assert!(grow_cmds.iter().any(|c| matches!(
+        c,
+        AtlasUpdate::ResizePage {
+            channel_count: 2,
+            ..
+        }
+    )));
+    assert_eq!(
+        pbr.page_channel_pixels(reg_reused.page, 0)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(reg_reused.content.x, reg_reused.content.y),
+        [10, 20, 30, 255]
+    );
+    let _ = pbr.compact().unwrap();
+    let after_compact = pbr.resolve(hd_reused).unwrap();
+    assert_eq!(
+        pbr.page_channel_pixels(after_compact.page, 0)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(after_compact.content.x, after_compact.content.y),
+        [10, 20, 30, 255]
+    );
+
+    // 3. wgpu 256-byte row alignment helper.
+    let raw_3x2 = [42u8; 3 * 2 * 4]; // 12 bytes/row -> pads to 256 bytes/row
+    let (aligned, bpr) =
+        align_upload_rows(&raw_3x2, 3, 2, 4, WGPU_COPY_BYTES_PER_ROW_ALIGNMENT).unwrap();
+    assert_eq!(bpr, 256);
+    assert_eq!(aligned.len(), 512);
+    assert_eq!(&aligned[0..12], &raw_3x2[0..12]);
+    assert_eq!(&aligned[256..268], &raw_3x2[12..24]);
+}
+
+#[test]
+fn texture_bindings_gpu_format_vram_and_normal_swizzle_inverse_round_trip() {
+    use tex_packer_core::compositing::{
+        NormalSwizzleDirection, swizzle_normal_f32, swizzle_normal_u8, swizzle_normal_u16,
+        swizzle_normal_vec,
+    };
+    use tex_packer_core::{
+        ChannelTextureBinding, GpuTextureFormat, NormalRotation, PageShape, TextureContainer,
+    };
+
+    // 1. Bidirectional normal swizzle SSOT round-trip across u8, u16, f32, and signed vec.
+    for mode in [
+        NormalRotation::Disallow,
+        NormalRotation::SwizzleDirectX,
+        NormalRotation::SwizzleOpenGl,
+        NormalRotation::Preserve,
+    ] {
+        let p8 = [170u8, 90, 230, 255];
+        let fwd8 = swizzle_normal_u8(p8, mode, NormalSwizzleDirection::Forward90Cw);
+        assert_eq!(
+            swizzle_normal_u8(fwd8, mode, NormalSwizzleDirection::Inverse90Cw),
+            p8
+        );
+
+        let p16 = [45000u16, 20000, 60000, 65535];
+        let fwd16 = swizzle_normal_u16(p16, mode, NormalSwizzleDirection::Forward90Cw);
+        assert_eq!(
+            swizzle_normal_u16(fwd16, mode, NormalSwizzleDirection::Inverse90Cw),
+            p16
+        );
+
+        let pf = [0.75f32, 0.25, 0.9, 1.0];
+        let fwdf = swizzle_normal_f32(pf, mode, NormalSwizzleDirection::Forward90Cw);
+        let invf = swizzle_normal_f32(fwdf, mode, NormalSwizzleDirection::Inverse90Cw);
+        for k in 0..4 {
+            assert!((invf[k] - pf[k]).abs() < 1e-6);
+        }
+
+        let v = [0.4f32, -0.3, 0.866];
+        let fwdv = swizzle_normal_vec(v, mode, NormalSwizzleDirection::Forward90Cw);
+        let invv = swizzle_normal_vec(fwdv, mode, NormalSwizzleDirection::Inverse90Cw);
+        for k in 0..3 {
+            assert!((invv[k] - v[k]).abs() < 1e-6);
+        }
+    }
+
+    // 2. ChannelTextureBinding validation, exact block-compressed VRAM calculation, and JSON/TPAT round-trip.
+    let img = solid_rgba(64, 64, [200, 100, 50, 255]);
+    let opts = Options {
+        page: PageConstraint {
+            limit: Extent::new(128, 128).unwrap(),
+            fixed: true,
+            shape: PageShape::PowerOfTwo,
+        },
+        ..Default::default()
+    };
+    let mut atlas = Atlas::pack(
+        &[SpriteInput::single(
+            "hero",
+            PixelView::from_rgba8(64, 64, &img).unwrap(),
+        )],
+        &opts,
+    )
+    .unwrap()
+    .atlas;
+
+    let uncomp_bytes = atlas.stats().estimated_gpu_bytes;
+    assert_eq!(uncomp_bytes, 128 * 128 * 4);
+
+    // Reject unknown channel, path traversal, wrong file count, and non-KTX2 array.
+    assert!(
+        atlas
+            .set_textures(vec![ChannelTextureBinding {
+                channel: "ghost".into(),
+                container: TextureContainer::Png,
+                gpu_format: GpuTextureFormat::Rgba8Srgb,
+                is_array: false,
+                files: vec!["atlas_0.png".into()],
+            }])
+            .is_err()
+    );
+    assert!(
+        atlas
+            .set_textures(vec![ChannelTextureBinding {
+                channel: "albedo".into(),
+                container: TextureContainer::Png,
+                gpu_format: GpuTextureFormat::Rgba8Srgb,
+                is_array: false,
+                files: vec!["../escape.png".into()],
+            }])
+            .is_err()
+    );
+    assert!(
+        atlas
+            .set_textures(vec![ChannelTextureBinding {
+                channel: "albedo".into(),
+                container: TextureContainer::Png,
+                gpu_format: GpuTextureFormat::Rgba8Srgb,
+                is_array: true,
+                files: vec!["atlas.png".into()],
+            }])
+            .is_err()
+    );
+    assert!(
+        atlas
+            .set_textures(vec![ChannelTextureBinding {
+                channel: "albedo".into(),
+                container: TextureContainer::Ktx2,
+                gpu_format: GpuTextureFormat::Bc7Srgb,
+                is_array: false,
+                files: vec!["a.ktx2".into(), "b.ktx2".into()],
+            }])
+            .is_err()
+    );
+
+    // Valid BC7 KTX2 Texture2DArray binding drops GPU memory estimate by exactly 4x!
+    atlas
+        .set_textures(vec![ChannelTextureBinding {
+            channel: "albedo".into(),
+            container: TextureContainer::Ktx2,
+            gpu_format: GpuTextureFormat::Bc7Srgb,
+            is_array: true,
+            files: vec!["atlas.ktx2".into()],
+        }])
+        .unwrap();
+    assert_eq!(atlas.stats().estimated_gpu_bytes, 128 * 128);
+    assert_eq!(
+        atlas.texture_binding("albedo").unwrap().gpu_format,
+        GpuTextureFormat::Bc7Srgb
+    );
+
+    // Exact round-trip in both TPAT binary and JSON v4.
+    let bin = atlas.to_bytes().unwrap();
+    assert_eq!(Atlas::from_bytes(&bin).unwrap(), atlas);
+    #[cfg(feature = "serde")]
+    {
+        let json = atlas.to_json_pretty().unwrap();
+        assert_eq!(Atlas::from_json(&json).unwrap(), atlas);
+    }
+
+    // Reject physically impossible container/format bindings (PNG+BC7, WebP+Rgba16).
+    assert!(
+        atlas
+            .set_textures(vec![ChannelTextureBinding {
+                channel: "albedo".into(),
+                container: TextureContainer::Png,
+                gpu_format: GpuTextureFormat::Bc7Srgb,
+                is_array: false,
+                files: vec!["atlas_0.png".into()],
+            }])
+            .is_err()
+    );
+    assert!(
+        atlas
+            .set_textures(vec![ChannelTextureBinding {
+                channel: "albedo".into(),
+                container: TextureContainer::Webp,
+                gpu_format: GpuTextureFormat::Rgba16Unorm,
+                is_array: false,
+                files: vec!["atlas_0.webp".into()],
+            }])
+            .is_err()
+    );
+}
+
+#[test]
+fn audit_wave3_preserve_rgba16_zero_rgb8_alpha_dedup_and_tiny_hdr_mip_mask() {
+    use tex_packer_core::compositing::{BlitParams, blit};
+    use tex_packer_core::sampling::GutterMode;
+    use tex_packer_core::{
+        ChannelSemantic, ChannelSpec, ColorSpace, NormalRotation, PixelBuffer, PixelFormat,
+        SamplingOptions, f32_to_f16,
+    };
+
+    // 1. Same-format Rgba16 NormalRotation::Preserve must preserve raw 0 without clamping to 1!
+    let mut src_n16 = PixelBuffer::new_zeroed(
+        Extent::new(2, 1).unwrap(),
+        PixelFormat::Rgba16,
+        ColorSpace::Linear,
+        1024,
+    )
+    .unwrap();
+    let px0 = [0u16, 32768, 65535, 65535];
+    let px1 = [65535u16, 0, 32768, 65535];
+    for (i, px) in [px0, px1].into_iter().enumerate() {
+        for (k, v) in px.into_iter().enumerate() {
+            src_n16.bytes_mut()[i * 8 + k * 2..i * 8 + k * 2 + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut dst_n16 = PixelBuffer::new_zeroed(
+        Extent::new(1, 2).unwrap(),
+        PixelFormat::Rgba16,
+        ColorSpace::Linear,
+        1024,
+    )
+    .unwrap();
+    blit(
+        src_n16.as_view(),
+        &mut dst_n16,
+        BlitParams {
+            src_rect: Rect::new(0, 0, 2, 1),
+            dst_x: 0,
+            dst_y: 0,
+            orientation: Orientation::Rotated90Cw,
+            extrude: 0,
+            gutter_mode: GutterMode::Transparent,
+            normal_rotation: Some(NormalRotation::Preserve),
+        },
+    )
+    .unwrap();
+    let r0 = u16::from_le_bytes([dst_n16.bytes()[0], dst_n16.bytes()[1]]);
+    assert_eq!(r0, 0, "Preserve 90° CW must preserve exact Rgba16 0 value");
+
+    // 2. Dedup with Rgba16F primary -> Rgb8 output target MUST keep distinct source-alpha sprites separate!
+    let mk_hdr = |a0: f32, a1: f32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        for a in [a0, a1] {
+            for c in [0.5f32, 0.5, 0.5, a] {
+                out.extend_from_slice(&f32_to_f16(c).to_le_bytes());
+            }
+        }
+        out
+    };
+    let p_a = mk_hdr(1.0, 0.0);
+    let p_b = mk_hdr(0.0, 1.0);
+    let orm = [10u8, 20, 30, 255, 240, 230, 220, 255];
+    let opts = Options {
+        trim: TrimMode::None,
+        deduplicate: true,
+        sampling: SamplingOptions {
+            mip_levels: 2,
+            mask_secondary_channels: true,
+            ..Default::default()
+        },
+        channels: vec![
+            ChannelSpec {
+                name: "albedo".into(),
+                format: PixelFormat::Rgb8,
+                semantic: ChannelSemantic::ColorSrgb,
+                default_fill: [0, 0, 0, 255],
+            },
+            ChannelSpec::orm(),
+        ],
+        ..Default::default()
+    };
+    let out = Atlas::pack(
+        &[
+            SpriteInput::multi("s0")
+                .channel("albedo", PixelView::from_rgba16f(2, 1, &p_a).unwrap())
+                .channel("orm", PixelView::from_rgba8(2, 1, &orm).unwrap()),
+            SpriteInput::multi("s1")
+                .channel("albedo", PixelView::from_rgba16f(2, 1, &p_b).unwrap())
+                .channel("orm", PixelView::from_rgba8(2, 1, &orm).unwrap()),
+        ],
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(
+        out.atlas.regions().len(),
+        2,
+        "identical RGB with different source alpha must not alias under Rgb8 primary + masked secondary PBR"
+    );
+
+    // 3. Tiny valid f16 alpha (2^-21 ≈ 4.77e-7 < 1e-6) must NOT fall back to unweighted average!
+    let tiny_a = tex_packer_core::f16_to_f32(f32_to_f16(2.0f32.powi(-21)));
+    assert!(tiny_a > 0.0 && tiny_a < 1e-6);
+    let mut hdr_nrm = PixelBuffer::new_zeroed(
+        Extent::new(2, 1).unwrap(),
+        PixelFormat::Rgba16F,
+        ColorSpace::Linear,
+        1024,
+    )
+    .unwrap();
+    // Pixel 0: tilted +X normal [1.0, 0.5, 0.5, 1.0] (visible with tiny_a), Pixel 1: flat +Z [0.5, 0.5, 1.0, 1.0] (masked out).
+    hdr_nrm
+        .format()
+        .write_pixel_rgba_f32(hdr_nrm.bytes_mut(), 0, [1.0, 0.5, 0.5, 1.0]);
+    hdr_nrm
+        .format()
+        .write_pixel_rgba_f32(hdr_nrm.bytes_mut(), 1, [0.5, 0.5, 1.0, 1.0]);
+    // Exercise tiny_a through full Atlas::pack Rgba16F primary alpha mask -> Rgba16F normal mip!
+    let primary_tiny = mk_hdr(tiny_a, 0.0);
+    let tiny_opts = Options {
+        trim: TrimMode::None,
+        sampling: SamplingOptions {
+            mip_levels: 2,
+            alpha_bleed: false,
+            mask_secondary_channels: true,
+            ..Default::default()
+        },
+        channels: vec![
+            ChannelSpec {
+                name: "albedo".into(),
+                format: PixelFormat::Rgba16F,
+                semantic: ChannelSemantic::ColorSrgb,
+                default_fill: [0, 0, 0, 0],
+            },
+            ChannelSpec {
+                name: "normal".into(),
+                format: PixelFormat::Rgba16F,
+                semantic: ChannelSemantic::TangentNormal {
+                    rotation: NormalRotation::Disallow,
+                },
+                default_fill: [128, 128, 255, 255],
+            },
+        ],
+        ..Default::default()
+    };
+    let tiny_out = Atlas::pack(
+        &[SpriteInput::multi("tiny")
+            .channel(
+                "albedo",
+                PixelView::from_rgba16f(2, 1, &primary_tiny).unwrap(),
+            )
+            .channel("normal", hdr_nrm.as_view())],
+        &tiny_opts,
+    )
+    .unwrap();
+    let sv = tiny_out.atlas.sprite("tiny").unwrap();
+    let n_mip1 = &tiny_out.page(0, "normal").unwrap().mips[1];
+    let n_px = n_mip1
+        .as_view()
+        .pixel_rgba_f32(sv.content().x / 2, sv.content().y / 2);
+    assert!(
+        n_px[0] > 0.95,
+        "tiny f16 alpha 2^-21 must preserve +X tilted normal instead of defaulting to flat +Z, got {:?}",
+        n_px
+    );
 }

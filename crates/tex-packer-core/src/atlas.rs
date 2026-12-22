@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
 use tex_packer_layout::{
@@ -5,8 +6,8 @@ use tex_packer_layout::{
 };
 
 use crate::channel::{ChannelSpec, SpriteInput};
-use crate::error::Result;
-use crate::pixel::{DEFAULT_MAX_BUFFER_BYTES, PixelBuffer};
+use crate::error::{Result, TexPackerError};
+use crate::pixel::{ColorSpace, DEFAULT_MAX_BUFFER_BYTES, PixelBuffer, PixelFormat};
 use crate::polygon::{PolygonOptions, SpritePolygon};
 use crate::prepare::PreparedAtlas;
 use crate::sampling::SamplingOptions;
@@ -425,11 +426,6 @@ impl<'a> SpriteView<'a> {
     }
 }
 
-#[cfg(feature = "serde")]
-fn default_meta_true() -> bool {
-    true
-}
-
 /// Descriptive run metadata preserved in native v4 atlas documents.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(
@@ -443,9 +439,7 @@ pub struct AtlasMeta {
     pub spacing: [u32; 4], // [border, gap, extrude, align]
     pub mip_levels: u32,
     pub alpha_bleed: bool,
-    #[cfg_attr(feature = "serde", serde(default))]
     pub bleed_threshold: u8,
-    #[cfg_attr(feature = "serde", serde(default = "default_meta_true"))]
     pub mask_secondary_channels: bool,
     pub premultiplied_alpha: bool,
 }
@@ -481,8 +475,252 @@ pub struct AtlasStats {
     pub allocation_area: u128,
     pub content_occupancy: f64,
     pub allocation_occupancy: f64,
-    /// Estimated uncompressed GPU texture bytes across all pages, channels, and mip levels.
+    /// Estimated GPU texture bytes across all pages, channels, and mip levels.
+    ///
+    /// Uses exact block-compressed byte sizes when [`Atlas::textures`] records concrete
+    /// [`GpuTextureFormat`] bindings, falling back to uncompressed [`PixelFormat`] sizes
+    /// for in-memory / unpublished atlases.
     pub estimated_gpu_bytes: u128,
+}
+
+/// Encoded texture container format written alongside an [`Atlas`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum TextureContainer {
+    Png,
+    Webp,
+    Ktx2,
+}
+
+impl TextureContainer {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Webp => "webp",
+            Self::Ktx2 => "ktx2",
+        }
+    }
+}
+
+/// Concrete GPU texture storage format for a published atlas channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum GpuTextureFormat {
+    R8Unorm,
+    R8Srgb,
+    Rg8Unorm,
+    Rg8Srgb,
+    Rgb8Unorm,
+    Rgb8Srgb,
+    Rgba8Unorm,
+    Rgba8Srgb,
+    Bgra8Unorm,
+    Bgra8Srgb,
+    R16Unorm,
+    Rgba16Unorm,
+    Rgba16Srgb,
+    Rgba16Float,
+    Bc4Unorm,
+    Bc5Unorm,
+    Bc6hUfloat,
+    Bc7Unorm,
+    Bc7Srgb,
+    Uastc,
+    Astc4x4Unorm,
+    Astc4x4Srgb,
+}
+
+impl GpuTextureFormat {
+    /// Maps an uncompressed `(PixelFormat, ColorSpace)` pair to its GPU texture format.
+    #[inline]
+    pub const fn from_uncompressed(format: PixelFormat, color_space: ColorSpace) -> Self {
+        match (format, color_space) {
+            (PixelFormat::R8, ColorSpace::Linear) => Self::R8Unorm,
+            (PixelFormat::R8, ColorSpace::Srgb) => Self::R8Srgb,
+            (PixelFormat::Rg8, ColorSpace::Linear) => Self::Rg8Unorm,
+            (PixelFormat::Rg8, ColorSpace::Srgb) => Self::Rg8Srgb,
+            (PixelFormat::Rgb8, ColorSpace::Linear) => Self::Rgb8Unorm,
+            (PixelFormat::Rgb8, ColorSpace::Srgb) => Self::Rgb8Srgb,
+            (PixelFormat::Rgba8, ColorSpace::Linear) => Self::Rgba8Unorm,
+            (PixelFormat::Rgba8, ColorSpace::Srgb) => Self::Rgba8Srgb,
+            (PixelFormat::Bgra8, ColorSpace::Linear) => Self::Bgra8Unorm,
+            (PixelFormat::Bgra8, ColorSpace::Srgb) => Self::Bgra8Srgb,
+            (PixelFormat::R16, _) => Self::R16Unorm,
+            (PixelFormat::Rgba16, ColorSpace::Linear) => Self::Rgba16Unorm,
+            (PixelFormat::Rgba16, ColorSpace::Srgb) => Self::Rgba16Srgb,
+            (PixelFormat::Rgba16F, _) => Self::Rgba16Float,
+        }
+    }
+
+    #[inline]
+    pub const fn is_block_compressed(self) -> bool {
+        matches!(
+            self,
+            Self::Bc4Unorm
+                | Self::Bc5Unorm
+                | Self::Bc6hUfloat
+                | Self::Bc7Unorm
+                | Self::Bc7Srgb
+                | Self::Uastc
+                | Self::Astc4x4Unorm
+                | Self::Astc4x4Srgb
+        )
+    }
+
+    /// Texel block footprint `(width, height)` in pixels (`(4, 4)` for 4×4 block formats, `(1, 1)` otherwise).
+    #[inline]
+    pub const fn block_footprint(self) -> (u32, u32) {
+        if self.is_block_compressed() {
+            (4, 4)
+        } else {
+            (1, 1)
+        }
+    }
+
+    /// Bytes occupied by one texel block (or one pixel for uncompressed formats).
+    #[inline]
+    pub const fn block_bytes(self) -> u128 {
+        match self {
+            Self::R8Unorm | Self::R8Srgb => 1,
+            Self::Rg8Unorm | Self::Rg8Srgb | Self::R16Unorm => 2,
+            Self::Rgb8Unorm | Self::Rgb8Srgb => 3,
+            Self::Rgba8Unorm | Self::Rgba8Srgb | Self::Bgra8Unorm | Self::Bgra8Srgb => 4,
+            Self::Rgba16Unorm | Self::Rgba16Srgb | Self::Rgba16Float | Self::Bc4Unorm => 8,
+            Self::Bc5Unorm
+            | Self::Bc6hUfloat
+            | Self::Bc7Unorm
+            | Self::Bc7Srgb
+            | Self::Uastc
+            | Self::Astc4x4Unorm
+            | Self::Astc4x4Srgb => 16,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::R8Unorm => "R8_UNORM",
+            Self::R8Srgb => "R8_SRGB",
+            Self::Rg8Unorm => "RG8_UNORM",
+            Self::Rg8Srgb => "RG8_SRGB",
+            Self::Rgb8Unorm => "RGB8_UNORM",
+            Self::Rgb8Srgb => "RGB8_SRGB",
+            Self::Rgba8Unorm => "RGBA8_UNORM",
+            Self::Rgba8Srgb => "RGBA8_SRGB",
+            Self::Bgra8Unorm => "BGRA8_UNORM",
+            Self::Bgra8Srgb => "BGRA8_SRGB",
+            Self::R16Unorm => "R16_UNORM",
+            Self::Rgba16Unorm => "RGBA16_UNORM",
+            Self::Rgba16Srgb => "RGBA16_SRGB",
+            Self::Rgba16Float => "RGBA16_FLOAT",
+            Self::Bc4Unorm => "BC4_UNORM",
+            Self::Bc5Unorm => "BC5_UNORM",
+            Self::Bc6hUfloat => "BC6H_UFLOAT",
+            Self::Bc7Unorm => "BC7_UNORM",
+            Self::Bc7Srgb => "BC7_SRGB",
+            Self::Uastc => "UASTC",
+            Self::Astc4x4Unorm => "ASTC4X4_UNORM",
+            Self::Astc4x4Srgb => "ASTC4X4_SRGB",
+        }
+    }
+
+    /// Estimates exact GPU texture bytes for a 2D surface `(width × height)` across `mip_levels`,
+    /// rounding each mip level up to [`Self::block_footprint`].
+    #[inline]
+    pub fn estimate_gpu_bytes(self, width: u32, height: u32, mip_levels: u32) -> u128 {
+        let (bw, bh) = self.block_footprint();
+        let bbytes = self.block_bytes();
+        let mut mw = width.max(1);
+        let mut mh = height.max(1);
+        let mut total = 0u128;
+        for _ in 0..mip_levels.max(1) {
+            let bx = (mw as u128).div_ceil(bw as u128);
+            let by = (mh as u128).div_ceil(bh as u128);
+            total = total.saturating_add(bx.saturating_mul(by).saturating_mul(bbytes));
+            mw = (mw / 2).max(1);
+            mh = (mh / 2).max(1);
+        }
+        total
+    }
+}
+
+/// Concrete published texture asset binding for one [`Atlas`] channel.
+///
+/// Allows game engines, `inspect`, `diff`, and `unpack` to discover exact filenames, container
+/// type, `Texture2DArray` layout, and GPU storage format without directory guessing.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct ChannelTextureBinding {
+    /// Channel name matching an entry in [`Atlas::channels`].
+    pub channel: String,
+    /// Encoded container written on disk (`png`, `webp`, or `ktx2`).
+    pub container: TextureContainer,
+    /// Concrete GPU storage format (uncompressed or block-compressed).
+    pub gpu_format: GpuTextureFormat,
+    /// `true` when all pages are packed into a single KTX2 `Texture2DArray` file (`files.len() == 1`).
+    pub is_array: bool,
+    /// Relative texture filenames (1 file when `is_array == true`, otherwise 1 mip-0 file per page).
+    pub files: Vec<String>,
+}
+
+/// Playback direction for an [`AnimationClip`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+pub enum AnimationDirection {
+    #[default]
+    Forward,
+    Reverse,
+    PingPong,
+    PingPongReverse,
+}
+
+/// One timed frame inside an [`AnimationClip`], indexing [`Atlas::sprite_infos`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct AnimationFrame {
+    pub sprite_index: u32,
+    pub duration_ms: u32,
+}
+
+/// Named Flipbook / Aseprite / sprite-sheet animation clip stored in [`Atlas`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(deny_unknown_fields)
+)]
+pub struct AnimationClip {
+    pub name: Box<str>,
+    pub frames: Vec<AnimationFrame>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub direction: AnimationDirection,
+    /// `None` means loop indefinitely; `Some(n)` repeats `n` times.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub repeat: Option<u32>,
 }
 
 /// Compact, validated, flat-array texture atlas model.
@@ -493,6 +731,8 @@ pub struct Atlas {
     pub(crate) sprites: Vec<SpriteInfo>,
     pub(crate) channels: Vec<ChannelSpec>,
     pub(crate) meta: AtlasMeta,
+    pub(crate) animations: Vec<AnimationClip>,
+    pub(crate) textures: Vec<ChannelTextureBinding>,
 }
 
 impl Atlas {
@@ -540,6 +780,332 @@ impl Atlas {
     #[inline]
     pub fn meta(&self) -> &AtlasMeta {
         &self.meta
+    }
+
+    #[inline]
+    pub fn animations(&self) -> &[AnimationClip] {
+        &self.animations
+    }
+
+    /// Returns concrete published texture asset bindings per channel (empty for unpublished in-memory atlases).
+    #[inline]
+    pub fn textures(&self) -> &[ChannelTextureBinding] {
+        &self.textures
+    }
+
+    /// Looks up the published [`ChannelTextureBinding`] for `channel_name`, if recorded.
+    pub fn texture_binding(&self, channel_name: &str) -> Option<&ChannelTextureBinding> {
+        self.textures.iter().find(|t| t.channel == channel_name)
+    }
+
+    /// Replaces the published texture bindings after validating channel membership, uniqueness,
+    /// container/format compatibility, array uniformity, relative filename safety, and file-count invariants.
+    pub fn set_textures(&mut self, textures: Vec<ChannelTextureBinding>) -> Result<()> {
+        validate_textures(&textures, &self.channels, &self.pages)?;
+        self.textures = textures;
+        Ok(())
+    }
+
+    /// Clears recorded texture bindings (e.g. when reusing a cached layout for a dry-run preview).
+    pub fn clear_textures(&mut self) {
+        self.textures.clear();
+    }
+
+    /// Looks up an [`AnimationClip`] by name.
+    pub fn animation(&self, name: &str) -> Option<&AnimationClip> {
+        self.animations.iter().find(|c| c.name.as_ref() == name)
+    }
+
+    /// Replaces the atlas animation table after validating unique non-empty names and in-bounds
+    /// frame sprite indices.
+    pub fn set_animations(&mut self, clips: Vec<AnimationClip>) -> Result<()> {
+        validate_animations(&clips, self.sprites.len())?;
+        self.animations = clips;
+        Ok(())
+    }
+
+    /// Returns `Some(page_index)` iff every frame of `clip` resides on the same atlas page
+    /// (ideal for single-texture Flipbook batching).
+    pub fn animation_page_index(&self, clip: &AnimationClip) -> Option<u32> {
+        let first = clip.frames.first()?;
+        let page = self
+            .sprites
+            .get(first.sprite_index as usize)
+            .and_then(|s| self.regions.get(s.region_index as usize))?
+            .page_index;
+        for f in &clip.frames[1..] {
+            let p = self
+                .sprites
+                .get(f.sprite_index as usize)
+                .and_then(|s| self.regions.get(s.region_index as usize))?
+                .page_index;
+            if p != page {
+                return None;
+            }
+        }
+        Some(page)
+    }
+
+    /// Validates all geometric, reference, overlap, channel, animation, and texture-binding invariants
+    /// and constructs an [`Atlas`]. Shared by both Native JSON v4 and Binary `TPAT` decoders.
+    pub(crate) fn from_validated_parts(
+        meta: AtlasMeta,
+        channels: Vec<ChannelSpec>,
+        pages: Vec<PageInfo>,
+        regions: Vec<Region>,
+        sprites: Vec<SpriteInfo>,
+        animations: Vec<AnimationClip>,
+        textures: Vec<ChannelTextureBinding>,
+    ) -> Result<Self> {
+        if channels.is_empty() {
+            return Err(TexPackerError::InvalidDocument {
+                reason: "channels must not be empty".into(),
+            });
+        }
+        if meta.mip_levels == 0 || meta.mip_levels > 16 {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "meta.mip_levels {} out of valid range 1..=16",
+                    meta.mip_levels
+                ),
+            });
+        }
+        if meta.spacing[3] == 0 {
+            return Err(TexPackerError::InvalidDocument {
+                reason: "meta.spacing[3] (align) must be >= 1".into(),
+            });
+        }
+        let border = meta.spacing[0];
+        let extrude = meta.spacing[2];
+        if border.checked_mul(2).is_none() || extrude.checked_mul(2).is_none() {
+            return Err(TexPackerError::InvalidDocument {
+                reason: "meta.spacing border/extrude arithmetic overflow".into(),
+            });
+        }
+        let mut seen_channels = HashSet::with_capacity(channels.len());
+        for ch in &channels {
+            if ch.name.trim().is_empty() {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: "channel name must not be empty".into(),
+                });
+            }
+            if !seen_channels.insert(ch.name.as_str()) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("duplicate channel '{}'", ch.name),
+                });
+            }
+            if matches!(
+                ch.semantic,
+                crate::channel::ChannelSemantic::TangentNormal { .. }
+            ) && matches!(
+                ch.format,
+                crate::pixel::PixelFormat::R8 | crate::pixel::PixelFormat::R16
+            ) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "channel '{}' cannot use single-channel {:?} format for TangentNormal",
+                        ch.name, ch.format
+                    ),
+                });
+            }
+        }
+
+        let mut expected_region_cursor = 0usize;
+        for (idx, p) in pages.iter().enumerate() {
+            if p.index as usize != idx {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("page index {} does not match position {idx}", p.index),
+                });
+            }
+            let max_mips = crate::sampling::SamplingOptions::max_mip_levels_for(p.size);
+            if meta.mip_levels > max_mips {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "meta.mip_levels {} exceeds maximum full mip chain ({max_mips}) for page {idx} ({}x{})",
+                        meta.mip_levels,
+                        p.size.width(),
+                        p.size.height()
+                    ),
+                });
+            }
+            if p.regions_range.start != expected_region_cursor
+                || p.regions_range.start > p.regions_range.end
+                || p.regions_range.end > regions.len()
+            {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "page {idx} region range {:?} is non-contiguous or out of bounds (expected start {expected_region_cursor}, total {})",
+                        p.regions_range,
+                        regions.len()
+                    ),
+                });
+            }
+            expected_region_cursor = p.regions_range.end;
+        }
+        if expected_region_cursor != regions.len() {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "page region ranges end at {expected_region_cursor} but document has {} regions",
+                    regions.len()
+                ),
+            });
+        }
+
+        let mut per_page_allocs: Vec<Vec<Rect>> = vec![Vec::new(); pages.len()];
+        for (r_idx, r) in regions.iter().enumerate() {
+            let Some(page) = pages.get(r.page_index as usize) else {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("region {r_idx} references missing page {}", r.page_index),
+                });
+            };
+            if !page.regions_range.contains(&r_idx) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "region {r_idx} claims page {} whose range is {:?}",
+                        r.page_index, page.regions_range
+                    ),
+                });
+            }
+            let page_bounds = Rect::from_extent(0, 0, page.size);
+            if r.content.is_empty() || r.allocation.is_empty() {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("region {r_idx} has empty content or allocation rect"),
+                });
+            }
+            if !r.allocation.contains(&r.content) || !page_bounds.contains(&r.allocation) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("region {r_idx} violates containment bounds"),
+                });
+            }
+            let extrude_u64 = extrude as u64;
+            let border_u64 = border as u64;
+            if (r.content.x as u64) < (r.allocation.x as u64) + extrude_u64
+                || (r.content.y as u64) < (r.allocation.y as u64) + extrude_u64
+                || r.content.end_x() + extrude_u64 > r.allocation.end_x()
+                || r.content.end_y() + extrude_u64 > r.allocation.end_y()
+            {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "region {r_idx} allocation {:?} does not enclose content {:?} expanded by extrude {extrude}",
+                        r.allocation, r.content
+                    ),
+                });
+            }
+            if (r.allocation.x as u64) < border_u64
+                || (r.allocation.y as u64) < border_u64
+                || r.allocation.end_x() + border_u64 > page.size.width() as u64
+                || r.allocation.end_y() + border_u64 > page.size.height() as u64
+            {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "region {r_idx} allocation {:?} violates page border {border}",
+                        r.allocation
+                    ),
+                });
+            }
+            per_page_allocs[r.page_index as usize].push(r.allocation);
+        }
+
+        for (page_idx, allocs) in per_page_allocs.iter().enumerate() {
+            if has_overlap(allocs) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("page {page_idx} contains overlapping region allocations"),
+                });
+            }
+        }
+
+        let mut ref_counts = vec![0usize; regions.len()];
+        for (s_idx, s) in sprites.iter().enumerate() {
+            if s.key.is_empty() {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("sprite {s_idx} has empty key"),
+                });
+            }
+            if let Some(p) = s.pivot
+                && (!p[0].is_finite() || !p[1].is_finite())
+            {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("sprite '{}' has non-finite pivot", s.key),
+                });
+            }
+            if let Some(ref poly) = s.polygon {
+                let cw = s.source.crop.w as f32;
+                let ch = s.source.crop.h as f32;
+                let invalid_poly = poly.vertices.len() < 3
+                    || poly.vertices.len() > u16::MAX as usize
+                    || !poly.area.is_finite()
+                    || poly.area <= 0.0
+                    || !poly.area_savings.is_finite()
+                    || !(0.0..=1.0).contains(&poly.area_savings)
+                    || poly.vertices.iter().any(|&[vx, vy]| {
+                        !vx.is_finite()
+                            || !vy.is_finite()
+                            || vx < 0.0
+                            || vy < 0.0
+                            || vx > cw
+                            || vy > ch
+                    });
+                if invalid_poly {
+                    return Err(TexPackerError::InvalidDocument {
+                        reason: format!("sprite '{}' has invalid polygon geometry", s.key),
+                    });
+                }
+            }
+            let Some(region) = regions.get(s.region_index as usize) else {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "sprite {s_idx} ('{}') references missing region {}",
+                        s.key, s.region_index
+                    ),
+                });
+            };
+            let crop = s.source.crop;
+            if !Rect::from_extent(0, 0, s.source.original).contains(&crop) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!("sprite '{}' crop escapes source_size", s.key),
+                });
+            }
+            let expected = region
+                .orientation
+                .apply(Extent::new(crop.w, crop.h).map_err(|e| {
+                    TexPackerError::InvalidDocument {
+                        reason: e.to_string(),
+                    }
+                })?);
+            if (region.content.w, region.content.h) != expected.as_tuple() {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "sprite '{}' crop {}x{} mismatches region {}x{} ({:?})",
+                        s.key,
+                        crop.w,
+                        crop.h,
+                        region.content.w,
+                        region.content.h,
+                        region.orientation
+                    ),
+                });
+            }
+            ref_counts[s.region_index as usize] += 1;
+        }
+
+        if let Some(orphan) = ref_counts.iter().position(|&c| c == 0) {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!("region {orphan} is unreferenced by any sprite"),
+            });
+        }
+
+        validate_animations(&animations, sprites.len())?;
+        validate_textures(&textures, &channels, &pages)?;
+
+        Ok(Self {
+            pages,
+            regions,
+            sprites,
+            channels,
+            meta,
+            animations,
+            textures,
+        })
     }
 
     /// Iterates every logical sprite in original input order joined with its physical region.
@@ -591,20 +1157,19 @@ impl Atlas {
         }
         let num_trimmed_sprites = self.sprites.iter().filter(|s| s.trimmed()).count();
 
-        let bytes_per_pixel_total: u128 = self
-            .channels
-            .iter()
-            .map(|c| c.format.bytes_per_pixel() as u128)
-            .sum();
         let mip_levels = self.meta.mip_levels.max(1);
         let mut estimated_gpu_bytes = 0u128;
-        for page in &self.pages {
-            let mut mw = page.size.width();
-            let mut mh = page.size.height();
-            for _ in 0..mip_levels {
-                estimated_gpu_bytes += mw as u128 * mh as u128 * bytes_per_pixel_total;
-                mw = (mw / 2).max(1);
-                mh = (mh / 2).max(1);
+        for ch in &self.channels {
+            let gpu_fmt = self
+                .texture_binding(&ch.name)
+                .map(|b| b.gpu_format)
+                .unwrap_or_else(|| {
+                    GpuTextureFormat::from_uncompressed(ch.format, ch.semantic.color_space())
+                });
+            for page in &self.pages {
+                estimated_gpu_bytes = estimated_gpu_bytes.saturating_add(
+                    gpu_fmt.estimate_gpu_bytes(page.size.width(), page.size.height(), mip_levels),
+                );
             }
         }
 
@@ -675,4 +1240,176 @@ impl PackOutput {
     pub fn stats(&self) -> AtlasStats {
         self.atlas.stats()
     }
+}
+
+fn validate_textures(
+    textures: &[ChannelTextureBinding],
+    channels: &[ChannelSpec],
+    pages: &[PageInfo],
+) -> Result<()> {
+    let page_count = pages.len();
+    let valid_channels: HashSet<&str> = channels.iter().map(|c| c.name.as_str()).collect();
+    let mut seen = HashSet::with_capacity(textures.len());
+    for (idx, binding) in textures.iter().enumerate() {
+        if !valid_channels.contains(binding.channel.as_str()) {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "texture binding {idx} references unknown channel '{}'",
+                    binding.channel
+                ),
+            });
+        }
+        if !seen.insert(binding.channel.as_str()) {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "duplicate texture binding for channel '{}'",
+                    binding.channel
+                ),
+            });
+        }
+        let format_supported = match binding.container {
+            TextureContainer::Ktx2 => true,
+            TextureContainer::Png => {
+                !binding.gpu_format.is_block_compressed()
+                    && binding.gpu_format != GpuTextureFormat::Rgba16Float
+            }
+            TextureContainer::Webp => {
+                !binding.gpu_format.is_block_compressed()
+                    && !matches!(
+                        binding.gpu_format,
+                        GpuTextureFormat::R16Unorm
+                            | GpuTextureFormat::Rgba16Unorm
+                            | GpuTextureFormat::Rgba16Srgb
+                            | GpuTextureFormat::Rgba16Float
+                    )
+            }
+        };
+        if !format_supported {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "texture binding for channel '{}' pairs incompatible container {:?} with gpu_format {:?}",
+                    binding.channel, binding.container, binding.gpu_format
+                ),
+            });
+        }
+        if binding.is_array && binding.container != TextureContainer::Ktx2 {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "texture binding for channel '{}' sets is_array=true with non-KTX2 container {:?}",
+                    binding.channel, binding.container
+                ),
+            });
+        }
+        if binding.is_array
+            && let Some(first_size) = pages.first().map(|p| p.size)
+            && pages.iter().any(|p| p.size != first_size)
+        {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "texture binding for channel '{}' sets is_array=true but pages have non-uniform dimensions",
+                    binding.channel
+                ),
+            });
+        }
+        let expected_files = if page_count == 0 {
+            0
+        } else if binding.is_array {
+            1
+        } else {
+            page_count
+        };
+        if binding.files.len() != expected_files {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!(
+                    "texture binding for channel '{}' lists {} file(s), expected {expected_files}",
+                    binding.channel,
+                    binding.files.len()
+                ),
+            });
+        }
+        for file in &binding.files {
+            if !is_safe_relative_filename(file) {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "texture binding for channel '{}' contains unsafe filename '{file}'",
+                        binding.channel
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_safe_relative_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control())
+}
+
+fn validate_animations(clips: &[AnimationClip], sprite_count: usize) -> Result<()> {
+    let mut seen = HashSet::with_capacity(clips.len());
+    for (idx, clip) in clips.iter().enumerate() {
+        if clip.name.trim().is_empty() {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!("animation {idx} has empty name"),
+            });
+        }
+        if !seen.insert(clip.name.as_ref()) {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!("duplicate animation clip '{}'", clip.name),
+            });
+        }
+        if clip.frames.is_empty() {
+            return Err(TexPackerError::InvalidDocument {
+                reason: format!("animation clip '{}' has zero frames", clip.name),
+            });
+        }
+        for (f_idx, frame) in clip.frames.iter().enumerate() {
+            if frame.sprite_index as usize >= sprite_count {
+                return Err(TexPackerError::InvalidDocument {
+                    reason: format!(
+                        "animation '{}' frame {f_idx} references out-of-bounds sprite_index {} (total {sprite_count})",
+                        clip.name, frame.sprite_index
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_overlap(rects: &[Rect]) -> bool {
+    if rects.len() < 2 {
+        return false;
+    }
+    let mut events = Vec::with_capacity(rects.len() * 2);
+    for (i, r) in rects.iter().enumerate() {
+        events.push((r.x as u64, true, i));
+        events.push((r.end_x(), false, i));
+    }
+    events.sort_unstable_by_key(|&(x, starts, i)| (x, starts, i));
+    let mut active: BTreeMap<u32, usize> = BTreeMap::new();
+    for (_, starts, i) in events {
+        let r = rects[i];
+        if !starts {
+            active.remove(&r.y);
+            continue;
+        }
+        if let Some((_, &prev)) = active.range(..=r.y).next_back()
+            && r.intersects(&rects[prev])
+        {
+            return true;
+        }
+        if let Some((_, &next)) = active.range(r.y..).next()
+            && r.intersects(&rects[next])
+        {
+            return true;
+        }
+        active.insert(r.y, i);
+    }
+    false
 }

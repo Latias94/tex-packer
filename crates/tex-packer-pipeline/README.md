@@ -1,15 +1,15 @@
 # tex-packer-pipeline
 
-Shared offline texture atlas build pipeline powering `tex-packer-cli` and `tex-packer-gui`.
+Shared offline texture atlas build pipeline powering `tex-packer-cli` and `tex-packer-gui` (MSRV Rust 1.98).
 
 ## Capabilities
 
 - Strict `atlas.toml` manifest parsing (`#[serde(deny_unknown_fields)]`), 6 engine-contract-honest `AtlasPreset` profiles, deterministic `advise_directory` / `advise_decoded_assets` asset diagnostics, CLI override merging, and relative path rebasing
-- Deterministic sorted asset discovery with automatic pruning of nested output/cache directories and multi-channel PBR suffix pairing (`_n`, `_orm`, etc.)
-- Parallel image decoding (with TGA extension fallback and pre-decode buffer-limit checks) into `Arc`-shared `PixelBuffer`s
-- BLAKE3 content-addressed layout and `.blob` page caching plus UV-stable incremental packing
-- Parallel PNG, lossless WebP, and uncompressed **KTX2 v2.0** (full artifact-free per-sprite mip chains for direct GPU upload or `toktx` block compression) encoding
-- Semantic atlas diffing (`AtlasDiff`) and transactional output publishing with input-overwrite rejection and hash-verified stale artifact cleanup
+- Rich asset authoring: deterministic sorted discovery, automatic output/cache pruning, multi-channel PBR suffix pairing (`_n`, `_orm`, `_e`), ordered `[[sprite_rules]]` globs, `<stem>.meta.toml` sidecars, Android `.9.png` guide parsing & stripping, uniform `[sources.grid]` sprite-sheet slicing, and a pure-Rust zero-unsafe Aseprite (`.ase`/`.aseprite`) binary reader
+- Parallel image decoding (8-bit, 16-bit PNG, OpenEXR/HDR, TGA extension fallback, pre-decode memory guards) into `Arc`-shared `PixelBuffer`s
+- BLAKE3 content-addressed layout and per-channel `.blob` page caching plus UV-stable incremental packing
+- Parallel PNG (8-bit & 16-bit), lossless WebP, and **KTX2 v2.0** encoding — including single-file `Texture2DArray` and pure-Rust deterministic **BC4 / BC5 / BC6H / BC7** block compression (plus optional external `toktx` UASTC/ASTC 4×4 bridge)
+- Zero-dependency typed Rust binding generation (`SpriteId` + `AnimationId`), lossless atlas unpacking (`unpack_atlas` for JSON/`TPAT` + PNG/WebP/KTX2 2D & Array), semantic diffing (`AtlasDiff`), and transactional output publishing with overwrite protection and hash-verified stale artifact cleanup
 
 ## Example
 

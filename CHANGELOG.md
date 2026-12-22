@@ -2,6 +2,46 @@
 
 All notable changes to `tex-packer` are documented in this file. The project follows `0.x` minor releases.
 
+## v0.6.0 - 2026-12-22
+
+`v0.6.0` transforms `tex-packer` into an end-to-end game-engine atlas toolchain: engine-grade PBR edge/mip fidelity, 16-bit & HDR pipelines, Aseprite/grid/`.9.png`/rules authoring, single-file KTX2 `Texture2DArray` with pure-Rust BC4/BC5/BC6H/BC7 GPU block compression, zero-dependency `TPAT` v1 binary metadata, typed Rust binding generation, atlas unpacking, and full LRU + multi-channel + in-place growth in `RuntimeAtlas`.
+
+### Added
+
+- **Layout & Dynamic Growth (`tex-packer-layout`)**:
+  - Added `LayoutItem::with_page_group(u32)` and co-page affinity packing so flipbook animation sets stay on one atlas page (failing loudly with `LayoutError::GroupTooLarge` when a single group exceeds page capacity).
+  - Added zero-invalidation in-place `grow(new_size)` across all three dynamic 2D allocators (`BucketedShelf`, `SplitTreeGuillotine`, `QuadtreeBuddy`), preserving every live `AllocToken` and top-left `Rect` coordinate for lazy GPU glyph atlases (`512² → 1024² → 2048²`).
+- **Engine-Grade PBR, 16-bit/HDR, Geometry Helpers & Binary `TPAT` (`tex-packer-core`)**:
+  - Added `PixelFormat::{R16, Rgba16, Rgba16F}` with pure-Rust IEEE-754 binary16 `f16_to_f32` / `f32_to_f16` (bit-exact round-to-nearest-even including subnormal boundaries), `ChannelSpec::height_r16`, `ChannelSpec::emissive_hdr`, and full 16-bit/HDR linear-light alpha bleeding, masked dilation, premultiply, mipmap generation (preserving `> 1.0` HDR energy), and zero-heap-alloc streaming deduplication.
+  - Added secondary PBR channel silhouette masking (`SamplingOptions::mask_secondary_channels`, default `true`): dilates Normal / ORM / Emissive outside the primary albedo silhouette (with unit-normal renormalization) and weights secondary mipmaps by full-precision primary alpha to eliminate HD-2D edge halos and flattened normals.
+  - Added explicit tangent-space normal rotation conventions `NormalRotation::{Disallow, SwizzleDirectX, SwizzleOpenGl, Preserve}` with exact `128`-centered (8-bit) and `32768`-centered (16-bit) reflection symmetry so flat normals stay invariant under 90° CW rotation.
+  - Upgraded `alpha_bleed_rgba` to linear-light averaging with configurable `bleed_threshold` (defaulting to `TrimMode::Alpha::threshold`) and reusable `BleedScratch`.
+  - Added `SpriteView` engine geometry helpers: `uv_quad(UvOrigin)`, `trimmed_pivot()`, `trimmed_nine_slice()`, and `polygon_mesh(UvOrigin, pivot)` with `PolygonOptions::inflate_px` and clipped edge-reduction fallback.
+  - Added first-class `AnimationClip`, `AnimationFrame`, `AnimationDirection`, `Atlas::animations/animation/set_animations/animation_page_index`, published texture bindings (`ChannelTextureBinding`, `TextureContainer`, `GpuTextureFormat`, `Atlas::textures/texture_binding/set_textures` with exact BCn/ASTC block-compressed `Atlas::stats().estimated_gpu_bytes`), and Native Schema v4 ([`schemas/tex-packer-atlas-document-v4.schema.json`](schemas/tex-packer-atlas-document-v4.schema.json)).
+  - Added zero-dependency compact binary **`TPAT` v1** persistence (`Atlas::to_bytes` / `Atlas::from_bytes`, works under `--no-default-features` and `wasm32-unknown-unknown`) sharing unified invariant validation (`Atlas::from_validated_parts`) with JSON v4.
+  - Upgraded `RuntimeAtlas` with lazy in-place page growth (`RuntimeAtlasOptions::glyph_atlas`, `grow_page`, `AtlasUpdate::ResizePage`), frame-clock LRU eviction (`begin_frame`, `touch`, `evict_lru`, `evict_lru_immediate`, `evict_lru_for_area`), synchronized multi-channel PBR pages (`RuntimeAtlasOptions::multi_channel`, `insert_channels`, `update_channel`, `update_channels`, `page_channel_pixels`), `WGPU_COPY_BYTES_PER_ROW_ALIGNMENT` + `align_upload_rows`, and a runnable FIFO staging-buffer `examples/wgpu_runtime_atlas.rs`.
+- **Authoring Pipeline, GPU Block Compression, Codegen & Unpack (`tex-packer-pipeline`)**:
+  - Added pure-Rust zero-unsafe Aseprite (`.ase`/`.aseprite`) binary reader (`parse_aseprite`) supporting 32/16/8bpp, header flags & speed, Background-layer transparent index rules, nested layer visibility, `Arc`-shared linked cels with per-frame palette snapshots, tags (`AnimationDirection` + repeat), and multi-keyframe slices (canvas-space 9-slice & pivot).
+  - Added `[[sprite_rules]]` glob rules, `<stem>.meta.toml` sidecars, Android `.9.png` auto-detection & border stripping (with normalized secondary channel pairing), uniform `[sources.grid]` sprite-sheet slicing with optional `animation_fps`, and `PageGroupMode::{Auto, None, Source, ParentDir, TopDir}` + `group_animations`.
+  - Added single-file **KTX2 v2.0 `Texture2DArray`** output (`[output] texture_array = true`) and pure-Rust deterministic **BC4 / BC5 (`PeakBounded` for normals) / BC6H (`Rgba16F` HDR) / BC7** block compression via `texture-compressor 0.2.4`, plus an optional external `toktx` bridge for UASTC / ASTC 4×4.
+  - Added zero-dependency typed Rust binding generator (`generate_rust_bindings`, `write_rust_bindings_file`, `MetadataFormat::Rust`) emitting compile-time `SpriteId` and `AnimationId` enums.
+  - Added lossless atlas unpacker (`unpack_atlas`, `load_atlas_file`) supporting Native v4 JSON & `TPAT` `.atlas.bin`, PNG/WebP/uncompressed KTX2 (2D & `Texture2DArray`), 16-bit PNG & 32F OpenEXR output, 90° un-rotation + format-exact inverse normal un-swizzle, linear-light un-premultiply, and transactional overwrite-safe publishing.
+- **CLI & GUI (`tex-packer-cli`, `tex-packer-gui`)**:
+  - Added `tex-packer codegen` and `tex-packer unpack` subcommands, `--texture-array`, `--compression`, `--compression-effort`, `--page-group-mode`, `--metadata binary|rust`, and `.atlas.bin` support in `inspect` and `diff`.
+  - Added GUI controls for Co-page Groups, Bleed Threshold (with Auto reset), Normal Rotation, KTX2 `Texture2DArray`, GPU Compression & BCn Effort, Binary/Rust metadata, Co-page Group / Pivot / Nine-Slice viewport overlays (respecting selected dedup alias), and an Animations inspector section.
+
+### Breaking
+
+- **MSRV**: `tex-packer-layout` and `tex-packer-core` remain on Rust **`1.96`**; `tex-packer-pipeline`, `tex-packer-cli`, and `tex-packer-gui` bump to Rust **`1.98`** (required by `texture-compressor 0.2.4`).
+- **Native Document Schema bumped to v4**: Adds `bleed_threshold`, `mask_secondary_channels`, `ChannelSemantic::TangentNormal { rotation }`, 16-bit/HDR pixel formats, optional `animations`, and optional published `textures` bindings (`ChannelTextureBinding` + `GpuTextureFormat`); v3 JSON documents are rejected cleanly.
+- **`tex-packer-core`**:
+  - `ChannelSemantic::TangentNormal { swizzle_on_rotate: bool }` replaced by `ChannelSemantic::TangentNormal { rotation: NormalRotation }` (`ChannelSpec::normal(NormalRotation)`).
+  - `AtlasUpdate::{CreatePage, ResizePage}` now carry `channel_count: usize`, and `AtlasUpdate::{Upload, Clear}` carry `channel_index: usize`; `AtlasUpdate::ResizePage` is a new enum variant.
+- **`tex-packer-pipeline`**:
+  - `PageGroupMode::Auto` is now the default (keeps multi-frame Aseprite/grid animations together while leaving standalone images ungrouped; explicit `PageGroupMode::None` disables all automatic grouping).
+  - `DecodedAssetSet` adds `input_files` and `animations`; `DecodedSprite` adds `channel_hashes`, `page_group`, `pivot`, `nine_slice`, `allow_rotation`; `AtlasDiff` adds `animations_changed` and `textures_changed`.
+  - Upgraded `walkdir` `2 → 3`.
+
 ## v0.5.0 - 2026-12-19
 
 `v0.5.0` hardens filesystem safety, packing correctness, mipmap edge fidelity, dynamic allocator & runtime handle ownership, and multi-page rendering performance.

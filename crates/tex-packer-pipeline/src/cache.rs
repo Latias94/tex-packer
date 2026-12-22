@@ -9,7 +9,6 @@ use crate::error::{PipelineError, Result};
 use crate::manifest::{BuildMode, ProjectManifest};
 
 const CACHE_VERSION: u32 = 2;
-const LEGACY_CACHE_STATE_FILE: &str = "state-v2.json";
 
 /// Computes a deterministic 16-hex scope tag isolating cache state per `(output_dir_key, atlas_name)`
 /// so independent projects sharing a single `cache_dir` never evict each other's state.
@@ -74,11 +73,6 @@ impl BuildCache {
         } else {
             None
         }
-    }
-
-    /// Loads legacy unscoped cache state if present and valid.
-    pub fn load_state(&self) -> Option<BuildCacheState> {
-        Self::read_state_file(&self.dir.join(LEGACY_CACHE_STATE_FILE))
     }
 
     fn read_state_file(path: &Path) -> Option<BuildCacheState> {
@@ -163,27 +157,26 @@ pub fn compute_page_render_hash(
 /// Pre-index the logical input and its representative physical region once per build.
 pub(crate) struct PageHashIndex<'a> {
     atlas: &'a Atlas,
-    region_canonical: HashMap<u32, (&'a tex_packer_core::SpriteInfo, [u8; 32])>,
+    region_canonical: HashMap<u32, (&'a tex_packer_core::SpriteInfo, Option<&'a DecodedSprite>)>,
 }
 
 impl<'a> PageHashIndex<'a> {
-    pub(crate) fn new(atlas: &'a Atlas, assets: &DecodedAssetSet) -> Self {
+    pub(crate) fn new(atlas: &'a Atlas, assets: &'a DecodedAssetSet) -> Self {
         // Lookup decoded assets strictly by sprite key (never by positional index, since `EmptySpritePolicy::Skip`
         // can omit sprites between `assets.sprites` and `atlas.sprite_infos()`!).
         let asset_by_key: HashMap<&str, &DecodedSprite> =
             assets.sprites.iter().map(|s| (s.key.as_str(), s)).collect();
 
-        let mut region_canonical: HashMap<u32, (&tex_packer_core::SpriteInfo, [u8; 32])> =
-            HashMap::new();
+        let mut region_canonical: HashMap<
+            u32,
+            (&tex_packer_core::SpriteInfo, Option<&'a DecodedSprite>),
+        > = HashMap::new();
         for info in atlas.sprite_infos() {
             region_canonical
                 .entry(info.region_index)
                 .or_insert_with(|| {
-                    let h = asset_by_key
-                        .get(info.key())
-                        .map(|s| s.content_hash)
-                        .unwrap_or([0u8; 32]);
-                    (info, h)
+                    let sprite = asset_by_key.get(info.key()).copied();
+                    (info, sprite)
                 });
         }
 
@@ -199,15 +192,32 @@ impl<'a> PageHashIndex<'a> {
         page_index: u32,
         channel_index: usize,
     ) -> String {
+        self.compute_with_compression(
+            manifest,
+            page_index,
+            channel_index,
+            manifest.output.compression,
+        )
+    }
+
+    pub(crate) fn compute_with_compression(
+        &self,
+        manifest: &ProjectManifest,
+        page_index: u32,
+        channel_index: usize,
+        effective_compression: crate::manifest::GpuCompression,
+    ) -> String {
         let atlas = self.atlas;
         let region_canonical = &self.region_canonical;
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tex-packer-page-render-v3\0");
+        hasher.update(b"tex-packer-page-render-v5\0");
         hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
         hasher.update(&[0u8]);
 
         let page = &atlas.pages()[page_index as usize];
         let ch = &atlas.channels()[channel_index];
+        hasher.update(&(channel_index as u32).to_le_bytes());
+        hasher.update(&[u8::from(channel_index == 0)]);
         hasher.update(&page.size.width().to_le_bytes());
         hasher.update(&page.size.height().to_le_bytes());
         if let Ok(json) = serde_json::to_vec(&(
@@ -218,6 +228,9 @@ impl<'a> PageHashIndex<'a> {
             manifest.atlas.empty_sprite,
             &manifest.sampling,
             &manifest.output.texture,
+            manifest.output.texture_array,
+            effective_compression,
+            manifest.output.compression_effort,
             &manifest.output.png_compression,
         )) {
             hasher.update(&json);
@@ -234,14 +247,39 @@ impl<'a> PageHashIndex<'a> {
             hasher.update(&reg.allocation.w.to_le_bytes());
             hasher.update(&reg.allocation.h.to_le_bytes());
             hasher.update(&[reg.orientation as u8]);
-            if let Some((info, chash)) = region_canonical.get(&(r_idx as u32)) {
+            if let Some((info, sprite_opt)) = region_canonical.get(&(r_idx as u32)) {
                 hasher.update(&info.source.original.width().to_le_bytes());
                 hasher.update(&info.source.original.height().to_le_bytes());
                 hasher.update(&info.source.crop.x.to_le_bytes());
                 hasher.update(&info.source.crop.y.to_le_bytes());
                 hasher.update(&info.source.crop.w.to_le_bytes());
                 hasher.update(&info.source.crop.h.to_le_bytes());
-                hasher.update(chash);
+                if let Some(sprite) = sprite_opt {
+                    hasher.update(&sprite.content_hash);
+                    match sprite.channel_hashes.get(channel_index).and_then(|x| *x) {
+                        Some(ch_h) => {
+                            hasher.update(&[1u8]);
+                            hasher.update(&ch_h);
+                        }
+                        None => {
+                            hasher.update(&[0u8]);
+                        }
+                    }
+                    // Secondary channel rendering depends on primary channel alpha silhouette mask!
+                    if channel_index > 0 {
+                        match sprite.channel_hashes.first().and_then(|x| *x) {
+                            Some(p_h) => {
+                                hasher.update(&[1u8]);
+                                hasher.update(&p_h);
+                            }
+                            None => {
+                                hasher.update(&[0u8]);
+                            }
+                        }
+                    }
+                } else {
+                    hasher.update(&[0u8; 32]);
+                }
             }
         }
 

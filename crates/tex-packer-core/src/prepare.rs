@@ -10,14 +10,16 @@ use crate::atlas::{
     SourceGeometry, SpriteInfo, TrimMode,
 };
 use crate::channel::{ChannelSemantic, ChannelSpec, SpriteInput};
-use crate::compositing::{BlitParams, blit, reconstruct_normal_z_u8};
+use crate::compositing::{
+    BlitParams, blit, decode_normal_pixel_f32, encode_normal_pixel_f32, reconstruct_normal_z_u8,
+};
 use crate::error::{Result, TexPackerError};
-use crate::pixel::{PixelBuffer, PixelFormat, PixelView};
+use crate::pixel::{PixelBuffer, PixelFormat, PixelView, channel_fill_f32};
 use crate::polygon::{SpritePolygon, extract_tight_polygon};
 use crate::sampling::{
-    AlphaMode, BleedScratch, GutterMode, SamplingOptions, alpha_bleed_rgba_with_scratch,
-    dilate_masked_channel, downsample_alpha_mask, downsample_sprite_mip_masked, premultiply_color,
-    premultiply_rgba,
+    AlphaMaskRef, AlphaMode, BleedScratch, GutterMode, SamplingOptions,
+    alpha_bleed_rgba_with_scratch, dilate_masked_channel_ref, downsample_alpha_mask_f32,
+    downsample_sprite_mip_masked_ref, premultiply_color, premultiply_rgba,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,12 +104,12 @@ impl<'a> PreparedAtlas<'a> {
                 });
             }
             if matches!(spec.semantic, ChannelSemantic::TangentNormal { .. })
-                && spec.format == PixelFormat::R8
+                && matches!(spec.format, PixelFormat::R8 | PixelFormat::R16)
             {
                 return Err(TexPackerError::InvalidChannel {
                     reason: format!(
-                        "channel '{}' cannot use single-channel R8 for TangentNormal",
-                        spec.name
+                        "channel '{}' cannot use single-channel {:?} for TangentNormal",
+                        spec.name, spec.format
                     ),
                 });
             }
@@ -325,6 +327,12 @@ impl<'a> PreparedAtlas<'a> {
             })
     }
 
+    /// Returns the number of surviving logical sprites after `EmptySpritePolicy::Skip` filtering.
+    #[inline]
+    pub fn sprite_count(&self) -> usize {
+        self.sprites.len()
+    }
+
     /// Runs deterministic geometric layout over unique deduplicated content groups.
     pub fn layout(&self) -> Result<Atlas> {
         let layout_items: Vec<LayoutItem> = self
@@ -406,6 +414,8 @@ impl<'a> PreparedAtlas<'a> {
             sprites,
             channels: self.channels.clone(),
             meta,
+            animations: Vec::new(),
+            textures: Vec::new(),
         };
         validate_mip_levels_for_pages(&atlas)?;
         Ok(atlas)
@@ -871,6 +881,8 @@ impl<'a> PreparedAtlas<'a> {
             sprites,
             channels: self.channels.clone(),
             meta,
+            animations: Vec::new(),
+            textures: Vec::new(),
         };
         validate_mip_levels_for_pages(&atlas)?;
         Ok(atlas)
@@ -1023,7 +1035,7 @@ impl<'a> PreparedAtlas<'a> {
         let extrude = self.effective_spacing.extrude;
         let gutter_mode = self.options.sampling.gutter_mode;
         let normal_rotation = ch_spec.semantic.normal_rotation();
-        let has_alpha_4ch = matches!(ch_spec.format, PixelFormat::Rgba8 | PixelFormat::Bgra8);
+        let has_alpha_4ch = ch_spec.format.has_alpha();
         let is_color_srgb = ch_spec.semantic == ChannelSemantic::ColorSrgb;
         let is_secondary = channel_index > 0;
         let mask_secondary_enabled = is_secondary && self.options.sampling.mask_secondary_channels;
@@ -1042,11 +1054,13 @@ impl<'a> PreparedAtlas<'a> {
         };
 
         // Allocate base mip 0 canvas filled with channel's default background.
-        let mut base = PixelBuffer::new_filled(
+        let is_tangent_normal = normal_rotation.is_some();
+        let mut base = PixelBuffer::new_channel_filled(
             page.size,
             ch_spec.format,
             ch_spec.semantic.color_space(),
             effective_bg,
+            is_tangent_normal,
             self.options.max_buffer_bytes,
         )?;
 
@@ -1058,11 +1072,12 @@ impl<'a> PreparedAtlas<'a> {
         } else {
             [0, 0, 0, 0]
         };
-        let transparent_1x1 = PixelBuffer::new_filled(
+        let transparent_1x1 = PixelBuffer::new_channel_filled(
             Extent::new(1, 1)?,
             ch_spec.format,
             ch_spec.semantic.color_space(),
             empty_placeholder_fill,
+            is_secondary && is_tangent_normal,
             16,
         )?;
 
@@ -1073,7 +1088,7 @@ impl<'a> PreparedAtlas<'a> {
         // silhouette alpha mask) for mip chains. Keeping `per_region_mips` in physical atlas
         // orientation guarantees odd-width/odd-height Rotated90Cw sprites downsample on the exact
         // same 2x2 texel grid as the GPU mip pyramid without ever double-swizzling normals.
-        let mut per_region_mips: Vec<(Region, PixelBuffer, Option<Vec<u8>>)> = Vec::new();
+        let mut per_region_mips: Vec<(Region, PixelBuffer, Option<Vec<f32>>)> = Vec::new();
 
         for r_idx in page.region_range() {
             let region = atlas.regions[r_idx];
@@ -1095,12 +1110,12 @@ impl<'a> PreparedAtlas<'a> {
 
             // Extract or synthesize cropped sprite surface for this channel.
             let crop = sprite.source.crop;
-            let primary_mask: Option<Vec<u8>> = if use_primary_mask
+            let primary_mask: Option<Vec<f32>> = if use_primary_mask
                 && !sprite.force_transparent_pixel
                 && (do_secondary_dilate || mip_levels > 1)
                 && let Some(p_view) = sprite.channel_views[0]
             {
-                Some(extract_alpha_mask(p_view, crop, bleed_threshold))
+                Some(extract_alpha_mask_f32(p_view, crop, bleed_threshold))
             } else {
                 None
             };
@@ -1137,10 +1152,10 @@ impl<'a> PreparedAtlas<'a> {
                             &mut bleed_scratch,
                         );
                     } else if do_secondary_dilate && let Some(mask) = primary_mask.as_deref() {
-                        dilate_masked_channel(
+                        dilate_masked_channel_ref(
                             &mut cropped,
                             ch_spec.semantic,
-                            mask,
+                            AlphaMaskRef::F32(mask),
                             bleed_threshold,
                             &mut bleed_scratch,
                         );
@@ -1154,11 +1169,12 @@ impl<'a> PreparedAtlas<'a> {
                 }
             } else {
                 // Missing optional channel (e.g. sprite has no normal/ORM map): fill content with channel default!
-                let filled = PixelBuffer::new_filled(
+                let filled = PixelBuffer::new_channel_filled(
                     Extent::new(crop.w, crop.h)?,
                     ch_spec.format,
                     ch_spec.semantic.color_space(),
                     effective_bg,
+                    is_tangent_normal,
                     self.options.max_buffer_bytes,
                 )?;
                 Some(filled)
@@ -1189,7 +1205,7 @@ impl<'a> PreparedAtlas<'a> {
                         },
                     )?;
                     let phys_mask =
-                        primary_mask.map(|m| rotate_mask_90cw(&m, buf.width(), buf.height()));
+                        primary_mask.map(|m| rotate_mask_90cw_f32(&m, buf.width(), buf.height()));
                     blit(
                         phys_buf.as_view(),
                         &mut base,
@@ -1253,11 +1269,12 @@ impl<'a> PreparedAtlas<'a> {
                 cur_w = (cur_w / 2).max(1);
                 cur_h = (cur_h / 2).max(1);
                 let mip_extent = Extent::new(cur_w, cur_h)?;
-                let mut mip_canvas = PixelBuffer::new_filled(
+                let mut mip_canvas = PixelBuffer::new_channel_filled(
                     mip_extent,
                     ch_spec.format,
                     ch_spec.semantic.color_space(),
                     effective_bg,
+                    is_tangent_normal,
                     self.options.max_buffer_bytes,
                 )?;
 
@@ -1269,7 +1286,7 @@ impl<'a> PreparedAtlas<'a> {
                     let prev_w = prev_buf.width();
                     let prev_h = prev_buf.height();
                     let has_mask = prev_mask.is_some();
-                    let mut down = downsample_sprite_mip_masked(
+                    let mut down = downsample_sprite_mip_masked_ref(
                         prev_buf.as_view(),
                         ch_spec.semantic,
                         if do_premul {
@@ -1277,21 +1294,22 @@ impl<'a> PreparedAtlas<'a> {
                         } else {
                             AlphaMode::Straight
                         },
-                        prev_mask.as_deref(),
+                        prev_mask.as_deref().map(AlphaMaskRef::F32),
                         self.options.max_buffer_bytes,
                         clamp_to_grid,
                     )?;
                     let next_mask = prev_mask.map(|m| {
-                        let (dm, _, _) = downsample_alpha_mask(&m, prev_w, prev_h, clamp_to_grid);
+                        let (dm, _, _) =
+                            downsample_alpha_mask_f32(&m, prev_w, prev_h, clamp_to_grid);
                         dm
                     });
                     if self.options.sampling.alpha_bleed {
                         if has_mask {
                             if let Some(mask) = next_mask.as_deref() {
-                                dilate_masked_channel(
+                                dilate_masked_channel_ref(
                                     &mut down,
                                     ch_spec.semantic,
-                                    mask,
+                                    AlphaMaskRef::F32(mask),
                                     bleed_threshold,
                                     &mut bleed_scratch,
                                 );
@@ -1381,32 +1399,60 @@ impl<'a> PreparedAtlas<'a> {
 pub fn compute_trim_rect_row_major(view: PixelView<'_>, threshold: u8) -> Option<Rect> {
     let w = view.width();
     let h = view.height();
-    if !view.format().has_alpha() {
+    let fmt = view.format();
+    if !fmt.has_alpha() {
         return Some(Rect::new(0, 0, w, h));
     }
 
-    let row_has_opaque = |y: u32| -> bool {
-        let row = view.row(y);
-        row.as_chunks::<4>().0.iter().any(|px| px[3] > threshold)
-    };
+    if matches!(fmt, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
+        let row_has_opaque = |y: u32| -> bool {
+            let row = view.row(y);
+            row.as_chunks::<4>().0.iter().any(|px| px[3] > threshold)
+        };
 
+        let y1 = (0..h).find(|&y| row_has_opaque(y))?;
+        let y2 = (y1..h).rev().find(|&y| row_has_opaque(y))?;
+
+        let mut x1 = w;
+        let mut x2 = 0u32;
+        for y in y1..=y2 {
+            let row = view.row(y);
+            for x in 0..x1 {
+                if row[x as usize * 4 + 3] > threshold {
+                    x1 = x;
+                    break;
+                }
+            }
+            for x in (x2..w).rev() {
+                if row[x as usize * 4 + 3] > threshold {
+                    x2 = x;
+                    break;
+                }
+            }
+            if x1 == 0 && x2 + 1 == w {
+                break;
+            }
+        }
+        return Some(Rect::new(x1, y1, x2 - x1 + 1, y2 - y1 + 1));
+    }
+
+    // High-precision 8-byte formats (`Rgba16` / `Rgba16F`) using unified native alpha predicate.
+    let row_has_opaque =
+        |y: u32| -> bool { (0..w).any(|x| view.alpha_exceeds_threshold(x, y, threshold)) };
     let y1 = (0..h).find(|&y| row_has_opaque(y))?;
     let y2 = (y1..h).rev().find(|&y| row_has_opaque(y))?;
 
     let mut x1 = w;
     let mut x2 = 0u32;
     for y in y1..=y2 {
-        let row = view.row(y);
-        // Scan from left only up to current `x1`.
         for x in 0..x1 {
-            if row[x as usize * 4 + 3] > threshold {
+            if view.alpha_exceeds_threshold(x, y, threshold) {
                 x1 = x;
                 break;
             }
         }
-        // Scan from right only down to current `x2`.
         for x in (x2..w).rev() {
-            if row[x as usize * 4 + 3] > threshold {
+            if view.alpha_exceeds_threshold(x, y, threshold) {
                 x2 = x;
                 break;
             }
@@ -1419,18 +1465,136 @@ pub fn compute_trim_rect_row_major(view: PixelView<'_>, threshold: u8) -> Option
     Some(Rect::new(x1, y1, x2 - x1 + 1, y2 - y1 + 1))
 }
 
+#[inline]
+fn canonical_f32_bits(v: f32) -> u32 {
+    if v.is_nan() {
+        f32::NAN.to_bits()
+    } else if v == 0.0 {
+        0.0f32.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Evaluates the canonical pixel sample that `view` produces in `ch_spec`'s target format,
+/// ensuring dedup fingerprints and exact equality agree across precision conversions,
+/// normal-map center conventions, `-0.0`/`NaN`, and omitted-channel defaults.
+#[inline]
+fn canonical_channel_pixel_f32(
+    view: PixelView<'_>,
+    x: u32,
+    y: u32,
+    ch_spec: &ChannelSpec,
+) -> [f32; 4] {
+    let mut px = view.pixel_rgba_f32(x, y);
+    let src_fmt = view.format();
+    let dst_fmt = ch_spec.format;
+    if ch_spec.semantic.normal_rotation().is_some()
+        && (src_fmt != dst_fmt || src_fmt == PixelFormat::Rg8)
+    {
+        let n = decode_normal_pixel_f32(px, src_fmt);
+        px = encode_normal_pixel_f32(n, px[3], dst_fmt);
+    }
+    dst_fmt.quantize_rgba_f32(px)
+}
+
+#[inline]
+fn canonical_default_fill_f32(ch_spec: &ChannelSpec) -> [f32; 4] {
+    let raw = channel_fill_f32(
+        ch_spec.default_fill,
+        ch_spec.format,
+        ch_spec.semantic.normal_rotation().is_some(),
+    );
+    ch_spec.format.quantize_rgba_f32(raw)
+}
+
 fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> ContentFingerprint {
     let crop = sprite.source.crop;
     let mut hasher = Xxh3::new();
     hasher.update(&crop.w.to_le_bytes());
     hasher.update(&crop.h.to_le_bytes());
     hasher.update(&[u8::from(sprite.force_transparent_pixel)]);
+    // Include primary alpha presence so non-alpha primary inputs (which disable secondary alpha
+    // masking) never alias opaque RGBA primary inputs (which enable primary silhouette masking).
+    let primary_has_alpha = sprite.channel_views[0].is_some_and(|v| v.format().has_alpha());
+    hasher.update(&[u8::from(primary_has_alpha)]);
 
-    // Hash canonical normalized RGBA8 pixels across every channel so `None` vs `Some(default_fill)`
-    // and equivalent `Rgb8`/`Rgba8`/`Bgra8` inputs produce identical fingerprints and deduplicate!
+    // Stream canonical pixels through a fixed 4 KiB stack buffer (zero heap allocation even on
+    // ultra-wide borrowed views!) across every channel so `None` vs `Some(default_fill)` and
+    // equivalent inputs deduplicate cleanly while preserving exact 16-bit / HDR precision.
     if !sprite.force_transparent_pixel {
-        let mut row_rgba = vec![0u8; crop.w as usize * 4];
+        let mut chunk_buf = [0u8; 4096];
+        // When primary input carries alpha that the target primary format discards (e.g. RGBA -> RGB8),
+        // secondary PBR masking/mips still consume the original primary alpha silhouette, so hash it too!
+        if let Some(pview) = sprite.channel_views[0]
+            && pview.format().has_alpha()
+            && !channels[0].format.has_alpha()
+        {
+            let mut pos = 0usize;
+            for dy in 0..crop.h {
+                let sy = crop.y + dy;
+                for dx in 0..crop.w {
+                    let a_bits = canonical_f32_bits(pview.pixel_alpha_f32(crop.x + dx, sy));
+                    chunk_buf[pos..pos + 4].copy_from_slice(&a_bits.to_le_bytes());
+                    pos += 4;
+                    if pos == chunk_buf.len() {
+                        hasher.update(&chunk_buf);
+                        pos = 0;
+                    }
+                }
+            }
+            if pos > 0 {
+                hasher.update(&chunk_buf[..pos]);
+            }
+        }
         for (ch_idx, view_opt) in sprite.channel_views.iter().enumerate() {
+            let ch_spec = &channels[ch_idx];
+            let high_prec = ch_spec.format.is_high_precision()
+                || view_opt.is_some_and(|v| v.format().is_high_precision());
+            if high_prec {
+                match view_opt {
+                    Some(view) => {
+                        let mut pos = 0usize;
+                        for dy in 0..crop.h {
+                            let sy = crop.y + dy;
+                            for dx in 0..crop.w {
+                                let px =
+                                    canonical_channel_pixel_f32(*view, crop.x + dx, sy, ch_spec);
+                                for &v in &px {
+                                    chunk_buf[pos..pos + 4]
+                                        .copy_from_slice(&canonical_f32_bits(v).to_le_bytes());
+                                    pos += 4;
+                                }
+                                if pos == chunk_buf.len() {
+                                    hasher.update(&chunk_buf);
+                                    pos = 0;
+                                }
+                            }
+                        }
+                        if pos > 0 {
+                            hasher.update(&chunk_buf[..pos]);
+                        }
+                    }
+                    None => {
+                        let f = canonical_default_fill_f32(ch_spec);
+                        let mut cell = [0u8; 16];
+                        for (k, &v) in f.iter().enumerate() {
+                            cell[k * 4..(k + 1) * 4]
+                                .copy_from_slice(&canonical_f32_bits(v).to_le_bytes());
+                        }
+                        for c in chunk_buf.as_chunks_mut::<16>().0 {
+                            *c = cell;
+                        }
+                        let mut rem_pixels = (crop.w as u64) * (crop.h as u64);
+                        while rem_pixels > 0 {
+                            let take = rem_pixels.min(256) as usize;
+                            hasher.update(&chunk_buf[..take * 16]);
+                            rem_pixels -= take as u64;
+                        }
+                    }
+                }
+                continue;
+            }
             match view_opt {
                 Some(view) if view.format() == PixelFormat::Rgba8 => {
                     let sx = crop.x as usize * 4;
@@ -1441,27 +1605,38 @@ fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> 
                     }
                 }
                 Some(view) => {
-                    let expand_rg8_normal = channels[ch_idx].semantic.normal_rotation().is_some()
+                    let expand_rg8_normal = ch_spec.semantic.normal_rotation().is_some()
                         && view.format() == PixelFormat::Rg8;
+                    let mut pos = 0usize;
                     for dy in 0..crop.h {
+                        let sy = crop.y + dy;
                         for dx in 0..crop.w {
-                            let mut px = view.pixel_rgba(crop.x + dx, crop.y + dy);
+                            let mut px = view.pixel_rgba(crop.x + dx, sy);
                             if expand_rg8_normal {
                                 px[2] = reconstruct_normal_z_u8(px[0], px[1]);
                             }
-                            let off = dx as usize * 4;
-                            row_rgba[off..off + 4].copy_from_slice(&px);
+                            chunk_buf[pos..pos + 4].copy_from_slice(&px);
+                            pos += 4;
+                            if pos == chunk_buf.len() {
+                                hasher.update(&chunk_buf);
+                                pos = 0;
+                            }
                         }
-                        hasher.update(&row_rgba);
+                    }
+                    if pos > 0 {
+                        hasher.update(&chunk_buf[..pos]);
                     }
                 }
                 None => {
-                    let fill = channels[ch_idx].default_fill;
-                    for chunk in row_rgba.as_chunks_mut::<4>().0 {
-                        *chunk = fill;
+                    let fill = ch_spec.default_fill;
+                    for c in chunk_buf.as_chunks_mut::<4>().0 {
+                        *c = fill;
                     }
-                    for _ in 0..crop.h {
-                        hasher.update(&row_rgba);
+                    let mut rem_pixels = (crop.w as u64) * (crop.h as u64);
+                    while rem_pixels > 0 {
+                        let take = rem_pixels.min(1024) as usize;
+                        hasher.update(&chunk_buf[..take * 4]);
+                        rem_pixels -= take as u64;
                     }
                 }
             }
@@ -1476,24 +1651,33 @@ fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> 
     }
 }
 
-fn extract_alpha_mask(view: PixelView<'_>, crop: Rect, bleed_threshold: u8) -> Vec<u8> {
+fn extract_alpha_mask_f32(view: PixelView<'_>, crop: Rect, bleed_threshold: u8) -> Vec<f32> {
     let mut mask = Vec::with_capacity(crop.w as usize * crop.h as usize);
     for dy in 0..crop.h {
         let sy = crop.y + dy;
         for dx in 0..crop.w {
-            let a = view.pixel_alpha(crop.x + dx, sy);
-            mask.push(if a > bleed_threshold { a } else { 0 });
+            let sx = crop.x + dx;
+            if view.alpha_exceeds_threshold(sx, sy, bleed_threshold) {
+                let a = view.pixel_alpha_f32(sx, sy);
+                mask.push(if a.is_finite() {
+                    a.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                });
+            } else {
+                mask.push(0.0);
+            }
         }
     }
     mask
 }
 
-/// Rotates a 1-byte-per-pixel mask 90° clockwise using the exact same mapping as
+/// Rotates a 1-float-per-pixel mask 90° clockwise using the exact same mapping as
 /// `compositing::blit_rotated_90cw_tiled`: `dst(xx, yy) = src(yy, sh - 1 - xx)`.
-fn rotate_mask_90cw(mask: &[u8], sw: u32, sh: u32) -> Vec<u8> {
+fn rotate_mask_90cw_f32(mask: &[f32], sw: u32, sh: u32) -> Vec<f32> {
     let rw = sh as usize;
     let rh = sw as usize;
-    let mut out = vec![0u8; rw * rh];
+    let mut out = vec![0.0f32; rw * rh];
     for yy in 0..rh {
         let ix = yy;
         let drow = yy * rw;
@@ -1596,15 +1780,34 @@ fn sprites_equal_all_channels(
 ) -> bool {
     let ca = a.source.crop;
     let cb = b.source.crop;
+    let a_has_alpha = a.channel_views[0].is_some_and(|v| v.format().has_alpha());
+    let b_has_alpha = b.channel_views[0].is_some_and(|v| v.format().has_alpha());
     if ca.w != cb.w
         || ca.h != cb.h
         || a.force_transparent_pixel != b.force_transparent_pixel
         || a.page_group != b.page_group
+        || a_has_alpha != b_has_alpha
     {
         return false;
     }
     if a.force_transparent_pixel {
         return true;
+    }
+    // Preserve native primary alpha equality whenever primary input carries alpha used for
+    // secondary PBR masking even if `channels[0].format` drops alpha (e.g. Rgb8).
+    if let (Some(pa), Some(pb)) = (a.channel_views[0], b.channel_views[0])
+        && pa.format().has_alpha()
+        && !channels[0].format.has_alpha()
+    {
+        for dy in 0..ca.h {
+            for dx in 0..ca.w {
+                if canonical_f32_bits(pa.pixel_alpha_f32(ca.x + dx, ca.y + dy))
+                    != canonical_f32_bits(pb.pixel_alpha_f32(cb.x + dx, cb.y + dy))
+                {
+                    return false;
+                }
+            }
+        }
     }
     for (ch_idx, (va, vb)) in a
         .channel_views
@@ -1612,10 +1815,11 @@ fn sprites_equal_all_channels(
         .zip(b.channel_views.iter())
         .enumerate()
     {
+        let ch_spec = &channels[ch_idx];
         match (va, vb) {
             (None, None) => {}
             (Some(va), Some(vb)) => {
-                if va.format() == vb.format() {
+                if va.format() == vb.format() && !va.format().is_float() {
                     let bpp = va.format().bytes_per_pixel();
                     let sxa = ca.x as usize * bpp;
                     let sxb = cb.x as usize * bpp;
@@ -1625,8 +1829,23 @@ fn sprites_equal_all_channels(
                             return false;
                         }
                     }
+                } else if ch_spec.format.is_high_precision()
+                    || va.format().is_high_precision()
+                    || vb.format().is_high_precision()
+                {
+                    for dy in 0..ca.h {
+                        for dx in 0..ca.w {
+                            let pa =
+                                canonical_channel_pixel_f32(*va, ca.x + dx, ca.y + dy, ch_spec);
+                            let pb =
+                                canonical_channel_pixel_f32(*vb, cb.x + dx, cb.y + dy, ch_spec);
+                            if !rgba_f32_eq(pa, pb) {
+                                return false;
+                            }
+                        }
+                    }
                 } else {
-                    let is_normal = channels[ch_idx].semantic.normal_rotation().is_some();
+                    let is_normal = ch_spec.semantic.normal_rotation().is_some();
                     let expand_a = is_normal && va.format() == PixelFormat::Rg8;
                     let expand_b = is_normal && vb.format() == PixelFormat::Rg8;
                     for dy in 0..ca.h {
@@ -1647,18 +1866,12 @@ fn sprites_equal_all_channels(
                 }
             }
             (Some(v), None) => {
-                let fill = channels[ch_idx].default_fill;
-                let expand = channels[ch_idx].semantic.normal_rotation().is_some()
-                    && v.format() == PixelFormat::Rg8;
-                if !view_matches_fill(*v, ca, fill, expand) {
+                if !view_matches_fill(*v, ca, ch_spec) {
                     return false;
                 }
             }
             (None, Some(v)) => {
-                let fill = channels[ch_idx].default_fill;
-                let expand = channels[ch_idx].semantic.normal_rotation().is_some()
-                    && v.format() == PixelFormat::Rg8;
-                if !view_matches_fill(*v, cb, fill, expand) {
+                if !view_matches_fill(*v, cb, ch_spec) {
                     return false;
                 }
             }
@@ -1667,12 +1880,29 @@ fn sprites_equal_all_channels(
     true
 }
 
-fn view_matches_fill(
-    view: PixelView<'_>,
-    crop: Rect,
-    fill: [u8; 4],
-    expand_rg8_normal: bool,
-) -> bool {
+fn rgba_f32_eq(a: [f32; 4], b: [f32; 4]) -> bool {
+    canonical_f32_bits(a[0]) == canonical_f32_bits(b[0])
+        && canonical_f32_bits(a[1]) == canonical_f32_bits(b[1])
+        && canonical_f32_bits(a[2]) == canonical_f32_bits(b[2])
+        && canonical_f32_bits(a[3]) == canonical_f32_bits(b[3])
+}
+
+fn view_matches_fill(view: PixelView<'_>, crop: Rect, ch_spec: &ChannelSpec) -> bool {
+    if ch_spec.format.is_high_precision() || view.format().is_high_precision() {
+        let f = canonical_default_fill_f32(ch_spec);
+        for dy in 0..crop.h {
+            for dx in 0..crop.w {
+                let px = canonical_channel_pixel_f32(view, crop.x + dx, crop.y + dy, ch_spec);
+                if !rgba_f32_eq(px, f) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let fill = ch_spec.default_fill;
+    let expand_rg8_normal =
+        ch_spec.semantic.normal_rotation().is_some() && view.format() == PixelFormat::Rg8;
     for dy in 0..crop.h {
         for dx in 0..crop.w {
             let mut px = view.pixel_rgba(crop.x + dx, crop.y + dy);

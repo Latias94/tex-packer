@@ -11,6 +11,7 @@
 //! - Independent generational-handle [`runtime::RuntimeAtlas`] emitting GPU [`runtime::AtlasUpdate`] command streams.
 
 pub mod atlas;
+pub mod binary;
 pub mod channel;
 pub mod compositing;
 #[cfg(feature = "serde")]
@@ -23,13 +24,16 @@ pub mod runtime;
 pub mod sampling;
 
 pub use atlas::{
-    Atlas, AtlasMeta, AtlasStats, DuplicateKeys, EmptySpritePolicy, Options, PackOutput, PageInfo,
-    Region, RenderedPage, SourceGeometry, SpriteInfo, SpriteMeshVertex, SpritePolygonMesh,
-    SpriteView, TrimMode, UvOrigin,
+    AnimationClip, AnimationDirection, AnimationFrame, Atlas, AtlasMeta, AtlasStats,
+    ChannelTextureBinding, DuplicateKeys, EmptySpritePolicy, GpuTextureFormat, Options, PackOutput,
+    PageInfo, Region, RenderedPage, SourceGeometry, SpriteInfo, SpriteMeshVertex,
+    SpritePolygonMesh, SpriteView, TextureContainer, TrimMode, UvOrigin,
 };
+pub use binary::{BINARY_MAGIC, BINARY_VERSION};
 pub use channel::{ChannelSemantic, ChannelSpec, NormalRotation, SpriteInput};
+pub use compositing::NormalSwizzleDirection;
 pub use error::{Result, TexPackerError};
-pub use pixel::{ColorSpace, PixelBuffer, PixelFormat, PixelView};
+pub use pixel::{ColorSpace, PixelBuffer, PixelFormat, PixelView, f16_to_f32, f32_to_f16};
 pub use polygon::{PolygonOptions, SpritePolygon};
 pub use prepare::{PreparedAtlas, RenderPlan};
 pub use sampling::{AlphaMode, BleedScratch, GutterMode, SamplingOptions};

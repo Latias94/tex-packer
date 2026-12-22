@@ -8,20 +8,29 @@ use rayon::prelude::*;
 use tex_packer_core::document::{
     export_texturepacker_array, export_texturepacker_hash, export_texturepacker_hash_page,
 };
-use tex_packer_core::{Atlas, ChannelSpec, RenderedPage};
+use tex_packer_core::{
+    AnimationClip, AnimationFrame, Atlas, ChannelSpec, ChannelTextureBinding, GpuTextureFormat,
+    RenderedPage, TextureContainer,
+};
 
 use crate::cache::{
     BuildCache, BuildCacheState, PageHashIndex, bytes_blake3_hex, hex_encode,
     publish_files_transactionally,
 };
+use crate::codegen::generate_rust_bindings;
 use crate::diff::AtlasDiff;
 use crate::discover::{
-    DecodedAssetSet, decode_sprites, discover_sprites, discovery_fingerprint, normalize_path_key,
-    resolve_path,
+    DecodedAssetSet, DiscoveredAnimation, decode_sprites, discover_sprites, discovery_fingerprint,
+    normalize_path_key, resolve_path,
 };
-use crate::encode::{EncodedTexture, encode_rendered_page};
+use crate::encode::{
+    EncodedTexture, encode_ktx2_array_textured, encode_rendered_page_with_options,
+    infer_encoded_gpu_format,
+};
 use crate::error::{PipelineError, Result};
-use crate::manifest::{BuildMode, ChannelConfig, MetadataFormat, ProjectManifest, TextureFormat};
+use crate::manifest::{
+    BuildMode, ChannelConfig, GpuCompression, MetadataFormat, ProjectManifest, TextureFormat,
+};
 
 /// Execution request for a complete pipeline build or dry-run check.
 pub struct BuildRequest<'a> {
@@ -137,10 +146,10 @@ pub fn execute_build_with_manifest(
     let input_fp_hex = hex_encode(&assets.input_fingerprint);
 
     let mut cache_hit_layout = false;
-    let atlas = if let (Some(state), Some(prev)) = (&prev_state, &prev_atlas) {
+    let mut atlas = if let (Some(state), Some(prev)) = (&prev_state, &prev_atlas) {
         let can_reuse_exact_layout = state.layout_options_hash == layout_opts_hex
             && state.input_fingerprint == input_fp_hex
-            && prev.sprite_infos().len() == sprite_inputs.len()
+            && prev.sprite_infos().len() == prepared.sprite_count()
             && prev.meta().version == env!("CARGO_PKG_VERSION")
             // Reproducible builds MUST NEVER reuse a layout produced by an earlier Incremental build!
             && (req.manifest.build.mode == BuildMode::Incremental
@@ -171,29 +180,38 @@ pub fn execute_build_with_manifest(
     } else {
         prepared.layout()?
     };
+    if !cache_hit_layout && !assets.animations.is_empty() {
+        let clips = resolve_discovered_animations(&assets.animations, &atlas)?;
+        atlas.set_animations(clips)?;
+    }
     check_cancelled(req.cancel)?;
 
-    let diff_from_previous = prev_atlas
-        .as_ref()
-        .map(|prev| AtlasDiff::compute(prev, &atlas));
+    // Clear any texture bindings inherited from a cached layout until actual textures are encoded.
+    atlas.clear_textures();
 
     // 3. Preflight: verify rendered page buffer limits (so `check`/`--dry-run` rejects OOM pages too!).
     validate_rendered_buffer_limits(&atlas, req.manifest.atlas.max_buffer_bytes)?;
 
     // 4. Plan deterministic output filenames.
     let ext = req.manifest.output.texture.extension();
-    let base_page_files: Vec<String> = (0..atlas.pages().len())
-        .map(|p| {
-            page_filename(
-                &req.manifest.atlas.name,
-                0,
-                &atlas.channels()[0].name,
-                p,
-                "",
-                ext,
-            )
-        })
-        .collect();
+    let is_array = req.manifest.output.texture_array;
+    let base_page_files: Vec<String> = if is_array {
+        let arr = array_filename(&req.manifest.atlas.name, 0, &atlas.channels()[0].name, ext);
+        vec![arr; atlas.pages().len()]
+    } else {
+        (0..atlas.pages().len())
+            .map(|p| {
+                page_filename(
+                    &req.manifest.atlas.name,
+                    0,
+                    &atlas.channels()[0].name,
+                    p,
+                    "",
+                    ext,
+                )
+            })
+            .collect()
+    };
 
     let mut planned_rel_files: Vec<String> = Vec::new();
     let mip_suffixes: Vec<String> = match req.manifest.output.texture {
@@ -208,17 +226,28 @@ pub fn execute_build_with_manifest(
             })
             .collect(),
     };
-    for page in atlas.pages() {
+    if is_array {
         for (ch_idx, ch) in atlas.channels().iter().enumerate() {
-            for suf in &mip_suffixes {
-                planned_rel_files.push(page_filename(
-                    &req.manifest.atlas.name,
-                    ch_idx,
-                    &ch.name,
-                    page.index as usize,
-                    suf,
-                    ext,
-                ));
+            planned_rel_files.push(array_filename(
+                &req.manifest.atlas.name,
+                ch_idx,
+                &ch.name,
+                ext,
+            ));
+        }
+    } else {
+        for page in atlas.pages() {
+            for (ch_idx, ch) in atlas.channels().iter().enumerate() {
+                for suf in &mip_suffixes {
+                    planned_rel_files.push(page_filename(
+                        &req.manifest.atlas.name,
+                        ch_idx,
+                        &ch.name,
+                        page.index as usize,
+                        suf,
+                        ext,
+                    ));
+                }
             }
         }
     }
@@ -263,6 +292,11 @@ pub fn execute_build_with_manifest(
 
     // 6. Dry-run fast path: render pages ONLY if GUI explicitly requested preview buffers, ZERO disk writes!
     if req.dry_run {
+        let diff_from_previous = prev_atlas.as_ref().map(|prev| {
+            let mut prev_no_tex = prev.clone();
+            prev_no_tex.clear_textures();
+            AtlasDiff::compute(&prev_no_tex, &atlas)
+        });
         let rendered_pages = if req.retain_rendered_pages {
             let mut pages_out = Vec::with_capacity(atlas.pages().len() * atlas.channels().len());
             for page in atlas.pages() {
@@ -292,141 +326,332 @@ pub fn execute_build_with_manifest(
         });
     }
 
-    // 7. Render & encode `(page, channel)` tasks in parallel with per-page BLAKE3 blob cache reuse.
-    let mut tasks = Vec::with_capacity(atlas.pages().len() * atlas.channels().len());
-    for page in atlas.pages() {
-        for ch_idx in 0..atlas.channels().len() {
-            tasks.push((page.index, ch_idx));
-        }
-    }
-
-    struct PageArtifacts {
-        page_index: u32,
-        channel_index: usize,
-        render_hash: String,
-        reused: bool,
-        rendered: Option<RenderedPage>,
-        files: Vec<(
-            String, /* rel_name */
-            String, /* suffix */
-            EncodedTexture,
-        )>,
-    }
-
+    // 7. Render & encode `(page, channel)` tasks (or per-channel KTX2 Texture2DArray) in parallel
+    //    with BLAKE3 blob cache reuse.
     let hash_index = cache.as_ref().map(|_| PageHashIndex::new(&atlas, &assets));
-    let page_results: Vec<Result<PageArtifacts>> = tasks
-        .par_iter()
-        .map(|&(p_idx, ch_idx)| {
-            check_cancelled(req.cancel)?;
-            let render_hash = hash_index
-                .as_ref()
-                .map(|index| index.compute(req.manifest, p_idx, ch_idx))
-                .unwrap_or_default();
-            let ch_name = &atlas.channels()[ch_idx].name;
 
-            if !req.retain_rendered_pages
-                && let Some(c) = &cache
-            {
-                let mut cached_files = Vec::with_capacity(mip_suffixes.len());
-                let mut all_hit = true;
-                for suf in &mip_suffixes {
-                    if let Some(bytes) = c.load_page_blob(&render_hash, suf, ext) {
-                        let rel = page_filename(
-                            &req.manifest.atlas.name,
-                            ch_idx,
-                            ch_name,
-                            p_idx as usize,
-                            suf,
-                            ext,
-                        );
-                        cached_files.push((rel, suf.clone(), EncodedTexture { bytes }));
-                    } else {
-                        all_hit = false;
-                        break;
-                    }
-                }
-                if all_hit {
-                    return Ok(PageArtifacts {
-                        page_index: p_idx,
-                        channel_index: ch_idx,
-                        render_hash,
-                        reused: true,
-                        rendered: None,
-                        files: cached_files,
-                    });
-                }
-            }
-
-            let rendered = plan.render_page(p_idx, ch_idx)?;
-            check_cancelled(req.cancel)?;
-            let encoded = encode_rendered_page(
-                &rendered,
-                req.manifest.output.texture,
-                req.manifest.output.png_compression,
-                rendered.premultiplied_alpha,
-            )?;
-
-            let files = encoded
-                .into_iter()
-                .map(|(suf, tex)| {
-                    let rel = page_filename(
-                        &req.manifest.atlas.name,
-                        ch_idx,
-                        ch_name,
-                        p_idx as usize,
-                        &suf,
-                        ext,
-                    );
-                    (rel, suf, tex)
-                })
-                .collect();
-
-            Ok(PageArtifacts {
-                page_index: p_idx,
-                channel_index: ch_idx,
-                render_hash,
-                reused: false,
-                rendered: if req.retain_rendered_pages {
-                    Some(rendered)
-                } else {
-                    None
-                },
-                files,
-            })
-        })
-        .collect();
-
-    let mut artifacts = Vec::with_capacity(page_results.len());
-    for res in page_results {
-        artifacts.push(res?);
-    }
-    artifacts.sort_by_key(|a| (a.page_index, a.channel_index));
-
-    // 8. Build ALL payloads in memory (textures + metadata) BEFORE touching `output_dir`!
     let mut batch_to_publish: Vec<(PathBuf, Vec<u8>)> = Vec::new();
     let mut published_hashes: BTreeMap<String, String> = BTreeMap::new();
     let mut rendered_pages = Vec::new();
     let mut reused_pages = 0usize;
     let mut reencoded_pages = 0usize;
     let mut blobs_to_cache: Vec<(String, String, usize)> = Vec::new();
-
-    for art in artifacts {
-        if art.reused {
-            reused_pages += 1;
-        } else {
-            reencoded_pages += 1;
-        }
-        if let Some(rp) = art.rendered {
-            rendered_pages.push(rp);
-        }
-        for (rel, suf, tex) in art.files {
-            if cache.is_some() && !art.reused {
-                blobs_to_cache.push((art.render_hash.clone(), suf, batch_to_publish.len()));
+    let container = match req.manifest.output.texture {
+        TextureFormat::Png => TextureContainer::Png,
+        TextureFormat::Webp => TextureContainer::Webp,
+        TextureFormat::Ktx2 => TextureContainer::Ktx2,
+    };
+    let mut channel_gpu_formats: Vec<Option<GpuTextureFormat>> = vec![None; atlas.channels().len()];
+    let mut channel_files: Vec<Vec<String>> = vec![Vec::new(); atlas.channels().len()];
+    // Resolve uniform per-channel compression upfront so multi-page non-array HDR channels never
+    // produce mixed BC6H + Rgba16Float pages under `Auto` (guaranteeing truthful ChannelTextureBinding!).
+    let channel_effective_compressions: Vec<GpuCompression> = atlas
+        .channels()
+        .iter()
+        .enumerate()
+        .map(|(ch_idx, ch)| {
+            if req.manifest.output.texture == TextureFormat::Ktx2
+                && req.manifest.output.compression == GpuCompression::Auto
+                && ch.format == tex_packer_core::PixelFormat::Rgba16F
+                && !matches!(
+                    ch.semantic,
+                    tex_packer_core::ChannelSemantic::TangentNormal { .. }
+                )
+            {
+                if channel_assets_have_non_opaque_alpha(&assets, ch_idx, ch.default_fill) {
+                    GpuCompression::None
+                } else {
+                    GpuCompression::Bc6h
+                }
+            } else {
+                req.manifest.output.compression
             }
-            published_hashes.insert(rel.clone(), bytes_blake3_hex(&tex.bytes));
-            batch_to_publish.push((output_dir.join(&rel), tex.bytes));
+        })
+        .collect();
+
+    if is_array {
+        let ch_count = atlas.channels().len();
+        struct ArrayArtifact {
+            channel_index: usize,
+            render_hash: String,
+            reused: bool,
+            rendered: Vec<RenderedPage>,
+            rel: String,
+            tex: EncodedTexture,
+        }
+        let array_results: Vec<Result<ArrayArtifact>> = (0..ch_count)
+            .into_par_iter()
+            .map(|ch_idx| {
+                check_cancelled(req.cancel)?;
+                let ch = &atlas.channels()[ch_idx];
+                let rel = array_filename(&req.manifest.atlas.name, ch_idx, &ch.name, ext);
+                let render_hash = hash_index
+                    .as_ref()
+                    .map(|idx| {
+                        let mut h = blake3::Hasher::new();
+                        h.update(b"tex-packer-ktx2-array-v1\0");
+                        for p in atlas.pages() {
+                            h.update(idx.compute(req.manifest, p.index, ch_idx).as_bytes());
+                            h.update(&[0u8]);
+                        }
+                        h.finalize().to_hex().to_string()
+                    })
+                    .unwrap_or_default();
+
+                if !req.retain_rendered_pages
+                    && let Some(c) = &cache
+                    && let Some(bytes) = c.load_page_blob(&render_hash, "_array", ext)
+                {
+                    let gpu_format = infer_encoded_gpu_format(
+                        req.manifest.output.texture,
+                        ch.format,
+                        ch.semantic.color_space(),
+                        &bytes,
+                    );
+                    return Ok(ArrayArtifact {
+                        channel_index: ch_idx,
+                        render_hash,
+                        reused: true,
+                        rendered: Vec::new(),
+                        rel,
+                        tex: EncodedTexture { bytes, gpu_format },
+                    });
+                }
+
+                let mut ch_pages = Vec::with_capacity(atlas.pages().len());
+                for p in atlas.pages() {
+                    check_cancelled(req.cancel)?;
+                    ch_pages.push(plan.render_page(p.index, ch_idx)?);
+                }
+                let refs: Vec<&RenderedPage> = ch_pages.iter().collect();
+                let premul = ch_pages.first().is_some_and(|rp| rp.premultiplied_alpha);
+                let tex = encode_ktx2_array_textured(
+                    &refs,
+                    ch.semantic,
+                    req.manifest.output.compression,
+                    req.manifest.output.compression_effort,
+                    premul,
+                )?;
+                Ok(ArrayArtifact {
+                    channel_index: ch_idx,
+                    render_hash,
+                    reused: false,
+                    rendered: if req.retain_rendered_pages {
+                        ch_pages
+                    } else {
+                        Vec::new()
+                    },
+                    rel,
+                    tex,
+                })
+            })
+            .collect();
+
+        let mut arr_arts = Vec::with_capacity(array_results.len());
+        for r in array_results {
+            arr_arts.push(r?);
+        }
+        arr_arts.sort_by_key(|a| a.channel_index);
+        for art in arr_arts {
+            if art.reused {
+                reused_pages += atlas.pages().len();
+            } else {
+                reencoded_pages += atlas.pages().len();
+            }
+            rendered_pages.extend(art.rendered);
+            if cache.is_some() && !art.reused {
+                blobs_to_cache.push((art.render_hash, "_array".into(), batch_to_publish.len()));
+            }
+            channel_gpu_formats[art.channel_index] = Some(art.tex.gpu_format);
+            channel_files[art.channel_index].push(art.rel.clone());
+            published_hashes.insert(art.rel.clone(), bytes_blake3_hex(&art.tex.bytes));
+            batch_to_publish.push((output_dir.join(&art.rel), art.tex.bytes));
+        }
+        rendered_pages.sort_by_key(|p| (p.page_index, p.channel_index));
+    } else {
+        let mut tasks = Vec::with_capacity(atlas.pages().len() * atlas.channels().len());
+        for page in atlas.pages() {
+            for ch_idx in 0..atlas.channels().len() {
+                tasks.push((page.index, ch_idx));
+            }
+        }
+
+        struct PageArtifacts {
+            page_index: u32,
+            channel_index: usize,
+            render_hash: String,
+            reused: bool,
+            rendered: Option<RenderedPage>,
+            files: Vec<(
+                String, /* rel_name */
+                String, /* suffix */
+                EncodedTexture,
+            )>,
+        }
+
+        let page_results: Vec<Result<PageArtifacts>> = tasks
+            .par_iter()
+            .map(|&(p_idx, ch_idx)| {
+                check_cancelled(req.cancel)?;
+                let effective_comp = channel_effective_compressions[ch_idx];
+                let render_hash = hash_index
+                    .as_ref()
+                    .map(|index| {
+                        index.compute_with_compression(req.manifest, p_idx, ch_idx, effective_comp)
+                    })
+                    .unwrap_or_default();
+                let ch = &atlas.channels()[ch_idx];
+                let ch_name = &ch.name;
+
+                if !req.retain_rendered_pages
+                    && let Some(c) = &cache
+                {
+                    let mut cached_files = Vec::with_capacity(mip_suffixes.len());
+                    let mut all_hit = true;
+                    for suf in &mip_suffixes {
+                        if let Some(bytes) = c.load_page_blob(&render_hash, suf, ext) {
+                            let gpu_format = infer_encoded_gpu_format(
+                                req.manifest.output.texture,
+                                ch.format,
+                                ch.semantic.color_space(),
+                                &bytes,
+                            );
+                            let rel = page_filename(
+                                &req.manifest.atlas.name,
+                                ch_idx,
+                                ch_name,
+                                p_idx as usize,
+                                suf,
+                                ext,
+                            );
+                            cached_files.push((
+                                rel,
+                                suf.clone(),
+                                EncodedTexture { bytes, gpu_format },
+                            ));
+                        } else {
+                            all_hit = false;
+                            break;
+                        }
+                    }
+                    if all_hit {
+                        return Ok(PageArtifacts {
+                            page_index: p_idx,
+                            channel_index: ch_idx,
+                            render_hash,
+                            reused: true,
+                            rendered: None,
+                            files: cached_files,
+                        });
+                    }
+                }
+
+                let rendered = plan.render_page(p_idx, ch_idx)?;
+                check_cancelled(req.cancel)?;
+                let encoded = encode_rendered_page_with_options(
+                    &rendered,
+                    ch.semantic,
+                    req.manifest.output.texture,
+                    req.manifest.output.png_compression,
+                    effective_comp,
+                    req.manifest.output.compression_effort,
+                    rendered.premultiplied_alpha,
+                )?;
+
+                let files = encoded
+                    .into_iter()
+                    .map(|(suf, tex)| {
+                        let rel = page_filename(
+                            &req.manifest.atlas.name,
+                            ch_idx,
+                            ch_name,
+                            p_idx as usize,
+                            &suf,
+                            ext,
+                        );
+                        (rel, suf, tex)
+                    })
+                    .collect();
+
+                Ok(PageArtifacts {
+                    page_index: p_idx,
+                    channel_index: ch_idx,
+                    render_hash,
+                    reused: false,
+                    rendered: if req.retain_rendered_pages {
+                        Some(rendered)
+                    } else {
+                        None
+                    },
+                    files,
+                })
+            })
+            .collect();
+
+        let mut artifacts = Vec::with_capacity(page_results.len());
+        for res in page_results {
+            artifacts.push(res?);
+        }
+        artifacts.sort_by_key(|a| (a.page_index, a.channel_index));
+
+        for art in artifacts {
+            if art.reused {
+                reused_pages += 1;
+            } else {
+                reencoded_pages += 1;
+            }
+            if let Some(rp) = art.rendered {
+                rendered_pages.push(rp);
+            }
+            for (rel, suf, tex) in art.files {
+                if suf.is_empty() {
+                    // Record mip-0 base page filename & conservative GPU format per channel.
+                    let slot = &mut channel_gpu_formats[art.channel_index];
+                    *slot = match *slot {
+                        None => Some(tex.gpu_format),
+                        Some(prev) if prev == tex.gpu_format => Some(prev),
+                        Some(prev) => {
+                            if !tex.gpu_format.is_block_compressed() {
+                                Some(tex.gpu_format)
+                            } else {
+                                Some(prev)
+                            }
+                        }
+                    };
+                    channel_files[art.channel_index].push(rel.clone());
+                }
+                if cache.is_some() && !art.reused {
+                    blobs_to_cache.push((art.render_hash.clone(), suf, batch_to_publish.len()));
+                }
+                published_hashes.insert(rel.clone(), bytes_blake3_hex(&tex.bytes));
+                batch_to_publish.push((output_dir.join(&rel), tex.bytes));
+            }
         }
     }
+
+    // 8. Bind concrete published texture metadata onto `Atlas` before serializing JSON/TPAT/diff.
+    let bindings: Vec<ChannelTextureBinding> = atlas
+        .channels()
+        .iter()
+        .enumerate()
+        .map(|(ch_idx, ch)| {
+            let gpu_format = channel_gpu_formats[ch_idx].unwrap_or_else(|| {
+                GpuTextureFormat::from_uncompressed(ch.format, ch.semantic.color_space())
+            });
+            ChannelTextureBinding {
+                channel: ch.name.clone(),
+                container,
+                gpu_format,
+                is_array,
+                files: core::mem::take(&mut channel_files[ch_idx]),
+            }
+        })
+        .collect();
+    atlas.set_textures(bindings)?;
+
+    let diff_from_previous = prev_atlas
+        .as_ref()
+        .map(|prev| AtlasDiff::compute(prev, &atlas));
 
     let atlas_json = atlas.to_json_pretty()?;
     for &meta_fmt in &req.manifest.output.metadata {
@@ -434,6 +659,18 @@ pub fn execute_build_with_manifest(
             MetadataFormat::Native => {
                 let rel = metadata_filename(&req.manifest.atlas.name, meta_fmt);
                 let bytes = atlas_json.as_bytes().to_vec();
+                published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
+                batch_to_publish.push((output_dir.join(&rel), bytes));
+            }
+            MetadataFormat::Binary => {
+                let rel = metadata_filename(&req.manifest.atlas.name, meta_fmt);
+                let bytes = atlas.to_bytes()?;
+                published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
+                batch_to_publish.push((output_dir.join(&rel), bytes));
+            }
+            MetadataFormat::Rust => {
+                let rel = metadata_filename(&req.manifest.atlas.name, meta_fmt);
+                let bytes = generate_rust_bindings(&atlas, &req.manifest.atlas.name).into_bytes();
                 published_hashes.insert(rel.clone(), bytes_blake3_hex(&bytes));
                 batch_to_publish.push((output_dir.join(&rel), bytes));
             }
@@ -559,6 +796,10 @@ fn check_no_input_overwrite(
     assets: &DecodedAssetSet,
 ) -> Result<HashSet<String>> {
     let mut input_map: HashMap<String, &PathBuf> = HashMap::new();
+    // Protect EVERY discovered/read input file (including fully-skipped empty grid sheets and sidecars!).
+    for p in &assets.input_files {
+        input_map.insert(normalize_path_key(p), p);
+    }
     for sprite in &assets.sprites {
         input_map.insert(
             normalize_path_key(&sprite.primary_path),
@@ -623,13 +864,68 @@ pub fn page_filename(
     }
 }
 
+/// Deterministic single-file `Texture2DArray` filename for `(channel_index, channel_name, ext)`.
+pub fn array_filename(
+    atlas_name: &str,
+    channel_index: usize,
+    channel_name: &str,
+    ext: &str,
+) -> String {
+    if channel_index == 0 {
+        format!("{atlas_name}.{ext}")
+    } else {
+        format!("{atlas_name}_{channel_name}.{ext}")
+    }
+}
+
 /// Deterministic metadata filename for a requested [`MetadataFormat`].
 pub fn metadata_filename(atlas_name: &str, fmt: MetadataFormat) -> String {
     match fmt {
         MetadataFormat::Native => format!("{atlas_name}.json"),
+        MetadataFormat::Binary => format!("{atlas_name}.atlas.bin"),
+        MetadataFormat::Rust => format!("{atlas_name}.rs"),
         MetadataFormat::TpHash => format!("{atlas_name}.tp-hash.json"),
         MetadataFormat::TpArray => format!("{atlas_name}.tp-array.json"),
     }
+}
+
+fn resolve_discovered_animations(
+    discovered: &[DiscoveredAnimation],
+    atlas: &Atlas,
+) -> Result<Vec<AnimationClip>> {
+    let idx_by_key: HashMap<&str, u32> = atlas
+        .sprite_infos()
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.key(), i as u32))
+        .collect();
+    let mut clips = Vec::with_capacity(discovered.len());
+    for anim in discovered {
+        let mut frames = Vec::with_capacity(anim.frames.len());
+        for (fkey, dur) in &anim.frames {
+            let Some(&s_idx) = idx_by_key.get(fkey.as_str()) else {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!(
+                        "animation '{}' references frame sprite '{}' which was omitted from the atlas (e.g. via `empty_sprite = \"skip\"`); set `empty_sprite = \"transparent-pixel\"` to preserve timed blank animation frames",
+                        anim.name, fkey
+                    ),
+                });
+            };
+            frames.push(AnimationFrame {
+                sprite_index: s_idx,
+                duration_ms: *dur,
+            });
+        }
+        if !frames.is_empty() {
+            clips.push(AnimationClip {
+                name: anim.name.clone().into_boxed_str(),
+                frames,
+                direction: anim.direction,
+                repeat: anim.repeat,
+            });
+        }
+    }
+    Ok(clips)
 }
 
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
@@ -638,4 +934,34 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Checks whether any pixel in `assets` for `channel_index` (or its `default_fill`) has
+/// non-opaque alpha (`!= 1.0`), ensuring multi-page non-array HDR channels choose one
+/// consistent GPU format (`Bc6hUfloat` vs `Rgba16Float`) across all pages.
+fn channel_assets_have_non_opaque_alpha(
+    assets: &DecodedAssetSet,
+    channel_index: usize,
+    default_fill: [u8; 4],
+) -> bool {
+    if default_fill[3] < 255 {
+        return true;
+    }
+    for sprite in &assets.sprites {
+        if let Some(Some(buf)) = sprite.channels.get(channel_index) {
+            if !buf.format().has_alpha() {
+                continue;
+            }
+            let view = buf.as_view();
+            for y in 0..buf.height() {
+                for x in 0..buf.width() {
+                    let a = view.pixel_alpha_f32(x, y);
+                    if !a.is_finite() || a != 1.0 {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }

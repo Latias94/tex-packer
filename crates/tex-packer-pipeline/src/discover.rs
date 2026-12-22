@@ -4,13 +4,46 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
+use globset::{Glob, GlobMatcher, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
-use tex_packer_core::{ChannelSpec, ColorSpace, Extent, PixelBuffer, PixelFormat, SpriteInput};
+use serde::Deserialize;
+use tex_packer_core::compositing::{decode_normal_pixel_f32, encode_normal_pixel_f32};
+use tex_packer_core::{
+    AnimationDirection, ChannelSpec, ColorSpace, Extent, PixelBuffer, PixelFormat, SpriteInput,
+    f32_to_f16,
+};
 use walkdir::WalkDir;
 
+use crate::aseprite::parse_aseprite;
 use crate::error::{PipelineError, Result};
-use crate::manifest::{ChannelConfig, KeyMode, PageGroupMode, ProjectManifest, SourceSection};
+use crate::manifest::{
+    ChannelConfig, GridSliceConfig, KeyMode, PageGroupMode, ProjectManifest, SourceSection,
+    SpriteRule,
+};
+
+/// Optional per-sprite sidecar metadata file (`<stem>.meta.toml`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SpriteSidecar {
+    #[serde(default)]
+    pub pivot: Option<[f32; 2]>,
+    #[serde(default)]
+    pub nine_slice: Option<[u32; 4]>,
+    #[serde(default)]
+    pub allow_rotation: Option<bool>,
+    #[serde(default)]
+    pub page_group: Option<String>,
+}
+
+/// Discovered animation clip referencing sprite keys prior to final atlas sprite-index resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredAnimation {
+    pub name: String,
+    /// `(sprite_key, duration_ms)` pairs in clip order.
+    pub frames: Vec<(String, u32)>,
+    pub direction: AnimationDirection,
+    pub repeat: Option<u32>,
+}
 
 /// One discovered sprite on disk (primary image + optional matched secondary channels).
 #[derive(Debug, Clone)]
@@ -22,6 +55,29 @@ pub struct DiscoveredSprite {
     /// Canonical order-independent group label used to derive [`Self::page_group`] and
     /// invalidate layout caches when grouping semantics change.
     pub page_group_label: Option<String>,
+    /// Source-level co-page group label prior to `[[sprite_rules]]` and sidecar overrides,
+    /// retained so expanded frames evaluate rules once in exact declaration order.
+    pub(crate) base_page_group_label: Option<String>,
+    /// Resolved normalized pivot from `[[sprite_rules]]` or `<stem>.meta.toml`.
+    pub pivot: Option<[f32; 2]>,
+    /// Resolved 9-slice insets `[left, top, right, bottom]` from rules or sidecar.
+    pub nine_slice: Option<[u32; 4]>,
+    /// Optional per-sprite rotation override.
+    pub allow_rotation: Option<bool>,
+    /// Optional uniform grid slicing config for sprite sheets.
+    pub grid: Option<GridSliceConfig>,
+    /// Whether `.9.png` Android 9-patch guide border parsing is enabled for this source.
+    pub parse_nine_patch: bool,
+    /// Whether multi-frame Aseprite or grid sprite sheets should be grouped onto one page by default.
+    pub group_animations: bool,
+    /// True when the primary file is an Aseprite `.ase` / `.aseprite` document.
+    pub is_aseprite: bool,
+    /// Optional sidecar `.meta.toml` path read for overwrite protection and fingerprinting.
+    pub sidecar_path: Option<PathBuf>,
+    /// Sidecar overrides retained separately so expanded keys (Aseprite/grid) still let sidecar win over glob rules.
+    pub(crate) sidecar_overrides: SpriteSidecar,
+    /// Shared compiled manifest rules applied to expanded frame/tile keys as well.
+    pub(crate) sprite_rules: Arc<Vec<(GlobMatcher, SpriteRule)>>,
     /// Discovery fingerprint of the manifest/base_dir that produced this item.
     pub discovery_fingerprint: Option<[u8; 32]>,
 }
@@ -38,12 +94,18 @@ pub struct DecodedSprite {
     /// Strictly reflects pixel/file content (independent of co-page grouping) so incremental
     /// builds preserve UV stability when unrelated directories or groups are added.
     pub content_hash: [u8; 32],
+    /// Exact per-channel decoded pixel hashes (`None` when this sprite omits the channel),
+    /// ensuring page render cache invalidation is sound across channel reordering and transforms.
+    pub channel_hashes: Vec<Option<[u8; 32]>>,
     /// Aligned 1:1 with `DecodedAssetSet::channel_specs`; `channels[0]` is always `Some`.
     pub channels: Vec<Option<Arc<PixelBuffer>>>,
     /// Optional deterministic co-page affinity group ID.
     pub page_group: Option<u32>,
     /// Canonical order-independent co-page group label, if grouped.
     pub page_group_label: Option<String>,
+    pub pivot: Option<[f32; 2]>,
+    pub nine_slice: Option<[u32; 4]>,
+    pub allow_rotation: Option<bool>,
 }
 
 /// Deterministically sorted, decoded sprite collection ready for zero-copy `Atlas::prepare`.
@@ -51,9 +113,14 @@ pub struct DecodedSprite {
 pub struct DecodedAssetSet {
     pub sprites: Vec<DecodedSprite>,
     pub channel_specs: Vec<ChannelSpec>,
-    /// BLAKE3 hash covering all sprite keys, per-sprite content hashes, co-page labels, and channel specs.
+    /// Every input file path read during discovery/decoding (primary, secondary, sidecar),
+    /// including files whose grid tiles were all skipped as empty — used for overwrite & stale protection.
+    pub input_files: Vec<PathBuf>,
+    /// Animations extracted from Aseprite tags or grid-sliced sprite sheets.
+    pub animations: Vec<DiscoveredAnimation>,
+    /// BLAKE3 hash covering all sprite keys, per-sprite content hashes, metadata, co-page labels, animations, and channel specs.
     pub input_fingerprint: [u8; 32],
-    /// Optional BLAKE3 fingerprint of the discovery inputs (`sources`, `channels`, `base_dir`,
+    /// Optional BLAKE3 fingerprint of the discovery inputs (`sources`, `channels`, `sprite_rules`, `base_dir`,
     /// `page_group_mode`, buffer limits) used to validate `BuildRequest::preloaded_assets`.
     pub discovery_fingerprint: Option<[u8; 32]>,
 }
@@ -93,7 +160,35 @@ pub fn discovery_fingerprint(manifest: &ProjectManifest, base_dir: &Path) -> [u8
             h.update(pat.as_bytes());
             h.update(&[0u8]);
         }
-        h.update(&[src.key_mode as u8, src.page_group_mode as u8]);
+        h.update(&[
+            src.key_mode as u8,
+            src.page_group_mode as u8,
+            match src.group_animations {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+            u8::from(src.parse_nine_patch),
+        ]);
+        if let Some(ref grid) = src.grid {
+            h.update(&[1u8]);
+            h.update(&grid.tile_width.to_le_bytes());
+            h.update(&grid.tile_height.to_le_bytes());
+            h.update(&grid.margin.to_le_bytes());
+            h.update(&grid.spacing.to_le_bytes());
+            h.update(&[u8::from(grid.skip_empty)]);
+            match grid.animation_fps {
+                Some(fps) => {
+                    h.update(&[1u8]);
+                    h.update(&fps.to_le_bytes());
+                }
+                None => {
+                    h.update(&[0u8]);
+                }
+            }
+        } else {
+            h.update(&[0u8]);
+        }
         match &src.key_prefix {
             Some(prefix) => {
                 h.update(&[1u8]);
@@ -104,6 +199,11 @@ pub fn discovery_fingerprint(manifest: &ProjectManifest, base_dir: &Path) -> [u8
                 h.update(&[0u8]);
             }
         }
+    }
+
+    if let Ok(rules_json) = serde_json::to_vec(&manifest.sprite_rules) {
+        h.update(&(rules_json.len() as u64).to_le_bytes());
+        h.update(&rules_json);
     }
 
     let specs: Vec<ChannelSpec> = if manifest.channels.is_empty() {
@@ -162,6 +262,15 @@ impl DecodedAssetSet {
                 if let Some(pg) = sprite.page_group {
                     input = input.page_group(pg);
                 }
+                if let Some(p) = sprite.pivot {
+                    input = input.pivot(p[0], p[1]);
+                }
+                if let Some(ns) = sprite.nine_slice {
+                    input = input.nine_slice(ns[0], ns[1], ns[2], ns[3]);
+                }
+                if let Some(rot) = sprite.allow_rotation {
+                    input = input.allow_rotation(rot);
+                }
                 for (ch_idx, buf_opt) in sprite.channels.iter().enumerate() {
                     if let Some(buf) = buf_opt {
                         input =
@@ -204,6 +313,21 @@ pub fn discover_sprites(
         .map(|d| normalize_path_key(&resolve_path(base_dir, d)));
 
     let disc_fp = discovery_fingerprint(manifest, base_dir);
+    let compiled_rules: Arc<Vec<(GlobMatcher, SpriteRule)>> = Arc::new(
+        manifest
+            .sprite_rules
+            .iter()
+            .map(|rule| {
+                let matcher = Glob::new(&rule.pattern)
+                    .map_err(|err| PipelineError::Glob {
+                        pattern: rule.pattern.clone(),
+                        reason: err.to_string(),
+                    })?
+                    .compile_matcher();
+                Ok((matcher, rule.clone()))
+            })
+            .collect::<Result<Vec<_>>>()?,
+    );
     let mut by_key: BTreeMap<String, DiscoveredSprite> = BTreeMap::new();
 
     for (src_idx, source) in manifest.sources.iter().enumerate() {
@@ -266,46 +390,21 @@ pub fn discover_sprites(
             ra.cmp(&rb)
         });
 
-        // Index ONLY include-matched, non-excluded files by `(parent_dir, stem)`.
-        let mut dir_stem_to_paths: HashMap<(PathBuf, String), Vec<PathBuf>> = HashMap::new();
-        for path in &matched_files {
-            if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
-                dir_stem_to_paths
-                    .entry((parent.to_path_buf(), stem.to_string_lossy().into_owned()))
-                    .or_default()
-                    .push(path.clone());
-            }
-        }
+        let partition = SourceFilePartition::build(
+            &matched_files,
+            &secondary_channels,
+            source.parse_nine_patch,
+        );
+        let mut assigned_file_keys: HashSet<String> = HashSet::with_capacity(matched_files.len());
 
-        // Only classify a suffixed file as secondary if its corresponding base primary exists in the same dir!
-        let mut paired_secondary_files: HashSet<PathBuf> = HashSet::new();
-        if !secondary_channels.is_empty() {
-            for path in &matched_files {
-                let Some(parent) = path.parent() else {
-                    continue;
-                };
-                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                for &(_, suffix) in &secondary_channels {
-                    if let Some(base_stem) = stem.strip_suffix(suffix)
-                        && !base_stem.is_empty()
-                        && dir_stem_to_paths
-                            .contains_key(&(parent.to_path_buf(), base_stem.to_string()))
-                    {
-                        paired_secondary_files.insert(path.clone());
-                        break;
-                    }
-                }
-            }
-        }
+        for &path in partition.primaries() {
+            let is_aseprite = is_aseprite_path(path);
+            let is_nine_patch = source.parse_nine_patch && !is_aseprite && is_nine_patch_path(path);
 
-        for path in &matched_files {
-            if paired_secondary_files.contains(path) {
-                continue;
+            let mut key = compute_sprite_key(source, &root, path)?;
+            if is_nine_patch && let Some(stripped) = key.strip_suffix(".9") {
+                key = stripped.to_string();
             }
-
-            let key = compute_sprite_key(source, &root, path)?;
             if let Some(existing) = by_key.get(&key) {
                 return Err(PipelineError::DuplicateSpriteKey {
                     key,
@@ -316,33 +415,24 @@ pub fn discover_sprites(
 
             let mut channel_paths = vec![None; channel_count];
             channel_paths[0] = Some(path.clone());
+            assigned_file_keys.insert(normalize_path_key(path));
 
-            if !secondary_channels.is_empty()
-                && let (Some(parent), Some(stem)) = (path.parent(), path.file_stem())
-            {
-                let stem_str = stem.to_string_lossy();
-                let primary_ext = path.extension().and_then(|e| e.to_str());
+            if !secondary_channels.is_empty() {
                 for &(ch_idx, suffix) in &secondary_channels {
-                    let target_stem = format!("{stem_str}{suffix}");
-                    if let Some(cands) = dir_stem_to_paths.get(&(parent.to_path_buf(), target_stem))
-                    {
-                        let chosen = primary_ext
-                            .and_then(|ext| {
-                                cands.iter().find(|p| {
-                                    p.extension()
-                                        .and_then(|e| e.to_str())
-                                        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-                                })
-                            })
-                            .or_else(|| cands.first())
-                            .cloned();
-                        channel_paths[ch_idx] = chosen;
+                    if let Some(chosen) = partition.resolve_secondary(
+                        path,
+                        &key,
+                        &manifest.channels[ch_idx].name,
+                        suffix,
+                    )? {
+                        assigned_file_keys.insert(normalize_path_key(chosen));
+                        channel_paths[ch_idx] = Some(chosen.clone());
                     }
                 }
             }
 
-            let page_group_label = match source.page_group_mode {
-                PageGroupMode::None => None,
+            let base_page_group_label = match source.page_group_mode {
+                PageGroupMode::Auto | PageGroupMode::None => None,
                 PageGroupMode::Source => Some(format!("src:{src_idx}")),
                 PageGroupMode::ParentDir => {
                     let rel = normalize_rel_path(&root, path);
@@ -358,6 +448,57 @@ pub fn discover_sprites(
                     Some(format!("src:{src_idx}/top:{top}"))
                 }
             };
+            let mut page_group_label = base_page_group_label.clone();
+
+            let mut pivot: Option<[f32; 2]> = None;
+            let mut nine_slice: Option<[u32; 4]> = None;
+            let mut allow_rotation: Option<bool> = None;
+
+            apply_matching_rules(
+                &compiled_rules,
+                &key,
+                &mut pivot,
+                &mut nine_slice,
+                &mut allow_rotation,
+                &mut page_group_label,
+            );
+
+            // Optional `<stem>.meta.toml` sidecar overrides glob rules.
+            let mut sidecar_path: Option<PathBuf> = None;
+            let mut sidecar_overrides = SpriteSidecar::default();
+            if let (Some(parent), Some(stem)) = (path.parent(), path.file_stem()) {
+                let sc_path = parent.join(format!("{}.meta.toml", stem.to_string_lossy()));
+                if sc_path.is_file() {
+                    let text =
+                        std::fs::read_to_string(&sc_path).map_err(|source| PipelineError::Io {
+                            path: sc_path.clone(),
+                            source,
+                        })?;
+                    let sc: SpriteSidecar =
+                        toml::from_str(&text).map_err(|err| PipelineError::ManifestParse {
+                            path: sc_path.clone(),
+                            reason: err.to_string(),
+                        })?;
+                    if let Some(p) = sc.pivot
+                        && (!p[0].is_finite() || !p[1].is_finite())
+                    {
+                        return Err(PipelineError::ManifestParse {
+                            path: sc_path.clone(),
+                            reason: "sidecar pivot must be finite".into(),
+                        });
+                    }
+                    apply_sidecar_overrides(
+                        &sc,
+                        &mut pivot,
+                        &mut nine_slice,
+                        &mut allow_rotation,
+                        &mut page_group_label,
+                    );
+                    sidecar_overrides = sc;
+                    sidecar_path = Some(sc_path);
+                }
+            }
+
             let page_group = page_group_label.as_deref().map(stable_page_group_id);
 
             by_key.insert(
@@ -368,10 +509,26 @@ pub fn discover_sprites(
                     channel_paths,
                     page_group,
                     page_group_label,
+                    base_page_group_label,
+                    pivot,
+                    nine_slice,
+                    allow_rotation,
+                    grid: source.grid.clone(),
+                    parse_nine_patch: source.parse_nine_patch,
+                    group_animations: source.should_group_animations(),
+                    is_aseprite,
+                    sidecar_path,
+                    sidecar_overrides,
+                    sprite_rules: Arc::clone(&compiled_rules),
                     discovery_fingerprint: Some(disc_fp),
                 },
             );
         }
+
+        // Structural safety conservation invariant: EVERY matched input file in this source MUST
+        // be owned either as a primary sprite or as an attached secondary channel (so overwrite
+        // protection & stale cleanup can never drop a matched user file).
+        SourceFilePartition::verify_conservation(&matched_files, &assigned_file_keys)?;
     }
 
     if by_key.is_empty() {
@@ -396,22 +553,40 @@ pub fn decode_sprites(
         channel_configs.iter().map(ChannelConfig::to_spec).collect()
     };
 
-    let decoded_results: Vec<Result<DecodedSprite>> = discovered
+    // Collect EVERY discovered input path (primary, secondary, sidecar) unconditionally BEFORE
+    // grid `skip_empty` can drop transparent sheets so overwrite protection & stale cleanup cover all inputs!
+    let mut all_input_files: Vec<PathBuf> = Vec::new();
+    let mut seen_input_keys: HashSet<String> = HashSet::new();
+    for item in discovered {
+        for p in std::iter::once(&item.primary_path)
+            .chain(item.channel_paths.iter().flatten())
+            .chain(item.sidecar_path.iter())
+        {
+            if seen_input_keys.insert(normalize_path_key(p)) {
+                all_input_files.push(p.clone());
+            }
+        }
+    }
+
+    let decoded_batches: Vec<Result<(Vec<DecodedSprite>, Vec<DiscoveredAnimation>)>> = discovered
         .par_iter()
         .map(|item| {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(PipelineError::Cancelled);
             }
 
-            let mut sprite_hasher = blake3::Hasher::new();
-            sprite_hasher.update(b"tex-packer-sprite-v2\0");
-            sprite_hasher.update(item.key.as_bytes());
-            sprite_hasher.update(&[0u8]);
+            if item.is_aseprite {
+                return decode_aseprite_item(item, &channel_specs, max_buffer_bytes);
+            }
 
             let mut buffers: Vec<Option<Arc<PixelBuffer>>> =
                 Vec::with_capacity(channel_specs.len());
-            let mut source_paths: Vec<PathBuf> = Vec::with_capacity(channel_specs.len());
+            let mut source_paths: Vec<PathBuf> = Vec::with_capacity(channel_specs.len() + 1);
+            if let Some(ref sc) = item.sidecar_path {
+                source_paths.push(sc.clone());
+            }
             let mut primary_size: Option<Extent> = None;
+            let mut auto_nine_slice: Option<[u32; 4]> = None;
 
             for (ch_idx, spec) in channel_specs.iter().enumerate() {
                 let path_opt = item.channel_paths.get(ch_idx).and_then(|p| p.as_ref());
@@ -424,7 +599,6 @@ pub fn decode_sprites(
                                 reason: "missing primary channel image".into(),
                             });
                         }
-                        sprite_hasher.update(&[0u8]);
                         buffers.push(None);
                     }
                     Some(path) => {
@@ -433,8 +607,6 @@ pub fn decode_sprites(
                             path: path.clone(),
                             source,
                         })?;
-                        sprite_hasher.update(&[1u8, spec.format as u8]);
-                        sprite_hasher.update(blake3::hash(&raw_bytes).as_bytes());
 
                         let dyn_img = decode_image_with_limits(
                             &raw_bytes,
@@ -443,12 +615,63 @@ pub fn decode_sprites(
                             max_buffer_bytes,
                         )?;
 
-                        let buf = convert_dynamic_image(
-                            dyn_img,
-                            spec.format,
-                            spec.semantic.color_space(),
-                            max_buffer_bytes,
-                        )?;
+                        // Preserve original primary alpha when source image carries alpha even if
+                        // `spec.format` is alpha-less (e.g. `Rgb8`/`R8`/`R16`) so `grid.skip_empty`,
+                        // `TrimMode::Alpha`, polygon extraction, and secondary PBR masking stay exact!
+                        let decode_fmt = if ch_idx == 0 {
+                            primary_decode_format(spec.format, dyn_img.color().has_alpha())
+                        } else {
+                            spec.format
+                        };
+                        let is_normal = spec.semantic.normal_rotation().is_some();
+
+                        // Strip `.9.png` guide border only when THIS file itself is a `.9.png` and
+                        // `parse_nine_patch` is enabled; detect guides on original RGBA before Rgb8 drop!
+                        let strip_this_file = item.parse_nine_patch && is_nine_patch_path(path);
+                        let (buf, detected_ns) = if strip_this_file {
+                            let detected = if ch_idx == 0 {
+                                detect_android_nine_patch_guides(&dyn_img, path)?
+                            } else {
+                                None
+                            };
+                            let full_buf = convert_dynamic_image(
+                                dyn_img,
+                                decode_fmt,
+                                spec.semantic.color_space(),
+                                is_normal,
+                                max_buffer_bytes,
+                            )?;
+                            if full_buf.width() < 3 || full_buf.height() < 3 {
+                                return Err(PipelineError::Decode {
+                                    path: path.clone(),
+                                    reason: format!(
+                                        "Android .9.png must be at least 3x3 (got {}x{})",
+                                        full_buf.width(),
+                                        full_buf.height()
+                                    ),
+                                });
+                            }
+                            let cropped = crop_pixel_buffer(
+                                &full_buf,
+                                1,
+                                1,
+                                Extent::new(full_buf.width() - 2, full_buf.height() - 2)?,
+                                max_buffer_bytes,
+                            )?;
+                            (cropped, detected)
+                        } else {
+                            let full_buf = convert_dynamic_image(
+                                dyn_img,
+                                decode_fmt,
+                                spec.semantic.color_space(),
+                                is_normal,
+                                max_buffer_bytes,
+                            )?;
+                            (full_buf, None)
+                        };
+                        if ch_idx == 0 && detected_ns.is_some() {
+                            auto_nine_slice = detected_ns;
+                        }
 
                         if let Some(expected) = primary_size {
                             if buf.size() != expected {
@@ -468,30 +691,65 @@ pub fn decode_sprites(
                         } else {
                             primary_size = Some(buf.size());
                         }
+
                         buffers.push(Some(Arc::new(buf)));
                     }
                 }
             }
 
-            Ok(DecodedSprite {
-                key: item.key.clone(),
-                primary_path: item.primary_path.clone(),
-                source_paths,
-                content_hash: *sprite_hasher.finalize().as_bytes(),
-                channels: buffers,
-                page_group: item.page_group,
-                page_group_label: item.page_group_label.clone(),
-            })
+            if let Some(ref grid) = item.grid {
+                return slice_grid_item(
+                    item,
+                    grid,
+                    &buffers,
+                    &source_paths,
+                    auto_nine_slice,
+                    max_buffer_bytes,
+                );
+            }
+
+            Ok((
+                vec![finalize_expanded_frame(
+                    item,
+                    source_paths,
+                    ExpandedFrame {
+                        key: item.key.clone(),
+                        channels: buffers,
+                        default_pivot: None,
+                        default_nine_slice: auto_nine_slice,
+                        default_group_label: None,
+                        hash_domain: b"tex-packer-sprite-v4\0",
+                    },
+                )],
+                Vec::new(),
+            ))
         })
         .collect();
 
-    let mut sprites = Vec::with_capacity(decoded_results.len());
-    for res in decoded_results {
-        sprites.push(res?);
+    let mut sprites = Vec::new();
+    let mut animations = Vec::new();
+    let mut seen_keys: HashMap<String, PathBuf> = HashMap::new();
+    for res in decoded_batches {
+        let (batch_sprites, batch_anims) = res?;
+        for s in batch_sprites {
+            if let Some(first) = seen_keys.insert(s.key.clone(), s.primary_path.clone()) {
+                return Err(PipelineError::DuplicateSpriteKey {
+                    key: s.key,
+                    first,
+                    second: s.primary_path,
+                });
+            }
+            sprites.push(s);
+        }
+        animations.extend(batch_anims);
+    }
+
+    if sprites.is_empty() {
+        return Err(PipelineError::NoInputsFound);
     }
 
     let mut set_hasher = blake3::Hasher::new();
-    set_hasher.update(b"tex-packer-asset-set-v2\0");
+    set_hasher.update(b"tex-packer-asset-set-v3\0");
     for spec in &channel_specs {
         set_hasher.update(spec.name.as_bytes());
         set_hasher.update(&[0u8, spec.format as u8]);
@@ -516,6 +774,47 @@ pub fn decode_sprites(
                 set_hasher.update(&[0u8]);
             }
         }
+        match s.pivot {
+            Some(p) => {
+                set_hasher.update(&[1u8]);
+                set_hasher.update(&p[0].to_bits().to_le_bytes());
+                set_hasher.update(&p[1].to_bits().to_le_bytes());
+            }
+            None => {
+                set_hasher.update(&[0u8]);
+            }
+        }
+        match s.nine_slice {
+            Some(ns) => {
+                set_hasher.update(&[1u8]);
+                for v in ns {
+                    set_hasher.update(&v.to_le_bytes());
+                }
+            }
+            None => {
+                set_hasher.update(&[0u8]);
+            }
+        }
+        match s.allow_rotation {
+            Some(r) => {
+                set_hasher.update(&[1u8, u8::from(r)]);
+            }
+            None => {
+                set_hasher.update(&[0u8]);
+            }
+        }
+    }
+    set_hasher.update(&(animations.len() as u64).to_le_bytes());
+    for anim in &animations {
+        set_hasher.update(anim.name.as_bytes());
+        set_hasher.update(&[0u8, anim.direction as u8]);
+        set_hasher.update(&anim.repeat.unwrap_or(u32::MAX).to_le_bytes());
+        set_hasher.update(&(anim.frames.len() as u64).to_le_bytes());
+        for (fkey, dur) in &anim.frames {
+            set_hasher.update(fkey.as_bytes());
+            set_hasher.update(&[0u8]);
+            set_hasher.update(&dur.to_le_bytes());
+        }
     }
 
     let shared_disc_fp = discovered
@@ -530,9 +829,570 @@ pub fn decode_sprites(
     Ok(DecodedAssetSet {
         sprites,
         channel_specs,
+        input_files: all_input_files,
+        animations,
         input_fingerprint: *set_hasher.finalize().as_bytes(),
         discovery_fingerprint: shared_disc_fp,
     })
+}
+
+fn hash_pixel_buffer(buf: &PixelBuffer) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"tex-packer-pxbuf-v1\0");
+    h.update(&buf.width().to_le_bytes());
+    h.update(&buf.height().to_le_bytes());
+    h.update(&[buf.format() as u8, buf.color_space() as u8]);
+    h.update(buf.bytes());
+    *h.finalize().as_bytes()
+}
+
+fn is_aseprite_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ase") || e.eq_ignore_ascii_case("aseprite"))
+}
+
+fn is_nine_patch_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".9.png"))
+}
+
+fn apply_matching_rules(
+    rules: &[(GlobMatcher, SpriteRule)],
+    key: &str,
+    pivot: &mut Option<[f32; 2]>,
+    nine_slice: &mut Option<[u32; 4]>,
+    allow_rotation: &mut Option<bool>,
+    group_label: &mut Option<String>,
+) {
+    for (matcher, rule) in rules {
+        if matcher.is_match(key) {
+            if let Some(p) = rule.pivot {
+                *pivot = Some(p);
+            }
+            if let Some(ns) = rule.nine_slice {
+                *nine_slice = Some(ns);
+            }
+            if let Some(rot) = rule.allow_rotation {
+                *allow_rotation = Some(rot);
+            }
+            if let Some(ref pg) = rule.page_group {
+                // Unified `explicit:` namespace shared between rules and sidecars.
+                *group_label = Some(format!("explicit:{pg}"));
+            }
+        }
+    }
+}
+
+fn apply_sidecar_overrides(
+    sidecar: &SpriteSidecar,
+    pivot: &mut Option<[f32; 2]>,
+    nine_slice: &mut Option<[u32; 4]>,
+    allow_rotation: &mut Option<bool>,
+    group_label: &mut Option<String>,
+) {
+    if let Some(p) = sidecar.pivot {
+        *pivot = Some(p);
+    }
+    if let Some(ns) = sidecar.nine_slice {
+        *nine_slice = Some(ns);
+    }
+    if let Some(rot) = sidecar.allow_rotation {
+        *allow_rotation = Some(rot);
+    }
+    if let Some(ref pg) = sidecar.page_group {
+        *group_label = Some(format!("explicit:{pg}"));
+    }
+}
+
+/// Unified Stage-2 frame representation produced by single-image/9-patch, grid-sheet, and
+/// Aseprite expanders before shared hashing, metadata resolution, and `DecodedSprite` assembly.
+struct ExpandedFrame {
+    key: String,
+    channels: Vec<Option<Arc<PixelBuffer>>>,
+    default_pivot: Option<[f32; 2]>,
+    default_nine_slice: Option<[u32; 4]>,
+    default_group_label: Option<String>,
+    hash_domain: &'static [u8],
+}
+
+/// Shared finalizer computing per-channel hashes, content hash, declaration-order rule/sidecar
+/// metadata precedence, and deterministic co-page group ID identically across all source types.
+fn finalize_expanded_frame(
+    item: &DiscoveredSprite,
+    source_paths: Vec<PathBuf>,
+    frame: ExpandedFrame,
+) -> DecodedSprite {
+    let mut pivot = frame.default_pivot;
+    let mut nine_slice = frame.default_nine_slice;
+    let mut allow_rotation = None;
+    let mut group_label = item
+        .base_page_group_label
+        .clone()
+        .or(frame.default_group_label);
+
+    // Evaluate all `[[sprite_rules]]` in ONE exact declaration-order pass matching either the
+    // base sprite key or expanded frame key (so earlier wildcards never override later specific rules).
+    for (matcher, rule) in item.sprite_rules.iter() {
+        if matcher.is_match(&item.key) || (frame.key != item.key && matcher.is_match(&frame.key)) {
+            if let Some(p) = rule.pivot {
+                pivot = Some(p);
+            }
+            if let Some(ns) = rule.nine_slice {
+                nine_slice = Some(ns);
+            }
+            if let Some(rot) = rule.allow_rotation {
+                allow_rotation = Some(rot);
+            }
+            if let Some(ref pg) = rule.page_group {
+                group_label = Some(format!("explicit:{pg}"));
+            }
+        }
+    }
+
+    apply_sidecar_overrides(
+        &item.sidecar_overrides,
+        &mut pivot,
+        &mut nine_slice,
+        &mut allow_rotation,
+        &mut group_label,
+    );
+    let page_group = group_label.as_deref().map(stable_page_group_id);
+
+    let mut h = blake3::Hasher::new();
+    h.update(frame.hash_domain);
+    h.update(frame.key.as_bytes());
+    h.update(&[0u8]);
+
+    let mut channel_hashes = Vec::with_capacity(frame.channels.len());
+    for buf_opt in &frame.channels {
+        match buf_opt {
+            Some(buf) => {
+                let ch_hash = hash_pixel_buffer(buf);
+                h.update(&[1u8]);
+                h.update(&ch_hash);
+                channel_hashes.push(Some(ch_hash));
+            }
+            None => {
+                h.update(&[0u8]);
+                channel_hashes.push(None);
+            }
+        }
+    }
+
+    DecodedSprite {
+        key: frame.key,
+        primary_path: item.primary_path.clone(),
+        source_paths,
+        content_hash: *h.finalize().as_bytes(),
+        channel_hashes,
+        channels: frame.channels,
+        page_group,
+        page_group_label: group_label,
+        pivot,
+        nine_slice,
+        allow_rotation,
+    }
+}
+
+fn decode_aseprite_item(
+    item: &DiscoveredSprite,
+    channel_specs: &[ChannelSpec],
+    max_buffer_bytes: usize,
+) -> Result<(Vec<DecodedSprite>, Vec<DiscoveredAnimation>)> {
+    let raw_bytes = std::fs::read(&item.primary_path).map_err(|source| PipelineError::Io {
+        path: item.primary_path.clone(),
+        source,
+    })?;
+    let doc = parse_aseprite(&raw_bytes, &item.primary_path, max_buffer_bytes)?;
+
+    let mut source_paths = vec![item.primary_path.clone()];
+    if let Some(ref sc) = item.sidecar_path {
+        source_paths.push(sc.clone());
+    }
+    let frame_count = doc.frames.len();
+    let expected_size = Extent::new(doc.width, doc.height)?;
+
+    // Decode any paired secondary channels (`.ase`/`.aseprite` with matching frame count, or
+    // raster images for single-frame Aseprite documents; reject ambiguous multi-frame raster pairs).
+    let mut secondary_frames: Vec<Option<Vec<Arc<PixelBuffer>>>> = vec![None; channel_specs.len()];
+    for (ch_idx, spec) in channel_specs.iter().enumerate().skip(1) {
+        let Some(sec_path) = item.channel_paths.get(ch_idx).and_then(|p| p.as_ref()) else {
+            continue;
+        };
+        source_paths.push(sec_path.clone());
+        let sec_raw = std::fs::read(sec_path).map_err(|source| PipelineError::Io {
+            path: sec_path.clone(),
+            source,
+        })?;
+        if is_aseprite_path(sec_path) {
+            let sec_doc = parse_aseprite(&sec_raw, sec_path, max_buffer_bytes)?;
+            if sec_doc.frames.len() != frame_count {
+                return Err(PipelineError::ChannelMismatch {
+                    key: item.key.clone(),
+                    channel: spec.name.clone(),
+                    reason: format!(
+                        "secondary Aseprite '{}' has {} frame(s), expected {frame_count} to match primary",
+                        sec_path.display(),
+                        sec_doc.frames.len()
+                    ),
+                });
+            }
+            if sec_doc.width != doc.width || sec_doc.height != doc.height {
+                return Err(PipelineError::ChannelMismatch {
+                    key: item.key.clone(),
+                    channel: spec.name.clone(),
+                    reason: format!(
+                        "secondary Aseprite '{}' is {}x{}, expected {}x{}",
+                        sec_path.display(),
+                        sec_doc.width,
+                        sec_doc.height,
+                        doc.width,
+                        doc.height
+                    ),
+                });
+            }
+            let is_normal = spec.semantic.normal_rotation().is_some();
+            let mut bufs = Vec::with_capacity(frame_count);
+            for f in sec_doc.frames {
+                let converted = if spec.format == PixelFormat::Rgba8 {
+                    f.buffer
+                } else {
+                    let dyn_img = image::DynamicImage::ImageRgba8(f.buffer.to_rgba_image());
+                    convert_dynamic_image(
+                        dyn_img,
+                        spec.format,
+                        spec.semantic.color_space(),
+                        is_normal,
+                        max_buffer_bytes,
+                    )?
+                };
+                bufs.push(Arc::new(converted));
+            }
+            secondary_frames[ch_idx] = Some(bufs);
+        } else if frame_count == 1 {
+            let dyn_img =
+                decode_image_with_limits(&sec_raw, sec_path, spec.format, max_buffer_bytes)?;
+            let buf = convert_dynamic_image(
+                dyn_img,
+                spec.format,
+                spec.semantic.color_space(),
+                spec.semantic.normal_rotation().is_some(),
+                max_buffer_bytes,
+            )?;
+            if buf.size() != expected_size {
+                return Err(PipelineError::ChannelMismatch {
+                    key: item.key.clone(),
+                    channel: spec.name.clone(),
+                    reason: format!(
+                        "secondary image '{}' is {}x{}, expected {}x{} to match Aseprite primary",
+                        sec_path.display(),
+                        buf.width(),
+                        buf.height(),
+                        expected_size.width(),
+                        expected_size.height()
+                    ),
+                });
+            }
+            secondary_frames[ch_idx] = Some(vec![Arc::new(buf)]);
+        } else {
+            return Err(PipelineError::ChannelMismatch {
+                key: item.key.clone(),
+                channel: spec.name.clone(),
+                reason: format!(
+                    "multi-frame Aseprite '{}' ({frame_count} frames) cannot pair with single-frame secondary image '{}'; provide a matching {frame_count}-frame .ase/.aseprite file",
+                    item.primary_path.display(),
+                    sec_path.display()
+                ),
+            });
+        }
+    }
+
+    let default_group =
+        (frame_count > 1 && item.group_animations).then(|| format!("aseprite:{}", item.key));
+    let durations: Vec<u32> = doc.frames.iter().map(|f| f.duration_ms).collect();
+    let tags = doc.tags;
+
+    let mut frame_keys = Vec::with_capacity(frame_count);
+    let mut sprites = Vec::with_capacity(frame_count);
+    for (idx, frame) in doc.frames.into_iter().enumerate() {
+        let fkey = if frame_count == 1 {
+            item.key.clone()
+        } else {
+            format!("{}_{idx}", item.key)
+        };
+
+        let primary_spec = &channel_specs[0];
+        let decode_fmt = primary_decode_format(primary_spec.format, true);
+        let primary_buf = if decode_fmt == PixelFormat::Rgba8 {
+            frame.buffer
+        } else {
+            let dyn_img = image::DynamicImage::ImageRgba8(frame.buffer.to_rgba_image());
+            convert_dynamic_image(
+                dyn_img,
+                decode_fmt,
+                primary_spec.semantic.color_space(),
+                primary_spec.semantic.normal_rotation().is_some(),
+                max_buffer_bytes,
+            )?
+        };
+
+        let mut channels = vec![None; channel_specs.len()];
+        channels[0] = Some(Arc::new(primary_buf));
+        for ch_idx in 1..channel_specs.len() {
+            if let Some(ref per_frame) = secondary_frames[ch_idx] {
+                channels[ch_idx] = Some(Arc::clone(&per_frame[idx]));
+            }
+        }
+
+        frame_keys.push(fkey.clone());
+        sprites.push(finalize_expanded_frame(
+            item,
+            source_paths.clone(),
+            ExpandedFrame {
+                key: fkey,
+                channels,
+                default_pivot: frame.pivot,
+                default_nine_slice: frame.nine_slice,
+                default_group_label: default_group.clone(),
+                hash_domain: b"tex-packer-ase-frame-v2\0",
+            },
+        ));
+    }
+
+    let mut anims = Vec::new();
+    if !tags.is_empty() {
+        for tag in &tags {
+            let clip_name = if tags.len() == 1 && tag.name == item.key {
+                tag.name.clone()
+            } else {
+                format!("{}/{}", item.key, tag.name)
+            };
+            let frames: Vec<(String, u32)> = (tag.from_frame..=tag.to_frame)
+                .map(|i| (frame_keys[i].clone(), durations[i]))
+                .collect();
+            anims.push(DiscoveredAnimation {
+                name: clip_name,
+                frames,
+                direction: tag.direction,
+                repeat: tag.repeat,
+            });
+        }
+    } else if frame_count > 1 {
+        let frames: Vec<(String, u32)> = durations
+            .iter()
+            .enumerate()
+            .map(|(i, &dur)| (frame_keys[i].clone(), dur))
+            .collect();
+        anims.push(DiscoveredAnimation {
+            name: item.key.clone(),
+            frames,
+            direction: AnimationDirection::Forward,
+            repeat: None,
+        });
+    }
+
+    Ok((sprites, anims))
+}
+
+fn slice_grid_item(
+    item: &DiscoveredSprite,
+    grid: &GridSliceConfig,
+    full_channels: &[Option<Arc<PixelBuffer>>],
+    source_paths: &[PathBuf],
+    default_nine_slice: Option<[u32; 4]>,
+    max_buffer_bytes: usize,
+) -> Result<(Vec<DecodedSprite>, Vec<DiscoveredAnimation>)> {
+    let primary = full_channels[0]
+        .as_ref()
+        .ok_or_else(|| PipelineError::ChannelMismatch {
+            key: item.key.clone(),
+            channel: "primary".into(),
+            reason: "missing primary image for grid slicing".into(),
+        })?;
+    let pw = primary.width();
+    let ph = primary.height();
+    let tw = grid.tile_width;
+    let th = grid.tile_height;
+    let step_x = tw.saturating_add(grid.spacing);
+    let step_y = th.saturating_add(grid.spacing);
+    if step_x == 0
+        || step_y == 0
+        || pw < grid.margin.saturating_add(tw)
+        || ph < grid.margin.saturating_add(th)
+    {
+        return Err(PipelineError::Decode {
+            path: item.primary_path.clone(),
+            reason: format!(
+                "grid {}x{} (margin {}) does not fit image {}x{}",
+                tw, th, grid.margin, pw, ph
+            ),
+        });
+    }
+
+    let default_group = item.group_animations.then(|| format!("sheet:{}", item.key));
+
+    let mut sprites = Vec::new();
+    let mut anim_frames = Vec::new();
+    let mut tile_idx = 0usize;
+    let tile_ext = Extent::new(tw, th)?;
+
+    let mut y = grid.margin;
+    while y.saturating_add(th) <= ph {
+        let mut x = grid.margin;
+        while x.saturating_add(tw) <= pw {
+            let pview = primary.as_view();
+            let mut is_empty = grid.skip_empty && pview.format().has_alpha();
+            if is_empty {
+                'scan: for dy in 0..th {
+                    for dx in 0..tw {
+                        if pview.alpha_exceeds_threshold(x + dx, y + dy, 0) {
+                            is_empty = false;
+                            break 'scan;
+                        }
+                    }
+                }
+            }
+            if !is_empty {
+                let key = format!("{}_{tile_idx}", item.key);
+                let mut ch_tiles = Vec::with_capacity(full_channels.len());
+                for buf_opt in full_channels {
+                    match buf_opt {
+                        None => ch_tiles.push(None),
+                        Some(buf) => {
+                            let cropped = crop_pixel_buffer(buf, x, y, tile_ext, max_buffer_bytes)?;
+                            ch_tiles.push(Some(Arc::new(cropped)));
+                        }
+                    }
+                }
+
+                if let Some(fps) = grid.animation_fps {
+                    let fps = fps.max(1) as u64;
+                    let i = tile_idx as u64;
+                    let start_ms = (i * 1000) / fps;
+                    let end_ms = ((i + 1) * 1000) / fps;
+                    let dur_ms = (end_ms.saturating_sub(start_ms) as u32).max(1);
+                    anim_frames.push((key.clone(), dur_ms));
+                }
+
+                sprites.push(finalize_expanded_frame(
+                    item,
+                    source_paths.to_vec(),
+                    ExpandedFrame {
+                        key,
+                        channels: ch_tiles,
+                        default_pivot: None,
+                        default_nine_slice,
+                        default_group_label: default_group.clone(),
+                        hash_domain: b"tex-packer-grid-tile-v3\0",
+                    },
+                ));
+                tile_idx += 1;
+            }
+            x = x.saturating_add(step_x);
+        }
+        y = y.saturating_add(step_y);
+    }
+
+    let mut anims = Vec::new();
+    if !anim_frames.is_empty() {
+        anims.push(DiscoveredAnimation {
+            name: item.key.clone(),
+            frames: anim_frames,
+            direction: AnimationDirection::Forward,
+            repeat: None,
+        });
+    }
+    Ok((sprites, anims))
+}
+
+/// Detects Android `.9.png` 1px black stretch guides directly on the decoded RGBA image
+/// (BEFORE any `Rgb8` channel conversion drops alpha!), rejecting multiple disjoint guide runs
+/// that cannot be losslessly represented as a single `[left, top, right, bottom]` 9-slice inset.
+fn detect_android_nine_patch_guides(
+    img: &image::DynamicImage,
+    path: &Path,
+) -> Result<Option<[u32; 4]>> {
+    let rgba = img.to_rgba8();
+    let w = rgba.width();
+    let h = rgba.height();
+    if w < 3 || h < 3 {
+        return Err(PipelineError::Decode {
+            path: path.to_path_buf(),
+            reason: format!("Android .9.png must be at least 3x3 (got {w}x{h})"),
+        });
+    }
+    let inner_w = w - 2;
+    let inner_h = h - 2;
+    let is_black_guide = |x: u32, y: u32| -> bool {
+        let p = rgba.get_pixel(x, y).0;
+        p[3] >= 128 && p[0] < 32 && p[1] < 32 && p[2] < 32
+    };
+
+    let scan_single_run = |len: u32,
+                           check: &dyn Fn(u32) -> bool,
+                           edge: &str|
+     -> Result<Option<(u32, u32)>> {
+        let mut first = None;
+        let mut last = None;
+        let mut in_run = false;
+        let mut run_count = 0usize;
+        for i in 0..len {
+            if check(i) {
+                if !in_run {
+                    run_count += 1;
+                    if run_count > 1 {
+                        return Err(PipelineError::Decode {
+                            path: path.to_path_buf(),
+                            reason: format!(
+                                "Android .9.png {edge} edge has multiple disjoint stretch segments; tex-packer nine_slice supports a single contiguous stretch region"
+                            ),
+                        });
+                    }
+                    in_run = true;
+                    first = Some(i);
+                }
+                last = Some(i);
+            } else {
+                in_run = false;
+            }
+        }
+        Ok(first.zip(last))
+    };
+
+    let h_run = scan_single_run(inner_w, &|i| is_black_guide(i + 1, 0), "top")?;
+    let v_run = scan_single_run(inner_h, &|i| is_black_guide(0, i + 1), "left")?;
+
+    Ok(match (h_run, v_run) {
+        (Some((x0, x1)), Some((y0, y1))) => Some([
+            x0,
+            y0,
+            inner_w.saturating_sub(x1 + 1),
+            inner_h.saturating_sub(y1 + 1),
+        ]),
+        _ => None,
+    })
+}
+
+fn crop_pixel_buffer(
+    buf: &PixelBuffer,
+    x: u32,
+    y: u32,
+    size: Extent,
+    max_buffer_bytes: usize,
+) -> Result<PixelBuffer> {
+    let mut dst = PixelBuffer::new_zeroed(size, buf.format(), buf.color_space(), max_buffer_bytes)?;
+    let bpp = buf.format().bytes_per_pixel();
+    let row_len = size.width() as usize * bpp;
+    let src_x_off = x as usize * bpp;
+    let view = buf.as_view();
+    for dy in 0..size.height() {
+        let srow = view.row(y + dy);
+        let drow = dst.row_mut(dy);
+        drow.copy_from_slice(&srow[src_x_off..src_x_off + row_len]);
+    }
+    Ok(dst)
 }
 
 fn decode_image_with_limits(
@@ -589,10 +1449,23 @@ fn decode_image_with_limits(
     })
 }
 
+#[inline]
+fn primary_decode_format(target: PixelFormat, source_has_alpha: bool) -> PixelFormat {
+    if !source_has_alpha || target.has_alpha() {
+        return target;
+    }
+    match target {
+        PixelFormat::R16 => PixelFormat::Rgba16,
+        PixelFormat::R8 | PixelFormat::Rg8 | PixelFormat::Rgb8 => PixelFormat::Rgba8,
+        other => other,
+    }
+}
+
 fn convert_dynamic_image(
     img: image::DynamicImage,
     format: PixelFormat,
     color_space: ColorSpace,
+    is_tangent_normal: bool,
     max_buffer_bytes: usize,
 ) -> Result<PixelBuffer> {
     let extent = Extent::new(img.width(), img.height())?;
@@ -604,6 +1477,29 @@ fn convert_dynamic_image(
             limit: max_buffer_bytes,
         }
         .into());
+    }
+
+    // Preserve exact 128 (8-bit) / 32768 (16-bit) / 0.5 (16F) flat-normal centers when
+    // decoding tangent-space normal maps across bit depths!
+    if is_tangent_normal {
+        let native = PixelBuffer::from_dynamic_image(&img, ColorSpace::Linear)?;
+        let src_fmt = native.format();
+        let bit_depth_changes = src_fmt.is_high_precision() != format.is_high_precision()
+            || src_fmt.is_float() != format.is_float();
+        if bit_depth_changes {
+            let mut dst = PixelBuffer::new_zeroed(extent, format, color_space, max_buffer_bytes)?;
+            let view = native.as_view();
+            for y in 0..extent.height() {
+                let drow = dst.row_mut(y);
+                for x in 0..extent.width() {
+                    let px = view.pixel_rgba_f32(x, y);
+                    let n = decode_normal_pixel_f32(px, src_fmt);
+                    let enc = encode_normal_pixel_f32(n, px[3], format);
+                    format.write_pixel_rgba_f32(drow, x as usize, enc);
+                }
+            }
+            return Ok(dst);
+        }
     }
 
     let bytes: Vec<u8> = match format {
@@ -628,6 +1524,30 @@ fn convert_dynamic_image(
             raw
         }
         PixelFormat::R8 => img.to_luma8().into_raw(),
+        PixelFormat::R16 => {
+            let luma16 = img.to_luma16();
+            let mut out = Vec::with_capacity(luma16.as_raw().len() * 2);
+            for &v in luma16.as_raw() {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        PixelFormat::Rgba16 => {
+            let rgba16 = img.to_rgba16();
+            let mut out = Vec::with_capacity(rgba16.as_raw().len() * 2);
+            for &v in rgba16.as_raw() {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        PixelFormat::Rgba16F => {
+            let rgba32f = img.to_rgba32f();
+            let mut out = Vec::with_capacity(rgba32f.as_raw().len() * 2);
+            for &v in rgba32f.as_raw() {
+                out.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+            out
+        }
     };
 
     Ok(PixelBuffer::from_raw(extent, format, color_space, bytes)?)
@@ -656,9 +1576,167 @@ pub(crate) fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
     }
 }
 
+/// Exhaustive partition of matched source files into primary sprites and secondary-channel
+/// candidates, preserving all normalized-stem collisions (`Vec<&PathBuf>`) so no file can
+/// silently vanish from discovery or input-overwrite protection.
+struct SourceFilePartition<'a> {
+    primaries: Vec<&'a PathBuf>,
+    secondary_candidates: HashSet<&'a PathBuf>,
+    dir_stem_to_paths: HashMap<(PathBuf, String), Vec<&'a PathBuf>>,
+    parse_nine_patch: bool,
+}
+
+impl<'a> SourceFilePartition<'a> {
+    fn build(
+        matched_files: &'a [PathBuf],
+        secondary_channels: &[(usize, &str)],
+        parse_nine_patch: bool,
+    ) -> Self {
+        let mut dir_stem_to_paths: HashMap<(PathBuf, String), Vec<&'a PathBuf>> = HashMap::new();
+        for path in matched_files {
+            if let (Some(parent), Some(stem)) =
+                (path.parent(), normalized_stem(path, parse_nine_patch))
+            {
+                dir_stem_to_paths
+                    .entry((parent.to_path_buf(), stem))
+                    .or_default()
+                    .push(path);
+            }
+        }
+
+        let mut primaries: Vec<&'a PathBuf> = Vec::with_capacity(matched_files.len());
+        let mut secondary_candidates: HashSet<&'a PathBuf> = HashSet::new();
+        if !secondary_channels.is_empty() {
+            let is_direct_secondary = |parent: &Path, stem: &str| -> bool {
+                secondary_channels.iter().any(|&(_, suffix)| {
+                    stem.strip_suffix(suffix)
+                        .filter(|b| !b.is_empty())
+                        .is_some_and(|base| {
+                            dir_stem_to_paths
+                                .contains_key(&(parent.to_path_buf(), base.to_string()))
+                        })
+                })
+            };
+            for path in matched_files {
+                let mut is_sec = false;
+                if let (Some(parent), Some(stem)) =
+                    (path.parent(), normalized_stem(path, parse_nine_patch))
+                {
+                    for &(_, suffix) in secondary_channels {
+                        if let Some(base_stem) = stem.strip_suffix(suffix)
+                            && !base_stem.is_empty()
+                            && dir_stem_to_paths
+                                .contains_key(&(parent.to_path_buf(), base_stem.to_string()))
+                            && !is_direct_secondary(parent, base_stem)
+                        {
+                            is_sec = true;
+                            break;
+                        }
+                    }
+                }
+                if is_sec {
+                    secondary_candidates.insert(path);
+                } else {
+                    primaries.push(path);
+                }
+            }
+        } else {
+            primaries.extend(matched_files.iter());
+        }
+
+        Self {
+            primaries,
+            secondary_candidates,
+            dir_stem_to_paths,
+            parse_nine_patch,
+        }
+    }
+
+    #[inline]
+    fn primaries(&self) -> &[&'a PathBuf] {
+        &self.primaries
+    }
+
+    fn resolve_secondary(
+        &self,
+        primary_path: &Path,
+        key: &str,
+        channel_name: &str,
+        suffix: &str,
+    ) -> Result<Option<&'a PathBuf>> {
+        let (Some(parent), Some(stem_str)) = (
+            primary_path.parent(),
+            normalized_stem(primary_path, self.parse_nine_patch),
+        ) else {
+            return Ok(None);
+        };
+        let target_stem = format!("{stem_str}{suffix}");
+        let Some(cands) = self
+            .dir_stem_to_paths
+            .get(&(parent.to_path_buf(), target_stem))
+        else {
+            return Ok(None);
+        };
+        let matched_sec: Vec<&'a PathBuf> = cands
+            .iter()
+            .copied()
+            .filter(|p| self.secondary_candidates.contains(p))
+            .collect();
+        if matched_sec.len() > 1 {
+            let names: Vec<String> = matched_sec
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| p.display().to_string())
+                })
+                .collect();
+            return Err(PipelineError::ChannelMismatch {
+                key: key.to_string(),
+                channel: channel_name.to_string(),
+                reason: format!(
+                    "ambiguous secondary channel candidates for '{}' (suffix '{}'): [{}]; remove duplicate or exclude one via `exclude` globs",
+                    key,
+                    suffix,
+                    names.join(", ")
+                ),
+            });
+        }
+        Ok(matched_sec.first().copied())
+    }
+
+    fn verify_conservation(
+        matched_files: &[PathBuf],
+        assigned_keys: &HashSet<String>,
+    ) -> Result<()> {
+        for file in matched_files {
+            if !assigned_keys.contains(&normalize_path_key(file)) {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!(
+                        "internal discovery invariant violation: matched source file '{}' was not assigned to any sprite or secondary channel",
+                        file.display()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Strips `.9` from `*.9.png` stems when `parse_nine_patch` is enabled so `panel.9.png`
+/// pairs cleanly with both `panel_n.9.png` and already-stripped `panel_n.png`.
+fn normalized_stem(path: &Path, parse_nine_patch: bool) -> Option<String> {
+    let stem = path.file_stem()?.to_string_lossy().into_owned();
+    if parse_nine_patch && is_nine_patch_path(path) {
+        Some(stem.strip_suffix(".9").unwrap_or(&stem).to_string())
+    } else {
+        Some(stem)
+    }
+}
+
 /// Produces a normalized, canonicalized path comparison key (handling Windows case-insensitivity,
 /// verbatim `\\?\` prefixes, and nonexistent leaf paths by canonicalizing their nearest existing ancestor).
-pub(crate) fn normalize_path_key(path: &Path) -> String {
+pub fn normalize_path_key(path: &Path) -> String {
     let resolved = canonicalize_best_effort(path);
     let mut s = resolved.to_string_lossy().replace('\\', "/");
     if let Some(stripped) = s.strip_prefix("//?/") {
@@ -672,6 +1750,21 @@ pub(crate) fn normalize_path_key(path: &Path) -> String {
         s.make_ascii_lowercase();
     }
     s
+}
+
+/// Returns `true` when `path` equals `dir` or resides strictly underneath `dir`, using
+/// [`normalize_path_key`] so Windows `\\?\` verbatim prefixes, case differences, and
+/// nonexistent/deleted leaf files compare accurately without sibling-prefix false positives.
+pub fn path_is_within(path: &Path, dir: &Path) -> bool {
+    let p = normalize_path_key(path);
+    let d = normalize_path_key(dir);
+    if p == d {
+        return true;
+    }
+    if d == "/" {
+        return p.starts_with('/');
+    }
+    p.starts_with(&d) && p.as_bytes().get(d.len()) == Some(&b'/')
 }
 
 fn canonicalize_best_effort(path: &Path) -> PathBuf {

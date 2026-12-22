@@ -588,7 +588,7 @@ fn reproducible_mode_ignores_incremental_cache_and_prunes_nested_output() {
     assert!(!r3.cache_hit_layout);
     assert_eq!(r3.atlas.sprite_infos().len(), 1);
 
-    // Compare against a completely cold Reproducible build with no cache: must match bit-for-bit!
+    // Compare against a completely cold Reproducible build with no cache: layout must match bit-for-bit!
     let mut cold = manifest.clone();
     cold.build.cache_dir = None;
     let r_cold = execute_build(BuildRequest {
@@ -600,7 +600,11 @@ fn reproducible_mode_ignores_incremental_cache_and_prunes_nested_output() {
         retain_rendered_pages: false,
     })
     .unwrap();
-    assert_eq!(r3.atlas, r_cold.atlas);
+    let mut r3_layout = r3.atlas.clone();
+    r3_layout.clear_textures();
+    assert_eq!(r3_layout, r_cold.atlas);
+    assert_eq!(r3.atlas.textures().len(), 1);
+    assert_eq!(r3.atlas.textures()[0].files, vec!["atlas_0.png"]);
 }
 
 #[test]
@@ -983,5 +987,1350 @@ fn page_group_ids_are_order_independent_and_preloaded_assets_revalidate() {
     assert_eq!(
         r_grouped.atlas.sprite("z/b").unwrap().page_index(),
         r_grouped.atlas.sprite("z/c").unwrap().page_index(),
+    );
+}
+
+#[test]
+fn ktx2_texture2d_array_and_bcn_compression_round_trip_with_ktx2_and_pnblock() {
+    let dir = tempfile::tempdir().unwrap();
+    let sprites = dir.path().join("sprites");
+    std::fs::create_dir_all(&sprites).unwrap();
+
+    // Two 48x48 sprites with albedo + normal + mask + HDR EXR emissive on fixed 64x64 pages -> 2 array layers!
+    for (name, color) in [("a", [220u8, 40, 40, 255]), ("b", [40u8, 220, 60, 255])] {
+        write_solid_png(&sprites.join(format!("{name}.png")), 48, 48, color);
+        write_solid_png(
+            &sprites.join(format!("{name}_n.png")),
+            48,
+            48,
+            [128, 128, 255, 255],
+        );
+        write_solid_png(
+            &sprites.join(format!("{name}_m.png")),
+            48,
+            48,
+            [200, 200, 200, 255],
+        );
+        // Write a real 32-bit float HDR OpenEXR emissive file (> 1.0 bloom energy!).
+        let exr_img = image::Rgb32FImage::from_pixel(48, 48, image::Rgb([4.0f32, 0.5f32, 0.25f32]));
+        exr_img.save(sprites.join(format!("{name}_e.exr"))).unwrap();
+    }
+
+    let toml_text = r#"
+version = 1
+
+[atlas]
+name = "pbr_arr"
+max_width = 64
+max_height = 64
+fixed_size = true
+allow_rotation = false
+trim = false
+
+[[sources]]
+root = "sprites"
+
+[[channels]]
+name = "albedo"
+semantic = "albedo"
+format = "rgba8"
+
+[[channels]]
+name = "normal"
+semantic = "normal"
+format = "rgba8"
+suffix = "_n"
+
+[[channels]]
+name = "mask"
+semantic = "mask"
+format = "r8"
+suffix = "_m"
+
+[[channels]]
+name = "emissive"
+semantic = "emissive"
+format = "rgba16f"
+suffix = "_e"
+
+[sampling]
+mip_levels = 2
+
+[output]
+dir = "out"
+texture = "ktx2"
+texture_array = true
+compression = "auto"
+compression_effort = "fast"
+metadata = ["native", "binary", "rust"]
+"#;
+
+    let manifest = ProjectManifest::from_toml_str(toml_text, Path::new("atlas.toml")).unwrap();
+    let report = execute_build(BuildRequest {
+        manifest: &manifest,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert_eq!(report.atlas.pages().len(), 2);
+
+    // Verify all 4 single-file KTX2 Texture2DArray outputs parse strictly with official `ktx2` reader!
+    let checks = [
+        ("pbr_arr.ktx2", ktx2::Format::BC7_SRGB_BLOCK),
+        ("pbr_arr_normal.ktx2", ktx2::Format::BC5_UNORM_BLOCK),
+        ("pbr_arr_mask.ktx2", ktx2::Format::BC4_UNORM_BLOCK),
+        ("pbr_arr_emissive.ktx2", ktx2::Format::BC6H_UFLOAT_BLOCK),
+    ];
+    for (fname, expected_fmt) in checks {
+        let bytes = std::fs::read(dir.path().join("out").join(fname)).unwrap();
+        let reader = ktx2::Reader::new(&bytes).unwrap_or_else(|e| {
+            panic!("ktx2 reader failed on {fname}: {e:?}");
+        });
+        let hdr = reader.header();
+        assert_eq!(hdr.format, Some(expected_fmt), "{fname} format mismatch");
+        assert_eq!(hdr.layer_count, 2, "{fname} must have 2 array layers");
+        assert_eq!(hdr.level_count, 2, "{fname} must have 2 mip levels");
+        assert_eq!(hdr.pixel_width, 64);
+        assert_eq!(hdr.pixel_height, 64);
+
+        // Decode mip 0 blocks with `pnblock` oracle across all 4 BCn formats to verify pixel fidelity!
+        let lvl0 = reader.levels().next().unwrap().data;
+        let a_layer = report.atlas.sprite("a").unwrap().page_index() as usize;
+        let b_layer = report.atlas.sprite("b").unwrap().page_index() as usize;
+        assert_ne!(a_layer, b_layer);
+        match expected_fmt {
+            ktx2::Format::BC7_SRGB_BLOCK => {
+                let layer_bytes = 16 * 16 * 16;
+                assert_eq!(lvl0.len(), layer_bytes * 2);
+                for (layer, expect_red) in [(a_layer, true), (b_layer, false)] {
+                    let mut decoded = vec![0u8; 64 * 64 * 4];
+                    let out = pnblock::PixelsMut::new(
+                        &mut decoded,
+                        64,
+                        64,
+                        64 * 4,
+                        pnblock::PixelFormat::Rgba8,
+                    );
+                    pnblock::decode(
+                        pnblock::Format::Bc7,
+                        &lvl0[layer * layer_bytes..(layer + 1) * layer_bytes],
+                        out,
+                    )
+                    .unwrap();
+                    let off = (16 * 64 + 16) * 4;
+                    let px = &decoded[off..off + 4];
+                    if expect_red {
+                        assert!(
+                            px[0] > 180 && px[1] < 80 && px[2] < 80,
+                            "BC7 layer {layer} (sprite a) decoded wrong color: {px:?}"
+                        );
+                    } else {
+                        assert!(
+                            px[1] > 180 && px[0] < 80 && px[2] < 90,
+                            "BC7 layer {layer} (sprite b) decoded wrong color: {px:?}"
+                        );
+                    }
+                }
+            }
+            ktx2::Format::BC5_UNORM_BLOCK => {
+                let layer_bytes = 16 * 16 * 16;
+                assert_eq!(lvl0.len(), layer_bytes * 2);
+                let mut decoded = vec![0u8; 64 * 64 * 2];
+                let out = pnblock::PixelsMut::new(
+                    &mut decoded,
+                    64,
+                    64,
+                    64 * 2,
+                    pnblock::PixelFormat::Rg8,
+                );
+                pnblock::decode(pnblock::Format::Bc5Unorm, &lvl0[..layer_bytes], out).unwrap();
+                let off = (16 * 64 + 16) * 2;
+                let rg = &decoded[off..off + 2];
+                assert!(
+                    (rg[0] as i32 - 128).abs() <= 4 && (rg[1] as i32 - 128).abs() <= 4,
+                    "BC5 decoded wrong flat normal: {rg:?}"
+                );
+            }
+            ktx2::Format::BC4_UNORM_BLOCK => {
+                let layer_bytes = 16 * 16 * 8;
+                assert_eq!(lvl0.len(), layer_bytes * 2);
+                let mut decoded = vec![0u8; 64 * 64];
+                let out =
+                    pnblock::PixelsMut::new(&mut decoded, 64, 64, 64, pnblock::PixelFormat::R8);
+                pnblock::decode(pnblock::Format::Bc4Unorm, &lvl0[..layer_bytes], out).unwrap();
+                let val = decoded[16 * 64 + 16];
+                assert!(
+                    (val as i32 - 200).abs() <= 4,
+                    "BC4 decoded wrong mask value: {val}"
+                );
+            }
+            ktx2::Format::BC6H_UFLOAT_BLOCK => {
+                let layer_bytes = 16 * 16 * 16;
+                assert_eq!(lvl0.len(), layer_bytes * 2);
+                let mut decoded = vec![0u8; 64 * 64 * 16];
+                let out = pnblock::PixelsMut::new(
+                    &mut decoded,
+                    64,
+                    64,
+                    64 * 16,
+                    pnblock::PixelFormat::Rgba32f,
+                );
+                pnblock::decode(pnblock::Format::Bc6hUfloat, &lvl0[..layer_bytes], out).unwrap();
+                let off = (16 * 64 + 16) * 16;
+                let r = f32::from_le_bytes(decoded[off..off + 4].try_into().unwrap());
+                let g = f32::from_le_bytes(decoded[off + 4..off + 8].try_into().unwrap());
+                let b = f32::from_le_bytes(decoded[off + 8..off + 12].try_into().unwrap());
+                assert!(
+                    (r - 4.0).abs() < 0.25 && (g - 0.5).abs() < 0.1 && (b - 0.25).abs() < 0.1,
+                    "BC6H decoded wrong HDR emissive: ({r}, {g}, {b})"
+                );
+            }
+            other => panic!("unexpected format {other:?}"),
+        }
+    }
+
+    // Verify compact binary `.atlas.bin` and generated Rust `.rs` bindings were published too.
+    let bin_bytes = std::fs::read(dir.path().join("out").join("pbr_arr.atlas.bin")).unwrap();
+    assert_eq!(Atlas::from_bytes(&bin_bytes).unwrap(), report.atlas);
+    let rs_code = std::fs::read_to_string(dir.path().join("out").join("pbr_arr.rs")).unwrap();
+    assert!(rs_code.contains("pub enum SpriteId") && rs_code.contains("Self::A"));
+}
+
+#[test]
+fn sprite_rules_sidecar_nine_patch_grid_sheet_aseprite_and_unpack_end_to_end() {
+    use tex_packer_core::AnimationDirection;
+    use tex_packer_pipeline::{UnpackOptions, unpack_atlas};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sprites = dir.path().join("sprites");
+    let sheets = dir.path().join("sheets");
+    std::fs::create_dir_all(sprites.join("chars")).unwrap();
+    std::fs::create_dir_all(sprites.join("ui")).unwrap();
+    std::fs::create_dir_all(&sheets).unwrap();
+
+    // 1. Character sprite matching [[sprite_rules]] pivot + sidecar override.
+    write_solid_png(
+        &sprites.join("chars").join("hero.png"),
+        16,
+        24,
+        [200, 50, 50, 255],
+    );
+    write_solid_png(
+        &sprites.join("chars").join("boss.png"),
+        16,
+        24,
+        [50, 50, 200, 255],
+    );
+    std::fs::write(
+        sprites.join("chars").join("boss.meta.toml"),
+        "pivot = [0.25, 0.75]\nallow_rotation = false\n",
+    )
+    .unwrap();
+
+    // 2. Android `.9.png` (10x10 raw -> 8x8 interior with top stretch [2..6), left stretch [1..5)).
+    let mut nine_img = image::RgbaImage::from_pixel(10, 10, image::Rgba([0, 0, 0, 0]));
+    for y in 1..9 {
+        for x in 1..9 {
+            nine_img.put_pixel(x, y, image::Rgba([100, 180, 240, 255]));
+        }
+    }
+    for x in 3..7 {
+        nine_img.put_pixel(x, 0, image::Rgba([0, 0, 0, 255])); // inner x 2..6 => L=2, R=2
+    }
+    for y in 2..6 {
+        nine_img.put_pixel(0, y, image::Rgba([0, 0, 0, 255])); // inner y 1..5 => T=1, B=3
+    }
+    nine_img
+        .save(sprites.join("ui").join("panel.9.png"))
+        .unwrap();
+
+    // 3. Uniform 2x1 grid sprite sheet (32x16 -> two 16x16 tiles, 10 FPS animation).
+    let mut sheet_img = image::RgbaImage::new(32, 16);
+    for y in 0..16 {
+        for x in 0..16 {
+            sheet_img.put_pixel(x, y, image::Rgba([255, 200, 0, 255]));
+            sheet_img.put_pixel(x + 16, y, image::Rgba([0, 200, 255, 255]));
+        }
+    }
+    sheet_img.save(sheets.join("coin.png")).unwrap();
+
+    // 4. Synthetic spec-compliant Aseprite `.aseprite` file (2 frames 8x8 RGBA, tag "run", slice pivot & 9-slice).
+    let ase_bytes = build_test_aseprite_2frame();
+    std::fs::write(sprites.join("chars").join("slime.aseprite"), ase_bytes).unwrap();
+
+    let toml_text = r#"
+version = 1
+
+[atlas]
+name = "game"
+max_width = 256
+max_height = 256
+trim = false
+allow_rotation = true
+
+[[sources]]
+root = "sprites"
+
+[[sources]]
+root = "sheets"
+key_prefix = "fx"
+[sources.grid]
+tile_width = 16
+tile_height = 16
+animation_fps = 10
+
+[[sprite_rules]]
+match = "chars/**"
+pivot = [0.5, 1.0]
+
+[output]
+dir = "out"
+texture = "png"
+metadata = ["native", "binary", "rust"]
+"#;
+
+    let manifest = ProjectManifest::from_toml_str(toml_text, Path::new("atlas.toml")).unwrap();
+    let report = execute_build(BuildRequest {
+        manifest: &manifest,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+
+    let atlas = &report.atlas;
+    assert_eq!(
+        atlas.sprite("chars/hero").unwrap().pivot(),
+        Some([0.5, 1.0])
+    );
+    assert_eq!(
+        atlas.sprite("chars/boss").unwrap().pivot(),
+        Some([0.25, 0.75]),
+        "sidecar .meta.toml must override sprite_rules"
+    );
+    let panel = atlas
+        .sprite("ui/panel")
+        .expect(".9 suffix must be stripped from key");
+    assert_eq!(panel.sprite.source.original.as_tuple(), (8, 8));
+    assert_eq!(panel.nine_slice(), Some([2, 1, 2, 3]));
+
+    // Grid sheet frames & animation.
+    assert!(atlas.sprite("fx/coin_0").is_some());
+    assert!(atlas.sprite("fx/coin_1").is_some());
+    let coin_anim = atlas
+        .animation("fx/coin")
+        .expect("grid animation clip missing");
+    assert_eq!(coin_anim.frames.len(), 2);
+    assert_eq!(coin_anim.frames[0].duration_ms, 100);
+    assert!(atlas.animation_page_index(coin_anim).is_some());
+
+    // Aseprite frames, slice pivot/9-slice, and tag animation.
+    let slime0 = atlas.sprite("chars/slime_0").unwrap();
+    let slime1 = atlas.sprite("chars/slime_1").unwrap();
+    assert_eq!(slime0.page_index(), slime1.page_index());
+    assert_eq!(slime0.nine_slice(), Some([1, 2, 3, 2]));
+    let run_anim = atlas
+        .animation("chars/slime/run")
+        .expect("aseprite tag animation missing");
+    assert_eq!(run_anim.frames.len(), 2);
+    assert_eq!(run_anim.direction, AnimationDirection::PingPong);
+
+    // Generated Rust bindings include both SpriteId and AnimationId.
+    let rs = std::fs::read_to_string(dir.path().join("out").join("game.rs")).unwrap();
+    assert!(rs.contains("pub enum SpriteId") && rs.contains("pub enum AnimationId"));
+
+    // Unpack directly from compact `.atlas.bin` and verify extracted sprite pixels!
+    let unpacked_dir = dir.path().join("unpacked");
+    let unpack_rep = unpack_atlas(
+        &dir.path().join("out").join("game.atlas.bin"),
+        &UnpackOptions {
+            output_dir: unpacked_dir.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(unpack_rep.sprites_written, atlas.sprite_infos().len());
+    let hero_unpacked = image::open(unpacked_dir.join("chars").join("hero.png"))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(hero_unpacked.dimensions(), (16, 24));
+    assert_eq!(hero_unpacked.get_pixel(0, 0).0, [200, 50, 50, 255]);
+}
+
+#[test]
+fn audit_wave2_p0_overwrite_aseprite_semantics_unpack_and_codegen_compile() {
+    use tex_packer_core::Atlas;
+    use tex_packer_pipeline::{
+        UnpackOptions, generate_rust_bindings, unpack_atlas, write_rust_bindings_file,
+    };
+
+    // 1. P0-1: Fully-transparent grid sheet named `atlas_0.png` skipped by `skip_empty = true`
+    //    MUST still be protected from OutputOverwritesInput!
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write_solid_png(&root.join("atlas_0.png"), 16, 16, [0, 0, 0, 0]);
+    write_solid_png(&root.join("sheet.png"), 16, 16, [255, 0, 0, 255]);
+    let toml_p0 = r#"
+version = 1
+[atlas]
+name = "atlas"
+max_width = 64
+max_height = 64
+[[sources]]
+root = "."
+[sources.grid]
+tile_width = 8
+tile_height = 8
+skip_empty = true
+[output]
+dir = "."
+texture = "png"
+metadata = ["native"]
+"#;
+    let m_p0 = ProjectManifest::from_toml_str(toml_p0, Path::new("atlas.toml")).unwrap();
+    let err = execute_build(BuildRequest {
+        manifest: &m_p0,
+        base_dir: root,
+        dry_run: true,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            tex_packer_pipeline::PipelineError::OutputOverwritesInput { .. }
+        ),
+        "skipped transparent grid sheet must still trigger OutputOverwritesInput, got {err:?}"
+    );
+
+    // 2. P1-16 + P1-20 + P1-21: Dotted sprite keys (`hero.idle`, `hero.run`) must not collide on
+    //    unpack, premultiplied sRGB must un-premultiply cleanly, and unpack/codegen refuse input overwrite!
+    let udir = tempfile::tempdir().unwrap();
+    let usprites = udir.path().join("sprites");
+    std::fs::create_dir_all(&usprites).unwrap();
+    // Semi-transparent red pixel (straight [200, 40, 20, 128]).
+    write_solid_png(&usprites.join("hero.idle.png"), 8, 8, [200, 40, 20, 128]);
+    write_solid_png(&usprites.join("hero.run.png"), 8, 8, [40, 200, 20, 255]);
+    let toml_u = r#"
+version = 1
+[atlas]
+name = "dots"
+max_width = 64
+max_height = 64
+trim = false
+[sampling]
+premultiplied_alpha = true
+[output]
+dir = "out"
+texture = "png"
+metadata = ["native"]
+[[sources]]
+root = "sprites"
+"#;
+    let m_u = ProjectManifest::from_toml_str(toml_u, Path::new("atlas.toml")).unwrap();
+    execute_build(BuildRequest {
+        manifest: &m_u,
+        base_dir: udir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    let meta_json = udir.path().join("out").join("dots.json");
+    // Codegen refusing self-overwrite (P1-21).
+    assert!(write_rust_bindings_file(&meta_json, &meta_json, None).is_err());
+
+    let extracted = udir.path().join("extracted");
+    let urep = unpack_atlas(
+        &meta_json,
+        &UnpackOptions {
+            output_dir: extracted.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(urep.sprites_written, 2);
+    let idle_px = image::open(extracted.join("hero.idle.png"))
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(0, 0)
+        .0;
+    let run_px = image::open(extracted.join("hero.run.png"))
+        .unwrap()
+        .to_rgba8()
+        .get_pixel(0, 0)
+        .0;
+    assert_eq!(run_px, [40, 200, 20, 255]);
+    assert!(
+        (idle_px[0] as i32 - 200).abs() <= 4 && idle_px[3] == 128,
+        "un-premultiplied sRGB unpack must recover ~200 red, got {idle_px:?}"
+    );
+
+    // 3. P1-12: Explicit `page_group_mode = "none"` allows a 2-frame Aseprite to split across 2 pages!
+    let adir = tempfile::tempdir().unwrap();
+    let asprites = adir.path().join("sprites");
+    std::fs::create_dir_all(&asprites).unwrap();
+    std::fs::write(asprites.join("anim.aseprite"), build_test_aseprite_2frame()).unwrap();
+    let toml_split = r#"
+version = 1
+[atlas]
+name = "split"
+max_width = 10
+max_height = 10
+trim = false
+gap = 0
+[[sources]]
+root = "sprites"
+page_group_mode = "none"
+[output]
+dir = "out"
+texture = "png"
+metadata = ["native"]
+"#;
+    let m_split = ProjectManifest::from_toml_str(toml_split, Path::new("atlas.toml")).unwrap();
+    let split_rep = execute_build(BuildRequest {
+        manifest: &m_split,
+        base_dir: adir.path(),
+        dry_run: true,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert_eq!(split_rep.atlas.pages().len(), 2);
+
+    // 4. P2-17 / P2-18 / P2-19: Rust codegen produces valid rustc-compilable code for empty atlas,
+    //    `ALL` sprite key, and newline-containing atlas/sprite names!
+    let empty_atlas = Atlas::from_json(
+        r#"{
+  "schema_version": 4,
+  "meta": {
+    "app": "tex-packer",
+    "version": "0.6.0",
+    "spacing": [0, 0, 0, 1],
+    "mip_levels": 1,
+    "alpha_bleed": false,
+    "bleed_threshold": 0,
+    "mask_secondary_channels": false,
+    "premultiplied_alpha": false
+  },
+  "channels": [{ "name": "albedo", "format": "Rgba8", "semantic": "ColorSrgb", "default_fill": [0,0,0,0] }],
+  "pages": [],
+  "regions": [],
+  "sprites": []
+}"#,
+    )
+    .unwrap();
+    let empty_rs = generate_rust_bindings(&empty_atlas, "empty\ninjected");
+    assert!(!empty_rs.contains("#[repr(u32)]"));
+
+    let tricky_rs_dir = tempfile::tempdir().unwrap();
+    let empty_rs_path = tricky_rs_dir.path().join("empty_mod.rs");
+    std::fs::write(&empty_rs_path, &empty_rs).unwrap();
+    let status = std::process::Command::new("rustc")
+        .args([
+            "--crate-type",
+            "lib",
+            "--edition",
+            "2024",
+            "-o",
+            tricky_rs_dir
+                .path()
+                .join("empty_mod.rlib")
+                .to_str()
+                .unwrap(),
+            empty_rs_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        status.success(),
+        "generated empty atlas bindings must compile with rustc"
+    );
+
+    // Also compile a sprite literally named "ALL" to prove SpriteId::ALL const never collides!
+    let all_px = [255u8; 4 * 4 * 4];
+    let all_atlas = Atlas::pack(
+        &[tex_packer_core::SpriteInput::single(
+            "ALL",
+            tex_packer_core::PixelView::from_rgba8(4, 4, &all_px).unwrap(),
+        )],
+        &tex_packer_core::Options::default(),
+    )
+    .unwrap()
+    .atlas;
+    let mut all_rs = generate_rust_bindings(&all_atlas, "all_test");
+    all_rs.push_str("\npub fn check_all() -> usize { SpriteId::ALL.len() }\n");
+    let all_rs_path = tricky_rs_dir.path().join("all_mod.rs");
+    std::fs::write(&all_rs_path, &all_rs).unwrap();
+    let status2 = std::process::Command::new("rustc")
+        .args([
+            "--crate-type",
+            "lib",
+            "--edition",
+            "2024",
+            "-o",
+            tricky_rs_dir.path().join("all_mod.rlib").to_str().unwrap(),
+            all_rs_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(
+        status2.success(),
+        "generated bindings with 'ALL' key must compile cleanly"
+    );
+}
+
+fn build_test_aseprite_2frame() -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
+    use std::io::Write;
+
+    let wrap_chunk = |chunk_type: u16, body: &[u8]| -> Vec<u8> {
+        let size = (6 + body.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&chunk_type.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+
+    // Layer chunk (visible normal layer 0).
+    let mut layer = vec![0u8; 18];
+    layer[0..2].copy_from_slice(&1u16.to_le_bytes()); // visible flag
+    layer[12] = 255; // opacity
+    let ch_layer = wrap_chunk(0x2004, &layer);
+
+    // Zlib-compressed 8x8 RGBA cel for frame 0 (red).
+    let red_px = [240u8, 30, 30, 255].repeat(64);
+    let mut zenc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    zenc.write_all(&red_px).unwrap();
+    let compressed = zenc.finish().unwrap();
+    let mut cel0 = Vec::new();
+    cel0.extend_from_slice(&0u16.to_le_bytes()); // layer 0
+    cel0.extend_from_slice(&0i16.to_le_bytes()); // x
+    cel0.extend_from_slice(&0i16.to_le_bytes()); // y
+    cel0.push(255); // opacity
+    cel0.extend_from_slice(&2u16.to_le_bytes()); // compressed image cel
+    cel0.extend_from_slice(&0i16.to_le_bytes()); // z-index
+    cel0.extend_from_slice(&[0u8; 5]); // reserved
+    cel0.extend_from_slice(&8u16.to_le_bytes()); // w
+    cel0.extend_from_slice(&8u16.to_le_bytes()); // h
+    cel0.extend_from_slice(&compressed);
+    let ch_cel0 = wrap_chunk(0x2005, &cel0);
+
+    // Tag chunk ("run", frames 0..=1, PingPong).
+    let mut tag = Vec::new();
+    tag.extend_from_slice(&1u16.to_le_bytes()); // count
+    tag.extend_from_slice(&[0u8; 8]); // reserved
+    tag.extend_from_slice(&0u16.to_le_bytes()); // from
+    tag.extend_from_slice(&1u16.to_le_bytes()); // to
+    tag.push(2); // PingPong
+    tag.extend_from_slice(&0u16.to_le_bytes()); // repeat infinite
+    tag.extend_from_slice(&[0u8; 10]); // reserved + color + extra
+    tag.extend_from_slice(&3u16.to_le_bytes()); // name len
+    tag.extend_from_slice(b"run");
+    let ch_tag = wrap_chunk(0x2018, &tag);
+
+    // Slice chunk (9-patch center (1,2,4x4) on 8x8 => [1,2,3,2], pivot (4,8)).
+    let mut slice = Vec::new();
+    slice.extend_from_slice(&1u32.to_le_bytes()); // 1 key
+    slice.extend_from_slice(&3u32.to_le_bytes()); // flags: 9-patch (1) | pivot (2)
+    slice.extend_from_slice(&0u32.to_le_bytes()); // reserved
+    slice.extend_from_slice(&4u16.to_le_bytes()); // name len
+    slice.extend_from_slice(b"body");
+    slice.extend_from_slice(&0u32.to_le_bytes()); // frame 0
+    slice.extend_from_slice(&0i32.to_le_bytes()); // ox
+    slice.extend_from_slice(&0i32.to_le_bytes()); // oy
+    slice.extend_from_slice(&8u32.to_le_bytes()); // sw
+    slice.extend_from_slice(&8u32.to_le_bytes()); // sh
+    slice.extend_from_slice(&1i32.to_le_bytes()); // cx
+    slice.extend_from_slice(&2i32.to_le_bytes()); // cy
+    slice.extend_from_slice(&4u32.to_le_bytes()); // cw
+    slice.extend_from_slice(&4u32.to_le_bytes()); // ch
+    slice.extend_from_slice(&4i32.to_le_bytes()); // px
+    slice.extend_from_slice(&8i32.to_le_bytes()); // py
+    let ch_slice = wrap_chunk(0x2022, &slice);
+
+    let wrap_frame = |duration_ms: u16, chunks: &[&[u8]]| -> Vec<u8> {
+        let body_len: usize = chunks.iter().map(|c| c.len()).sum();
+        let total = (16 + body_len) as u32;
+        let mut f = Vec::with_capacity(total as usize);
+        f.extend_from_slice(&total.to_le_bytes());
+        f.extend_from_slice(&0xF1FAu16.to_le_bytes());
+        f.extend_from_slice(&(chunks.len() as u16).to_le_bytes());
+        f.extend_from_slice(&duration_ms.to_le_bytes());
+        f.extend_from_slice(&0u16.to_le_bytes());
+        f.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+        for c in chunks {
+            f.extend_from_slice(c);
+        }
+        f
+    };
+
+    // Frame 1: raw green cel.
+    let green_px = [30u8, 240, 30, 255].repeat(64);
+    let mut cel1 = Vec::new();
+    cel1.extend_from_slice(&0u16.to_le_bytes());
+    cel1.extend_from_slice(&0i16.to_le_bytes());
+    cel1.extend_from_slice(&0i16.to_le_bytes());
+    cel1.push(255);
+    cel1.extend_from_slice(&0u16.to_le_bytes()); // raw cel
+    cel1.extend_from_slice(&0i16.to_le_bytes());
+    cel1.extend_from_slice(&[0u8; 5]);
+    cel1.extend_from_slice(&8u16.to_le_bytes());
+    cel1.extend_from_slice(&8u16.to_le_bytes());
+    cel1.extend_from_slice(&green_px);
+    let ch_cel1 = wrap_chunk(0x2005, &cel1);
+
+    let f0 = wrap_frame(90, &[&ch_layer, &ch_cel0, &ch_tag, &ch_slice]);
+    let f1 = wrap_frame(110, &[&ch_cel1]);
+
+    let file_size = (128 + f0.len() + f1.len()) as u32;
+    let mut hdr = vec![0u8; 128];
+    hdr[0..4].copy_from_slice(&file_size.to_le_bytes());
+    hdr[4..6].copy_from_slice(&0xA5E0u16.to_le_bytes());
+    hdr[6..8].copy_from_slice(&2u16.to_le_bytes()); // 2 frames
+    hdr[8..10].copy_from_slice(&8u16.to_le_bytes()); // w
+    hdr[10..12].copy_from_slice(&8u16.to_le_bytes()); // h
+    hdr[12..14].copy_from_slice(&32u16.to_le_bytes()); // 32bpp RGBA
+    hdr.extend_from_slice(&f0);
+    hdr.extend_from_slice(&f1);
+    hdr
+}
+
+#[test]
+fn texture_bindings_compressed_vram_unpack_disambiguation_and_manifest_contract_ssot() {
+    use tex_packer_core::{GpuTextureFormat, TextureContainer};
+    use tex_packer_pipeline::{
+        AtlasPreset, ChannelConfig, ChannelSemanticKind, CompressionEffort, GpuCompression,
+        MetadataFormat, PixelFormatKind, UnpackOptions, load_atlas_file, unpack_atlas,
+    };
+
+    // 1. ProjectManifest output contract SSOT: switching KTX2+Array+BC7 -> Quad2d normalizes cleanly.
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("sprites");
+    let out = dir.path().join("out");
+    let cache = dir.path().join("cache");
+    std::fs::create_dir_all(&src).unwrap();
+    write_solid_png(&src.join("a.png"), 32, 32, [200, 80, 40, 255]);
+    write_solid_png(&src.join("a_n.png"), 32, 32, [128, 128, 255, 255]);
+
+    let mut m = ProjectManifest::ad_hoc(src.clone(), out.clone());
+    m.output.texture = TextureFormat::Ktx2;
+    m.output.texture_array = true;
+    m.output.compression = GpuCompression::Auto;
+    m.output.metadata = vec![MetadataFormat::Native, MetadataFormat::TpArray];
+    m.normalize_output_constraints();
+    assert!(m.atlas.fixed_size);
+    assert!(!m.output.metadata.contains(&MetadataFormat::TpArray));
+    assert!(!m.can_use_compression(GpuCompression::Uastc));
+    assert!(!m.can_use_metadata(MetadataFormat::TpHash));
+    assert!(m.validate().is_ok());
+
+    // Applying a PNG preset over a KTX2+Array+Auto manifest must auto-normalize and validate!
+    AtlasPreset::Quad2d.apply_to(&mut m);
+    assert_eq!(m.output.texture, TextureFormat::Png);
+    assert!(!m.output.texture_array);
+    assert_eq!(m.output.compression, GpuCompression::None);
+    assert!(m.validate().is_ok());
+
+    // 2. Real build PNG -> switch to KTX2 BC7+BC5 on cached layout:
+    //    diff must report textures_changed + exact ~4x compressed GPU memory drop!
+    let mut pbr = ProjectManifest::ad_hoc(src.clone(), out.clone());
+    pbr.build.cache_dir = Some(cache);
+    pbr.atlas.max_width = 64;
+    pbr.atlas.max_height = 64;
+    pbr.atlas.fixed_size = true;
+    pbr.atlas.trim = false;
+    pbr.output.metadata = vec![MetadataFormat::Native, MetadataFormat::Binary];
+    pbr.channels = vec![
+        ChannelConfig {
+            name: "albedo".into(),
+            semantic: ChannelSemanticKind::Albedo,
+            format: PixelFormatKind::Rgba8,
+            suffix: None,
+            default_fill: None,
+        },
+        ChannelConfig {
+            name: "normal".into(),
+            semantic: ChannelSemanticKind::NormalDirectX,
+            format: PixelFormatKind::Rgba8,
+            suffix: Some("_n".into()),
+            default_fill: None,
+        },
+    ];
+    let r_png = execute_build(BuildRequest {
+        manifest: &pbr,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert_eq!(r_png.atlas.textures().len(), 2);
+    assert_eq!(
+        r_png.atlas.texture_binding("albedo").unwrap().gpu_format,
+        GpuTextureFormat::Rgba8Srgb
+    );
+    assert_eq!(r_png.atlas.stats().estimated_gpu_bytes, 64 * 64 * 4 * 2);
+
+    // 3. Plant a conflicting stale WebP file alongside the PNG build; unpack must STILL succeed
+    //    without ambiguity because `Atlas::textures()` binds exact PNG filenames!
+    std::fs::write(out.join("atlas_0.webp"), b"stale-webp").unwrap();
+    let unpacked_dir = dir.path().join("unpacked_png");
+    let unpack_rep = unpack_atlas(
+        &out.join("atlas.atlas.bin"),
+        &UnpackOptions {
+            output_dir: unpacked_dir.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(unpack_rep.sprites_written, 1);
+
+    // Switch to KTX2 Texture2DArray + Auto BCn (BC7 + BC5) reusing the cached layout!
+    pbr.output.texture = TextureFormat::Ktx2;
+    pbr.output.texture_array = true;
+    pbr.output.compression = GpuCompression::Auto;
+    pbr.output.compression_effort = CompressionEffort::Fast;
+    let r_ktx = execute_build(BuildRequest {
+        manifest: &pbr,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert!(r_ktx.cache_hit_layout);
+    let alb_bind = r_ktx.atlas.texture_binding("albedo").unwrap();
+    let nrm_bind = r_ktx.atlas.texture_binding("normal").unwrap();
+    assert_eq!(alb_bind.container, TextureContainer::Ktx2);
+    assert!(alb_bind.is_array);
+    assert_eq!(alb_bind.gpu_format, GpuTextureFormat::Bc7Srgb);
+    assert_eq!(nrm_bind.gpu_format, GpuTextureFormat::Bc5Unorm);
+    assert_eq!(
+        r_ktx.atlas.stats().estimated_gpu_bytes,
+        64 * 64 * 2,
+        "BC7 + BC5 on 64x64 must report exact 4x VRAM reduction"
+    );
+    let diff = r_ktx.diff_from_previous.as_ref().unwrap();
+    assert!(diff.textures_changed);
+    assert!(!diff.is_empty());
+    assert_eq!(diff.old_gpu_bytes, 64 * 64 * 4 * 2);
+    assert_eq!(diff.new_gpu_bytes, 64 * 64 * 2);
+
+    // Binary TPAT persisted on disk preserves the exact compressed bindings and VRAM stats.
+    let loaded_bin = load_atlas_file(&out.join("atlas.atlas.bin")).unwrap();
+    assert_eq!(loaded_bin.textures(), r_ktx.atlas.textures());
+    assert_eq!(loaded_bin.stats().estimated_gpu_bytes, 64 * 64 * 2);
+
+    // 4. 16-bit sRGB KTX2 DFD transfer round-trip + unpack recovers exact pixels & ColorSpace::Srgb.
+    let out_16 = dir.path().join("out_16");
+    let mut m16 = ProjectManifest::ad_hoc(src.clone(), out_16.clone());
+    m16.atlas.max_width = 64;
+    m16.atlas.max_height = 64;
+    m16.atlas.trim = false;
+    m16.output.texture = TextureFormat::Ktx2;
+    m16.output.compression = GpuCompression::None;
+    m16.output.metadata = vec![MetadataFormat::Native];
+    m16.channels = vec![ChannelConfig {
+        name: "albedo".into(),
+        semantic: ChannelSemanticKind::Albedo,
+        format: PixelFormatKind::Rgba16,
+        suffix: None,
+        default_fill: None,
+    }];
+    let r16 = execute_build(BuildRequest {
+        manifest: &m16,
+        base_dir: dir.path(),
+        dry_run: false,
+        cancel: None,
+        preloaded_assets: None,
+        retain_rendered_pages: false,
+    })
+    .unwrap();
+    assert_eq!(
+        r16.atlas.texture_binding("albedo").unwrap().gpu_format,
+        GpuTextureFormat::Rgba16Srgb
+    );
+    let unpack_16 = unpack_atlas(
+        &out_16.join("atlas.json"),
+        &UnpackOptions {
+            output_dir: dir.path().join("unpacked_16"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Single-channel manifest packs both `a.png` and `a_n.png` as independent sprites.
+    assert_eq!(unpack_16.sprites_written, 2);
+    let restored_a = image::open(dir.path().join("unpacked_16").join("a.png"))
+        .unwrap()
+        .to_rgba8();
+    assert_eq!(restored_a.get_pixel(0, 0).0, [200, 80, 40, 255]);
+}
+
+#[test]
+fn audit_wave3_p0_ambiguous_secondary_p1_unpack_hdr_compression_and_p2_invariants() {
+    use tex_packer_core::{GpuTextureFormat, PixelFormat};
+    use tex_packer_pipeline::{
+        AtlasDiff, ChannelConfig, ChannelSemanticKind, CompressionEffort, EmptySpriteKind,
+        GpuCompression, GridSliceConfig, PixelFormatKind, SpriteRule, UnpackOptions,
+        decode_sprites, discover_sprites, unpack_atlas,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. P0-1: Ambiguous normalized secondary candidates (`a_0.9.png` + `a_0.png`) MUST fail loudly
+    //    rather than silently dropping `a_0.png` from input overwrite protection!
+    {
+        let src = dir.path().join("p0_ambig");
+        std::fs::create_dir_all(&src).unwrap();
+        write_solid_png(&src.join("a.png"), 8, 8, [255, 0, 0, 255]);
+        write_solid_png(&src.join("a_0.png"), 8, 8, [128, 128, 255, 255]);
+        write_solid_png(&src.join("a_0.9.png"), 10, 10, [128, 128, 255, 255]);
+        let mut m = ProjectManifest::ad_hoc(src.clone(), src.clone());
+        m.atlas.name = "a".into();
+        m.channels = vec![
+            ChannelConfig::default(),
+            ChannelConfig {
+                name: "normal".into(),
+                semantic: ChannelSemanticKind::Normal,
+                format: PixelFormatKind::Rgba8,
+                suffix: Some("_0".into()),
+                default_fill: None,
+            },
+        ];
+        let err = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: true,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                tex_packer_pipeline::PipelineError::ChannelMismatch { .. }
+            ),
+            "ambiguous secondary candidates must fail with ChannelMismatch, got {err:?}"
+        );
+    }
+
+    // 2. P1-1: Unpacking channel 1 (`normal`) into atlas dir must NOT overwrite channel 0's `atlas_0.png`!
+    {
+        let src = dir.path().join("p1_unpack_src");
+        let out = dir.path().join("p1_unpack_out");
+        std::fs::create_dir_all(&src).unwrap();
+        write_solid_png(&src.join("atlas_0.png"), 16, 16, [255, 20, 20, 255]);
+        write_solid_png(&src.join("atlas_0_n.png"), 16, 16, [128, 128, 255, 255]);
+        let mut m = ProjectManifest::ad_hoc(src.clone(), out.clone());
+        m.atlas.trim = false;
+        m.channels = vec![
+            ChannelConfig::default(),
+            ChannelConfig {
+                name: "normal".into(),
+                semantic: ChannelSemanticKind::Normal,
+                format: PixelFormatKind::Rgba8,
+                suffix: Some("_n".into()),
+                default_fill: None,
+            },
+        ];
+        execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+
+        let err = unpack_atlas(
+            &out.join("atlas.json"),
+            &UnpackOptions {
+                output_dir: out.clone(),
+                channel_index: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                tex_packer_pipeline::PipelineError::OutputOverwritesInput { .. }
+            ),
+            "unpacking secondary channel into atlas dir must protect primary channel atlas_0.png, got {err:?}"
+        );
+    }
+
+    // 3. P1-2: Multi-page non-array KTX2 Auto HDR where page 0 is opaque and page 1 has alpha
+    //    must uniformly encode BOTH pages as Rgba16Float (matching ChannelTextureBinding)!
+    {
+        let src = dir.path().join("p1_hdr_pages");
+        let out = dir.path().join("p1_hdr_out");
+        std::fs::create_dir_all(&src).unwrap();
+        let opaque = image::Rgba32FImage::from_pixel(40, 40, image::Rgba([2.5, 0.5, 0.1, 1.0]));
+        image::DynamicImage::ImageRgba32F(opaque)
+            .save(src.join("p0_opaque.exr"))
+            .unwrap();
+        let trans = image::Rgba32FImage::from_pixel(40, 40, image::Rgba([2.5, 0.5, 0.1, 0.5]));
+        image::DynamicImage::ImageRgba32F(trans)
+            .save(src.join("p1_alpha.exr"))
+            .unwrap();
+
+        let mut m = ProjectManifest::ad_hoc(src.clone(), out.clone());
+        m.atlas.max_width = 64;
+        m.atlas.max_height = 64;
+        m.atlas.fixed_size = true;
+        m.atlas.trim = false;
+        m.output.texture = TextureFormat::Ktx2;
+        m.output.compression = GpuCompression::Auto;
+        m.output.compression_effort = CompressionEffort::Fast;
+        m.channels = vec![ChannelConfig {
+            name: "emissive".into(),
+            semantic: ChannelSemanticKind::Emissive,
+            format: PixelFormatKind::Rgba16f,
+            suffix: None,
+            default_fill: None,
+        }];
+        let rep = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+        assert_eq!(rep.atlas.pages().len(), 2);
+        assert_eq!(
+            rep.atlas.texture_binding("emissive").unwrap().gpu_format,
+            GpuTextureFormat::Rgba16Float
+        );
+        // Unpack must cleanly decode BOTH pages (proving page 0 did not diverge to BC6H!).
+        let unp = unpack_atlas(
+            &out.join("atlas.json"),
+            &UnpackOptions {
+                output_dir: dir.path().join("p1_hdr_unpacked"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unp.sprites_written, 2);
+    }
+
+    // 4. P1-3: Compression compatibility matrix rejects lossy HDR-to-BC7 and RGBA8-to-BC4/BC5/BC6H.
+    {
+        let mut m = ProjectManifest::ad_hoc(dir.path().to_path_buf(), dir.path().join("o"));
+        m.output.texture = TextureFormat::Ktx2;
+        for bad in [
+            GpuCompression::Bc4,
+            GpuCompression::Bc5,
+            GpuCompression::Bc6h,
+        ] {
+            assert!(!m.can_use_compression(bad));
+            m.output.compression = bad;
+            assert!(
+                m.validate().is_err(),
+                "{bad:?} must be rejected for RGBA8 albedo"
+            );
+        }
+        m.channels = vec![ChannelConfig {
+            name: "emissive".into(),
+            semantic: ChannelSemanticKind::Emissive,
+            format: PixelFormatKind::Rgba16f,
+            suffix: None,
+            default_fill: None,
+        }];
+        assert!(!m.can_use_compression(GpuCompression::Bc7));
+        m.output.compression = GpuCompression::Bc7;
+        assert!(
+            m.validate().is_err(),
+            "BC7 must be rejected for Rgba16F HDR"
+        );
+        assert!(!m.can_use_texture_format(TextureFormat::Png));
+        m.normalize_output_constraints();
+        assert_eq!(m.output.texture, TextureFormat::Ktx2);
+        assert_eq!(m.output.compression, GpuCompression::Auto);
+        assert!(m.validate().is_ok());
+    }
+
+    // 5. P1-4 + P2-1 + P2-2: RGBA grid sheet with Rgb8 primary still skips empty tiles;
+    //    declaration-order rules (`*` then `sheet`) keep `sheet`'s pivot on `sheet_0`;
+    //    8-bit flat normal decoded to Rgba16 preserves exact 32768 center!
+    {
+        let src = dir.path().join("p1_grid_rgb8");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut sheet = ImageBuffer::from_pixel(16, 8, Rgba([0u8, 0, 0, 0]));
+        for y in 0..8 {
+            for x in 0..8 {
+                sheet.put_pixel(x, y, Rgba([200, 100, 50, 255]));
+            }
+        }
+        sheet.save(src.join("sheet.png")).unwrap();
+        write_solid_png(&src.join("sheet_n.png"), 16, 8, [128, 128, 255, 255]);
+
+        let mut m = ProjectManifest::ad_hoc(src.clone(), dir.path().join("p1_grid_out"));
+        m.sources[0].grid = Some(GridSliceConfig {
+            tile_width: 8,
+            tile_height: 8,
+            margin: 0,
+            spacing: 0,
+            skip_empty: true,
+            animation_fps: None,
+        });
+        m.sprite_rules = vec![
+            SpriteRule {
+                pattern: "*".into(),
+                pivot: Some([0.1, 0.1]),
+                nine_slice: None,
+                allow_rotation: None,
+                page_group: None,
+            },
+            SpriteRule {
+                pattern: "sheet".into(),
+                pivot: Some([0.5, 1.0]),
+                nine_slice: None,
+                allow_rotation: None,
+                page_group: None,
+            },
+        ];
+        m.channels = vec![
+            ChannelConfig {
+                name: "albedo".into(),
+                semantic: ChannelSemanticKind::Albedo,
+                format: PixelFormatKind::Rgb8,
+                suffix: None,
+                default_fill: None,
+            },
+            ChannelConfig {
+                name: "normal".into(),
+                semantic: ChannelSemanticKind::NormalDirectX,
+                format: PixelFormatKind::Rgba16,
+                suffix: Some("_n".into()),
+                default_fill: None,
+            },
+        ];
+        let disc = discover_sprites(&m, dir.path()).unwrap();
+        let decoded = decode_sprites(&disc, &m.channels, m.atlas.max_buffer_bytes, None).unwrap();
+        assert_eq!(
+            decoded.sprites.len(),
+            1,
+            "empty right tile must be skipped even when primary target format is Rgb8"
+        );
+        assert_eq!(
+            decoded.sprites[0].pivot,
+            Some([0.5, 1.0]),
+            "later specific rule 'sheet' must beat earlier '*' on expanded frame 'sheet_0'"
+        );
+        let n_buf = decoded.sprites[0].channels[1].as_ref().unwrap();
+        assert_eq!(n_buf.format(), PixelFormat::Rgba16);
+        let nx16 = u16::from_le_bytes([n_buf.bytes()[0], n_buf.bytes()[1]]);
+        let ny16 = u16::from_le_bytes([n_buf.bytes()[2], n_buf.bytes()[3]]);
+        assert_eq!(
+            [nx16, ny16],
+            [32768, 32768],
+            "8-bit flat normal decoded to Rgba16 must preserve exact 32768 center"
+        );
+    }
+
+    // 6. P2-12: EmptySpritePolicy::Skip hits layout cache cleanly on identical second build!
+    {
+        let src = dir.path().join("p2_skip_cache");
+        let out = dir.path().join("p2_skip_out");
+        let cache = dir.path().join("p2_skip_cache_dir");
+        std::fs::create_dir_all(&src).unwrap();
+        write_solid_png(&src.join("empty.png"), 16, 16, [0, 0, 0, 0]);
+        write_solid_png(&src.join("solid.png"), 16, 16, [255, 0, 0, 255]);
+        let mut m = ProjectManifest::ad_hoc(src, out);
+        m.atlas.trim = true;
+        m.atlas.empty_sprite = EmptySpriteKind::Skip;
+        m.build.cache_dir = Some(cache);
+        let r1 = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+        assert!(!r1.cache_hit_layout);
+        assert_eq!(r1.atlas.sprite_infos().len(), 1);
+        let r2 = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+        assert!(
+            r2.cache_hit_layout,
+            "second identical build under EmptySpritePolicy::Skip must hit exact layout cache"
+        );
+    }
+
+    // 7. P2-15: AtlasDiff detects duplicate-key first-occurrence pivot mutation!
+    {
+        use tex_packer_core::{Atlas, DuplicateKeys, Options, PixelView, SpriteInput};
+        let px = [255u8, 0, 0, 255].repeat(16);
+        let opts = Options {
+            duplicate_keys: DuplicateKeys::Preserve,
+            ..Default::default()
+        };
+        let a1 = Atlas::pack(
+            &[
+                SpriteInput::single("dup", PixelView::from_rgba8(4, 4, &px).unwrap())
+                    .pivot(0.0, 0.0),
+                SpriteInput::single("dup", PixelView::from_rgba8(4, 4, &px).unwrap())
+                    .pivot(0.5, 0.5),
+            ],
+            &opts,
+        )
+        .unwrap()
+        .atlas;
+        let a2 = Atlas::pack(
+            &[
+                SpriteInput::single("dup", PixelView::from_rgba8(4, 4, &px).unwrap())
+                    .pivot(1.0, 1.0),
+                SpriteInput::single("dup", PixelView::from_rgba8(4, 4, &px).unwrap())
+                    .pivot(0.5, 0.5),
+            ],
+            &opts,
+        )
+        .unwrap()
+        .atlas;
+        let diff = AtlasDiff::compute(&a1, &a2);
+        assert!(
+            !diff.is_empty(),
+            "duplicate-key first-occurrence pivot change must not be swallowed"
+        );
+        assert_eq!(diff.moved.len(), 1);
+    }
+
+    // 8. P1-6 & P2-11: Unpack rejects swapped container magic AND handles zero-page atlas cleanly.
+    {
+        let out = dir.path().join("p2_empty_atlas");
+        std::fs::create_dir_all(&out).unwrap();
+        let empty_json = r#"{
+          "schema_version": 4,
+          "meta": {
+            "app": "tex-packer", "version": "0.6.0", "spacing": [0, 2, 0, 1],
+            "mip_levels": 1, "alpha_bleed": false, "bleed_threshold": 0,
+            "mask_secondary_channels": true, "premultiplied_alpha": false
+          },
+          "channels": [{"name": "albedo", "format": "Rgba8", "semantic": "ColorSrgb", "default_fill": [0,0,0,0]}],
+          "pages": [], "regions": [], "sprites": []
+        }"#;
+        let meta_path = out.join("empty.json");
+        std::fs::write(&meta_path, empty_json).unwrap();
+        let rep = unpack_atlas(
+            &meta_path,
+            &UnpackOptions {
+                output_dir: dir.path().join("p2_empty_unpacked"),
+                texture_format: Some(TextureFormat::Png),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.sprites_written, 0);
+    }
+}
+
+#[test]
+fn source_partition_conservation_and_path_is_within_ssot() {
+    use tex_packer_pipeline::{
+        SourceSection, detect_pbr_channels, discover_sprites, path_is_within,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. `path_is_within` must handle nonexistent/deleted leaves inside an existing dir
+    //    (e.g. `watch` Remove events on Windows `\\?\` paths) AND reject sibling-prefix collisions!
+    let out_dir = dir.path().join("out");
+    let sibling_dir = dir.path().join("output");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    let deleted_in_out = out_dir.join("stale_deleted_0.png");
+    let file_in_sibling = sibling_dir.join("hero.png");
+    assert!(
+        path_is_within(&deleted_in_out, &out_dir),
+        "deleted leaf inside out_dir must still be recognized as within out_dir"
+    );
+    assert!(
+        path_is_within(&out_dir, &out_dir),
+        "directory must be considered within itself"
+    );
+    assert!(
+        !path_is_within(&file_in_sibling, &out_dir),
+        "sibling prefix `output/` must never falsely match `out/`"
+    );
+
+    // 2. Chained suffixes (`a.png`, `a_n.png`, `a_n_n.png`, `a_n_n_n.png`) must preserve 100%
+    //    of matched files via SourceFilePartition conservation without silently dropping any file!
+    let src = dir.path().join("chained");
+    std::fs::create_dir_all(&src).unwrap();
+    for name in ["a.png", "a_n.png", "a_n_n.png", "a_n_n_n.png"] {
+        write_solid_png(&src.join(name), 4, 4, [128, 128, 255, 255]);
+    }
+    let mut manifest = ProjectManifest::ad_hoc(src.clone(), dir.path().join("chained_out"));
+    manifest.channels = vec![
+        ChannelConfig {
+            name: "albedo".into(),
+            semantic: ChannelSemanticKind::Albedo,
+            format: PixelFormatKind::Rgba8,
+            suffix: None,
+            default_fill: None,
+        },
+        ChannelConfig {
+            name: "normal".into(),
+            semantic: ChannelSemanticKind::Normal,
+            format: PixelFormatKind::Rgba8,
+            suffix: Some("_n".into()),
+            default_fill: None,
+        },
+    ];
+    let discovered = discover_sprites(&manifest, dir.path()).unwrap();
+    assert_eq!(
+        discovered.len(),
+        3,
+        "a, a_n_n, a_n_n_n must all remain primary sprites"
+    );
+    let a = discovered.iter().find(|s| s.key == "a").unwrap();
+    assert!(a.channel_paths[1].is_some(), "a_n.png must attach to a");
+
+    // 3. `detect_pbr_channels` must exclude nested output dir even before it is created on disk!
+    let nested_root = dir.path().join("pbr_root");
+    let nested_out = nested_root.join("out_nested");
+    std::fs::create_dir_all(&nested_out).unwrap();
+    write_solid_png(&nested_root.join("hero.png"), 4, 4, [255, 0, 0, 255]);
+    write_solid_png(&nested_out.join("hero.png"), 4, 4, [255, 0, 0, 255]);
+    write_solid_png(&nested_out.join("hero_n.png"), 4, 4, [128, 128, 255, 255]);
+    let pbr = detect_pbr_channels(
+        &[SourceSection {
+            root: nested_root.clone(),
+            ..Default::default()
+        }],
+        dir.path(),
+        &[nested_out],
+    );
+    assert!(
+        pbr.is_empty(),
+        "PBR pairs inside excluded output dir must not pollute source channel detection"
     );
 }

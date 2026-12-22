@@ -21,8 +21,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 new_size,
                 ..
             } => println!("resize {page:?} {old_size:?} -> {new_size:?}"),
-            AtlasUpdate::Upload { page, rect, pixels } => {
-                println!("upload {page:?} {rect:?} {:?}", pixels.size());
+            AtlasUpdate::Upload {
+                page,
+                channel_index,
+                rect,
+                pixels,
+            } => {
+                println!(
+                    "upload {page:?} ch={channel_index} {rect:?} {:?}",
+                    pixels.size()
+                );
             }
             AtlasUpdate::Copy { .. }
             | AtlasUpdate::Clear { .. }

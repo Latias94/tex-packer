@@ -64,7 +64,7 @@ pub fn extract_tight_polygon(
         let mut min_x: Option<u32> = None;
         let mut max_x: Option<u32> = None;
         for dx in 0..crop.w {
-            if view.pixel_alpha(crop.x + dx, sy) > opts.alpha_threshold {
+            if view.alpha_exceeds_threshold(crop.x + dx, sy, opts.alpha_threshold) {
                 if min_x.is_none() {
                     min_x = Some(dx);
                 }

@@ -42,13 +42,37 @@ pub fn render_inspector_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                     ui.label(format!("{fill_pct:.2}%"));
                     ui.end_row();
 
-                    ui.label("Est. GPU Memory");
+                    let has_compressed = atlas
+                        .textures()
+                        .iter()
+                        .any(|t| t.gpu_format.is_block_compressed());
+                    let gpu_label = if has_compressed {
+                        "Est. GPU (compressed)"
+                    } else if !atlas.textures().is_empty() {
+                        "Est. GPU"
+                    } else {
+                        "Est. GPU (uncomp.)"
+                    };
+                    ui.label(gpu_label)
+                        .on_hover_text("Estimated GPU texture memory across pages, channels, and mip levels (reflects exact BCn/ASTC block sizes after export)");
                     if gpu_kib >= 1024.0 {
                         ui.label(format!("{:.2} MiB", gpu_kib / 1024.0));
                     } else {
                         ui.label(format!("{gpu_kib:.1} KiB"));
                     }
                     ui.end_row();
+
+                    if !atlas.textures().is_empty() {
+                        ui.label("GPU Formats");
+                        let fmt_summary = atlas
+                            .textures()
+                            .iter()
+                            .map(|t| format!("{}: {}", t.channel, t.gpu_format.as_str()))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.label(fmt_summary);
+                        ui.end_row();
+                    }
 
                     if let Some(ms) = app.last_elapsed_ms {
                         ui.label("Build Time");
@@ -123,6 +147,15 @@ pub fn render_inspector_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                     if let Some(pivot) = info.pivot {
                         ui.label(format!("Pivot: ({:.3}, {:.3})", pivot[0], pivot[1]));
                     }
+                    if let Some(ns) = info.nine_slice {
+                        ui.label(format!(
+                            "Nine-Slice: L={} T={} R={} B={}",
+                            ns[0], ns[1], ns[2], ns[3]
+                        ));
+                    }
+                    if let Some(Some(pg)) = app.region_page_groups.get(r_idx) {
+                        ui.label(format!("Co-page Group: #{pg}"));
+                    }
                     if let Some(poly) = &info.polygon {
                         ui.label(format!(
                             "Polygon: {} verts ({:.1}% fill-rate saved)",
@@ -151,6 +184,29 @@ pub fn render_inspector_panel(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                 }
             } else {
                 ui.label(RichText::new("Click any sprite on the canvas or list below.").weak());
+            }
+
+            // 2.5 Animations summary (when Aseprite tags or sliced sheets emitted clips)
+            if !atlas.animations().is_empty() {
+                ui.separator();
+                egui::CollapsingHeader::new(format!("Animations ({})", atlas.animations().len()))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for clip in atlas.animations() {
+                            let total_ms: u32 = clip.frames.iter().map(|f| f.duration_ms).sum();
+                            let page_tag = match atlas.animation_page_index(clip) {
+                                Some(p) => format!("p{p}"),
+                                None => "multi-page".into(),
+                            };
+                            ui.label(format!(
+                                "• {} ({}f, {}ms, {:?}, {page_tag})",
+                                clip.name,
+                                clip.frames.len(),
+                                total_ms,
+                                clip.direction
+                            ));
+                        }
+                    });
             }
 
             // 3. Searchable Virtualized Sprite List (O(visible) layout even for 10,000+ sprites)

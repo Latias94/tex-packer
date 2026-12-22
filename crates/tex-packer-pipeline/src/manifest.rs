@@ -22,6 +22,9 @@ pub struct ProjectManifest {
     pub sources: Vec<SourceSection>,
     #[serde(default)]
     pub channels: Vec<ChannelConfig>,
+    /// Ordered per-sprite glob rules injecting `pivot`, `nine_slice`, `allow_rotation`, or `page_group`.
+    #[serde(default)]
+    pub sprite_rules: Vec<SpriteRule>,
     #[serde(default)]
     pub sampling: SamplingSection,
     #[serde(default)]
@@ -41,6 +44,7 @@ impl Default for ProjectManifest {
             atlas: AtlasSection::default(),
             sources: Vec::new(),
             channels: Vec::new(),
+            sprite_rules: Vec::new(),
             sampling: SamplingSection::default(),
             output: OutputSection::default(),
             build: BuildSection::default(),
@@ -59,6 +63,7 @@ impl ProjectManifest {
                 ..SourceSection::default()
             }],
             channels: Vec::new(),
+            sprite_rules: Vec::new(),
             sampling: SamplingSection::default(),
             output: OutputSection {
                 dir: output_dir,
@@ -214,6 +219,23 @@ impl ProjectManifest {
         }
         if let Some(texture) = overrides.texture {
             self.output.texture = texture;
+            if texture != TextureFormat::Ktx2 {
+                if overrides.texture_array.is_none() {
+                    self.output.texture_array = false;
+                }
+                if overrides.compression.is_none() {
+                    self.output.compression = GpuCompression::None;
+                }
+            }
+        }
+        if let Some(texture_array) = overrides.texture_array {
+            self.output.texture_array = texture_array;
+        }
+        if let Some(compression) = overrides.compression {
+            self.output.compression = compression;
+        }
+        if let Some(effort) = overrides.compression_effort {
+            self.output.compression_effort = effort;
         }
         if let Some(ref metadata) = overrides.metadata {
             self.output.metadata = metadata.clone();
@@ -306,10 +328,85 @@ impl ProjectManifest {
                 reason: "output.metadata must specify at least one metadata format".into(),
             });
         }
+        if self.output.texture_array {
+            if self.output.texture != TextureFormat::Ktx2 {
+                return Err(PipelineError::InvalidManifest {
+                    reason: "output.texture_array = true requires output.texture = \"ktx2\"".into(),
+                });
+            }
+            if !self.atlas.fixed_size {
+                return Err(PipelineError::InvalidManifest {
+                    reason: "output.texture_array = true requires atlas.fixed_size = true so all array layers share identical dimensions and UV coordinates".into(),
+                });
+            }
+            if matches!(
+                self.output.compression,
+                GpuCompression::Uastc | GpuCompression::Astc4x4
+            ) {
+                return Err(PipelineError::InvalidManifest {
+                    reason: "output.texture_array = true does not support external toktx UASTC/ASTC4x4 compression; use `auto`, `bc7`, `bc5`, `bc4`, `bc6h`, or `none`".into(),
+                });
+            }
+            if self
+                .output
+                .metadata
+                .iter()
+                .any(|m| matches!(m, MetadataFormat::TpHash | MetadataFormat::TpArray))
+            {
+                return Err(PipelineError::InvalidManifest {
+                    reason: "output.texture_array = true cannot export legacy TexturePacker tp-hash/tp-array JSON (no array_layer field); use `native`, `binary`, or `rust`".into(),
+                });
+            }
+        }
+        if self.output.compression != GpuCompression::None
+            && self.output.texture != TextureFormat::Ktx2
+        {
+            return Err(PipelineError::InvalidManifest {
+                reason: "output.compression requires output.texture = \"ktx2\"".into(),
+            });
+        }
+        for (s_idx, src) in self.sources.iter().enumerate() {
+            if let Some(ref grid) = src.grid {
+                if grid.tile_width == 0 || grid.tile_height == 0 {
+                    return Err(PipelineError::InvalidManifest {
+                        reason: format!(
+                            "sources[{s_idx}].grid tile_width and tile_height must be positive"
+                        ),
+                    });
+                }
+                if grid.animation_fps == Some(0) {
+                    return Err(PipelineError::InvalidManifest {
+                        reason: format!(
+                            "sources[{s_idx}].grid animation_fps must be >= 1 when set"
+                        ),
+                    });
+                }
+            }
+        }
+        for (r_idx, rule) in self.sprite_rules.iter().enumerate() {
+            if rule.pattern.trim().is_empty() {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!("sprite_rules[{r_idx}].match must not be empty"),
+                });
+            }
+            if let Some(p) = rule.pivot
+                && (!p[0].is_finite() || !p[1].is_finite())
+            {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!("sprite_rules[{r_idx}].pivot must be finite"),
+                });
+            }
+        }
 
         let mut names = HashSet::new();
         let mut suffixes = HashSet::new();
-        for (idx, ch) in self.channels.iter().enumerate() {
+        let default_channels = [ChannelConfig::default()];
+        let channels_to_check: &[ChannelConfig] = if self.channels.is_empty() {
+            &default_channels
+        } else {
+            &self.channels
+        };
+        for (idx, ch) in channels_to_check.iter().enumerate() {
             if ch.name.contains(['/', '\\']) || ch.name.contains("..") {
                 return Err(PipelineError::InvalidManifest {
                     reason: format!("channel '{}' requires a simple output name", ch.name),
@@ -320,19 +417,39 @@ impl ProjectManifest {
                     reason: "channel name must not be empty".into(),
                 });
             }
-            if matches!(
-                ch.semantic,
-                ChannelSemanticKind::Normal
-                    | ChannelSemanticKind::NormalDirectX
-                    | ChannelSemanticKind::NormalOpenGl
-                    | ChannelSemanticKind::NormalPreserve
-            ) && ch.format == PixelFormatKind::R8
+            if ch.semantic.is_normal()
+                && matches!(ch.format, PixelFormatKind::R8 | PixelFormatKind::R16)
             {
                 return Err(PipelineError::InvalidManifest {
                     reason: format!(
-                        "channel '{}' cannot use single-channel r8 for normal semantic",
+                        "channel '{}' cannot use single-channel {:?} for normal semantic",
+                        ch.name, ch.format
+                    ),
+                });
+            }
+            if ch.format == PixelFormatKind::Rgba16f && self.output.texture != TextureFormat::Ktx2 {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!(
+                        "channel '{}' uses HDR format rgba16f which requires output.texture = \"ktx2\" (PNG/WebP clamp or quantize HDR energy)",
                         ch.name
                     ),
+                });
+            }
+            if matches!(ch.format, PixelFormatKind::R16 | PixelFormatKind::Rgba16)
+                && self.output.texture == TextureFormat::Webp
+            {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!(
+                        "channel '{}' uses 16-bit format {:?} which cannot be stored losslessly in 8-bit WebP (use \"png\" or \"ktx2\")",
+                        ch.name, ch.format
+                    ),
+                });
+            }
+            if let Err(msg) =
+                validate_channel_compression(ch.format, ch.semantic, self.output.compression)
+            {
+                return Err(PipelineError::InvalidManifest {
+                    reason: format!("channel '{}': {msg}", ch.name),
                 });
             }
             if !names.insert(ch.name.as_str()) {
@@ -371,6 +488,97 @@ impl ProjectManifest {
         opts.sampling.effective_spacing(opts.spacing)?;
 
         Ok(())
+    }
+
+    /// Returns the effective alpha-bleed threshold (`sampling.bleed_threshold`, or
+    /// `atlas.trim_threshold` when `atlas.trim` is enabled, otherwise `0`).
+    #[inline]
+    pub fn effective_bleed_threshold(&self) -> u8 {
+        self.sampling.bleed_threshold.unwrap_or(if self.atlas.trim {
+            self.atlas.trim_threshold
+        } else {
+            0
+        })
+    }
+
+    /// Returns `true` if `format` can losslessly store all configured channel precisions.
+    pub fn can_use_texture_format(&self, format: TextureFormat) -> bool {
+        match format {
+            TextureFormat::Ktx2 => true,
+            TextureFormat::Png => !self
+                .channels
+                .iter()
+                .any(|c| c.format == PixelFormatKind::Rgba16f),
+            TextureFormat::Webp => !self.channels.iter().any(|c| {
+                matches!(
+                    c.format,
+                    PixelFormatKind::R16 | PixelFormatKind::Rgba16 | PixelFormatKind::Rgba16f
+                )
+            }),
+        }
+    }
+
+    /// Returns `true` if `compression` is compatible with the current output format, array mode,
+    /// and configured channel semantics/precisions.
+    pub fn can_use_compression(&self, compression: GpuCompression) -> bool {
+        if compression == GpuCompression::None {
+            return true;
+        }
+        if self.output.texture != TextureFormat::Ktx2 {
+            return false;
+        }
+        if self.output.texture_array
+            && matches!(compression, GpuCompression::Uastc | GpuCompression::Astc4x4)
+        {
+            return false;
+        }
+        let default_channels = [ChannelConfig::default()];
+        let channels = if self.channels.is_empty() {
+            &default_channels[..]
+        } else {
+            &self.channels[..]
+        };
+        channels
+            .iter()
+            .all(|c| validate_channel_compression(c.format, c.semantic, compression).is_ok())
+    }
+
+    /// Returns `true` if `format` is compatible with the current output layout mode.
+    #[inline]
+    pub fn can_use_metadata(&self, format: MetadataFormat) -> bool {
+        !(self.output.texture_array
+            && matches!(format, MetadataFormat::TpHash | MetadataFormat::TpArray))
+    }
+
+    /// Reconciles coupled output/shape/precision constraints in place (shared by presets, GUI,
+    /// and CLI workflows so switching formats or presets never leaves an invalid manifest).
+    pub fn normalize_output_constraints(&mut self) {
+        if self.atlas.shape == PageShapeKind::MultipleOf && self.atlas.multiple_of.is_none() {
+            self.atlas.multiple_of = Some(4);
+        }
+        if !self.can_use_texture_format(self.output.texture) {
+            self.output.texture = TextureFormat::Ktx2;
+        }
+        if self.output.texture != TextureFormat::Ktx2 {
+            self.output.texture_array = false;
+            self.output.compression = GpuCompression::None;
+        }
+        if self.output.texture_array {
+            self.atlas.fixed_size = true;
+            self.output
+                .metadata
+                .retain(|m| !matches!(m, MetadataFormat::TpHash | MetadataFormat::TpArray));
+            if self.output.metadata.is_empty() {
+                self.output.metadata.push(MetadataFormat::Native);
+            }
+        }
+        if !self.can_use_compression(self.output.compression) {
+            self.output.compression = if self.output.texture == TextureFormat::Ktx2 {
+                GpuCompression::Auto
+            } else {
+                GpuCompression::None
+            };
+        }
     }
 
     /// Returns resolved [`ChannelSpec`] list (defaults to single RGBA8 sRGB `albedo`).
@@ -498,8 +706,13 @@ impl ProjectManifest {
     /// Computes a deterministic BLAKE3 hash of every layout & rendering option (excluding source paths / output dir).
     pub fn layout_options_hash(&self) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"tex-packer-layout-opts-v2\0");
-        if let Ok(json) = serde_json::to_vec(&(&self.atlas, &self.channels, &self.sampling)) {
+        hasher.update(b"tex-packer-layout-opts-v3\0");
+        if let Ok(json) = serde_json::to_vec(&(
+            &self.atlas,
+            &self.channels,
+            &self.sprite_rules,
+            &self.sampling,
+        )) {
             hasher.update(&json);
         }
         *hasher.finalize().as_bytes()
@@ -590,6 +803,40 @@ impl Default for AtlasSection {
     }
 }
 
+/// Uniform grid slicing configuration for sprite sheets inside a `[[sources]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GridSliceConfig {
+    pub tile_width: u32,
+    pub tile_height: u32,
+    #[serde(default)]
+    pub margin: u32,
+    #[serde(default)]
+    pub spacing: u32,
+    /// Skip completely transparent grid cells (default `true`).
+    #[serde(default = "default_true")]
+    pub skip_empty: bool,
+    /// Optional FPS emitting an [`tex_packer_core::AnimationClip`] across non-empty cells.
+    #[serde(default)]
+    pub animation_fps: Option<u32>,
+}
+
+/// Ordered per-sprite glob rule attaching `pivot`, `nine_slice`, `allow_rotation`, or `page_group`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpriteRule {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    #[serde(default)]
+    pub pivot: Option<[f32; 2]>,
+    #[serde(default)]
+    pub nine_slice: Option<[u32; 4]>,
+    #[serde(default)]
+    pub allow_rotation: Option<bool>,
+    #[serde(default)]
+    pub page_group: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourceSection {
@@ -604,9 +851,30 @@ pub struct SourceSection {
     pub key_prefix: Option<String>,
     #[serde(default = "default_true")]
     pub recursive: bool,
-    /// Optional automatic co-page grouping (e.g. `parent-dir` keeps Flipbook folders on one page).
+    /// Optional automatic co-page grouping (`auto` keeps animations/grid sheets together by default,
+    /// `none` disables all automatic grouping, `parent-dir`/`top-dir`/`source` group by folder).
     #[serde(default)]
     pub page_group_mode: PageGroupMode,
+    /// Optional explicit override controlling whether multi-frame Aseprite / grid sheets are
+    /// automatically grouped onto one page (defaults to `true` unless `page_group_mode = "none"`).
+    #[serde(default)]
+    pub group_animations: Option<bool>,
+    /// Automatically parse and strip 1px black guide borders on `*.9.png` files (default `true`).
+    #[serde(default = "default_true")]
+    pub parse_nine_patch: bool,
+    /// Optional uniform grid slicing for sprite sheets under this source.
+    #[serde(default)]
+    pub grid: Option<GridSliceConfig>,
+}
+
+impl SourceSection {
+    /// Returns whether multi-frame Aseprite or grid sprite sheets under this source should be
+    /// automatically placed in one co-page group when no explicit rule/sidecar/folder group is set.
+    #[inline]
+    pub fn should_group_animations(&self) -> bool {
+        self.group_animations
+            .unwrap_or(!matches!(self.page_group_mode, PageGroupMode::None))
+    }
 }
 
 impl Default for SourceSection {
@@ -618,7 +886,10 @@ impl Default for SourceSection {
             key_mode: KeyMode::RelativeStem,
             key_prefix: None,
             recursive: true,
-            page_group_mode: PageGroupMode::None,
+            page_group_mode: PageGroupMode::Auto,
+            group_animations: None,
+            parse_nine_patch: true,
+            grid: None,
         }
     }
 }
@@ -635,6 +906,18 @@ pub struct ChannelConfig {
     pub suffix: Option<String>,
     #[serde(default)]
     pub default_fill: Option<[u8; 4]>,
+}
+
+impl Default for ChannelConfig {
+    fn default() -> Self {
+        Self {
+            name: "albedo".into(),
+            semantic: ChannelSemanticKind::Albedo,
+            format: PixelFormatKind::Rgba8,
+            suffix: None,
+            default_fill: None,
+        }
+    }
 }
 
 impl ChannelConfig {
@@ -664,6 +947,14 @@ impl ChannelConfig {
             PixelFormatKind::Rgb8 => PixelFormat::Rgb8,
             PixelFormatKind::Rg8 => PixelFormat::Rg8,
             PixelFormatKind::R8 => PixelFormat::R8,
+            PixelFormatKind::R16 => PixelFormat::R16,
+            PixelFormatKind::Rgba16 => PixelFormat::Rgba16,
+            PixelFormatKind::Rgba16f => PixelFormat::Rgba16F,
+        };
+        let semantic = if format == PixelFormat::Rgba16F && semantic == ChannelSemantic::ColorSrgb {
+            ChannelSemantic::LinearData
+        } else {
+            semantic
         };
         let default_fill = self.default_fill.unwrap_or(match self.semantic {
             ChannelSemanticKind::Normal
@@ -722,6 +1013,16 @@ pub struct OutputSection {
     pub dir: PathBuf,
     #[serde(default)]
     pub texture: TextureFormat,
+    /// Pack all pages of a channel into one single-file KTX2 `Texture2DArray` (`layerCount = pages`).
+    /// Requires `texture = "ktx2"` and `atlas.fixed_size = true`.
+    #[serde(default)]
+    pub texture_array: bool,
+    /// Optional GPU block compression for KTX2 outputs (`none`, `auto`, `bc4`, `bc5`, `bc6h`, `bc7`, `uastc`, `astc4x4`).
+    #[serde(default)]
+    pub compression: GpuCompression,
+    /// Quality/speed tradeoff for pure-Rust BCn compression (`fast`, `balanced`, `quality`).
+    #[serde(default)]
+    pub compression_effort: CompressionEffort,
     #[serde(default = "default_metadata_formats")]
     pub metadata: Vec<MetadataFormat>,
     #[serde(default)]
@@ -735,6 +1036,9 @@ impl Default for OutputSection {
         Self {
             dir: default_output_dir(),
             texture: TextureFormat::Png,
+            texture_array: false,
+            compression: GpuCompression::None,
+            compression_effort: CompressionEffort::Balanced,
             metadata: default_metadata_formats(),
             png_compression: PngCompression::Default,
             clean_stale: true,
@@ -805,8 +1109,11 @@ pub enum KeyMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PageGroupMode {
-    /// No automatic co-page grouping (default).
+    /// Default: leave standalone images ungrouped, while automatically keeping multi-frame
+    /// Aseprite and grid-sliced animations together on one page.
     #[default]
+    Auto,
+    /// Explicitly disable all automatic co-page grouping (including Aseprite and grid sheets).
     None,
     /// Group all sprites discovered from the same `[[sources]]` entry onto one page.
     Source,
@@ -823,13 +1130,24 @@ pub enum ChannelSemanticKind {
     Albedo,
     Emissive,
     Normal,
-    #[serde(rename = "normal-directx", alias = "normal-swizzle")]
+    #[serde(rename = "normal-directx")]
     NormalDirectX,
     #[serde(rename = "normal-opengl")]
     NormalOpenGl,
     NormalPreserve,
     LinearData,
     Mask,
+}
+
+impl ChannelSemanticKind {
+    /// Returns `true` for any tangent-space normal map semantic variant.
+    #[inline]
+    pub const fn is_normal(self) -> bool {
+        matches!(
+            self,
+            Self::Normal | Self::NormalDirectX | Self::NormalOpenGl | Self::NormalPreserve
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -840,6 +1158,94 @@ pub enum PixelFormatKind {
     Rgb8,
     Rg8,
     R8,
+    R16,
+    Rgba16,
+    Rgba16f,
+}
+
+/// Shared channel ↔ GPU compression compatibility contract enforced identically by
+/// `ProjectManifest::validate`, `ProjectManifest::can_use_compression`, and KTX2 encoders.
+pub fn validate_channel_compression(
+    format: PixelFormatKind,
+    semantic: ChannelSemanticKind,
+    compression: GpuCompression,
+) -> std::result::Result<(), &'static str> {
+    match compression {
+        GpuCompression::None | GpuCompression::Auto => Ok(()),
+        GpuCompression::Bc4 => {
+            if matches!(format, PixelFormatKind::R8 | PixelFormatKind::R16) {
+                Ok(())
+            } else {
+                Err("BC4 is single-channel and only supports r8/r16 formats (use `auto` or `bc7`)")
+            }
+        }
+        GpuCompression::Bc5 => {
+            if format == PixelFormatKind::Rg8 || semantic.is_normal() {
+                Ok(())
+            } else {
+                Err(
+                    "BC5 is two-channel and only supports rg8 or tangent-normal channels (use `auto` or `bc7`)",
+                )
+            }
+        }
+        GpuCompression::Bc6h => {
+            if semantic.is_normal() {
+                Err("BC6H cannot compress TangentNormal channels (use `auto` or `bc5`)")
+            } else if format != PixelFormatKind::Rgba16f {
+                Err("BC6H requires HDR rgba16f channel format (use `auto` or `bc7` for LDR)")
+            } else {
+                Ok(())
+            }
+        }
+        GpuCompression::Bc7 => {
+            if format == PixelFormatKind::Rgba16f {
+                Err("BC7 is LDR and would clamp rgba16f HDR energy (use `auto`, `bc6h`, or `none`)")
+            } else {
+                Ok(())
+            }
+        }
+        GpuCompression::Uastc | GpuCompression::Astc4x4 => {
+            if format == PixelFormatKind::Rgba16f {
+                Err(
+                    "external toktx UASTC/ASTC4x4 cannot encode rgba16f HDR channels (use `auto`, `bc6h`, or `none`)",
+                )
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// GPU block-compression mode for KTX2 outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuCompression {
+    /// Uncompressed KTX2 v2.0 (direct GPU upload or external `toktx` input).
+    #[default]
+    None,
+    /// Semantic-aware pure-Rust compression: BC7 (Albedo/Emissive/ORM), BC5 (Normal), BC4 (R8/R16), BC6H (Rgba16F HDR).
+    Auto,
+    /// Pure-Rust BC4 UNORM (single-channel masks/glyphs, 8 B / 4×4 block).
+    Bc4,
+    /// Pure-Rust BC5 UNORM with peak-bounded normal fit (tangent normals, 16 B / 4×4 block).
+    Bc5,
+    /// Pure-Rust BC6H UFLOAT16 (HDR emissive/lightmaps, 16 B / 4×4 block).
+    Bc6h,
+    /// Pure-Rust BC7 UNORM/SRGB (full RGBA color/PBR, 16 B / 4×4 block).
+    Bc7,
+    /// External `toktx` UASTC + Zstandard supercompression (`toktx` must be on `PATH`).
+    Uastc,
+    /// External `toktx` ASTC 4×4 (`toktx` must be on `PATH`).
+    Astc4x4,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CompressionEffort {
+    Fast,
+    #[default]
+    Balanced,
+    Quality,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -874,6 +1280,8 @@ impl TextureFormat {
 #[serde(rename_all = "kebab-case")]
 pub enum MetadataFormat {
     Native,
+    Binary,
+    Rust,
     TpHash,
     TpArray,
 }
@@ -925,6 +1333,9 @@ pub struct CliOverrides {
     pub premultiplied_alpha: Option<bool>,
     pub block_align: Option<u32>,
     pub texture: Option<TextureFormat>,
+    pub texture_array: Option<bool>,
+    pub compression: Option<GpuCompression>,
+    pub compression_effort: Option<CompressionEffort>,
     pub metadata: Option<Vec<MetadataFormat>>,
     pub build_mode: Option<BuildMode>,
     pub cache_dir: Option<PathBuf>,
@@ -978,6 +1389,10 @@ fn default_include_globs() -> Vec<String> {
         "**/*.bmp".into(),
         "**/*.tga".into(),
         "**/*.gif".into(),
+        "**/*.ase".into(),
+        "**/*.aseprite".into(),
+        "**/*.exr".into(),
+        "**/*.hdr".into(),
     ]
 }
 

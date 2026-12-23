@@ -54,7 +54,7 @@ pub mod geometry;
 pub mod options;
 pub mod plan;
 
-pub use algorithms::pack;
+pub use algorithms::{MaxRectsFreeSpace, pack};
 pub use dynamic::{
     AllocToken, BucketedShelfAllocator, DynamicAlloc, DynamicAllocator, DynamicAllocatorKind,
     DynamicStats, QuadtreeBuddyAllocator, SplitTreeGuillotineAllocator,

@@ -15,8 +15,8 @@ categories = ["graphics", "game-development", "multimedia::images"]
 all-features = true
 
 [dependencies]
-tex-packer-core = { version = "0.6.0", path = "../tex-packer-core", features = ["image", "serde", "parallel"] }
-tex-packer-layout = { version = "0.6.0", path = "../tex-packer-layout", features = ["parallel"] }
+tex-packer-core = { version = "0.7.0", path = "../tex-packer-core", features = ["image", "serde", "parallel"] }
+tex-packer-layout = { version = "0.7.0", path = "../tex-packer-layout", features = ["parallel"] }
 blake3 = "1.8"
 flate2 = "1.1"
 globset = "0.4"

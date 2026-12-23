@@ -7,7 +7,11 @@
 //! expect callers to check input collisions and create parent directories.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tex_packer_core::Atlas;
@@ -15,8 +19,12 @@ use tex_packer_core::Atlas;
 use crate::discover::{DecodedAssetSet, DecodedSprite};
 use crate::error::{PipelineError, Result};
 use crate::manifest::{BuildMode, ProjectManifest};
+use crate::paths::{PathKey, canonicalize_clean};
 
 const CACHE_VERSION: u32 = 2;
+const LOCK_FILENAME: &str = ".tex-packer.lock";
+const TX_JOURNAL_FILENAME: &str = ".tex-packer-tx.json";
+const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Computes a deterministic 16-hex scope tag isolating cache state per `(output_dir_key, atlas_name)`
 /// so independent projects sharing a single `cache_dir` never evict each other's state.
@@ -136,7 +144,7 @@ impl BuildCache {
         let mut data = Vec::with_capacity(bytes.len() + 32);
         data.extend_from_slice(bytes);
         data.extend_from_slice(blake3::hash(bytes).as_bytes());
-        publish_files_transactionally(&[(target, data)])
+        write_immutable_atomic(&target, &data)
     }
 
     /// Saves the updated build cache state atomically under its `(output_dir_key, atlas_name)` scope.
@@ -335,22 +343,189 @@ pub(crate) fn check_target_type(path: &Path) -> Result<()> {
     }
 }
 
+/// Cross-process exclusive advisory lock over one or more build directories (e.g. `output.dir`
+/// and `build.cache_dir`). Directories are deduplicated and locked in deterministic canonical
+/// [`PathKey`] order so concurrent builds targeting the same pair can never AB-BA deadlock.
+pub(crate) struct BuildLock {
+    locks: Vec<File>,
+}
+
+impl BuildLock {
+    /// Acquires exclusive OS file locks for `dirs` (creating directories as needed) with bounded
+    /// backoff, deadline, and cooperative cancellation.
+    pub(crate) fn acquire(
+        dirs: &[&Path],
+        timeout: Option<Duration>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self> {
+        let mut unique: BTreeMap<PathKey, PathBuf> = BTreeMap::new();
+        for &dir in dirs {
+            let clean = canonicalize_clean(dir);
+            unique.insert(PathKey::new(&clean), clean);
+        }
+
+        let deadline = Instant::now() + timeout.unwrap_or(DEFAULT_LOCK_TIMEOUT);
+        let mut locks = Vec::with_capacity(unique.len());
+        for (_, dir) in unique {
+            std::fs::create_dir_all(&dir).map_err(|source| PipelineError::Io {
+                path: dir.clone(),
+                source,
+            })?;
+            let lock_path = dir.join(LOCK_FILENAME);
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|source| PipelineError::Io {
+                    path: lock_path.clone(),
+                    source,
+                })?;
+
+            let mut backoff = Duration::from_millis(5);
+            loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(PipelineError::Cancelled);
+                }
+                match file.try_lock() {
+                    Ok(()) => break,
+                    Err(std::fs::TryLockError::WouldBlock) => {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            return Err(PipelineError::Io {
+                                path: lock_path,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "timed out waiting for exclusive build directory lock",
+                                ),
+                            });
+                        }
+                        let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+                        std::thread::sleep(sleep_for);
+                        backoff = (backoff * 2).min(Duration::from_millis(50));
+                    }
+                    Err(std::fs::TryLockError::Error(source)) => {
+                        return Err(PipelineError::Io {
+                            path: lock_path,
+                            source,
+                        });
+                    }
+                }
+            }
+            locks.push(file);
+        }
+
+        Ok(Self { locks })
+    }
+}
+
+impl Drop for BuildLock {
+    fn drop(&mut self) {
+        for f in self.locks.drain(..).rev() {
+            let _ = f.unlock();
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TxJournal {
+    backups: Vec<(PathBuf, PathBuf)>,
+    newly_created: Vec<PathBuf>,
+}
+
+/// Recovers any incomplete multi-file publish journal in `dir` left behind by a killed process
+/// and sweeps orphaned `.tex-packer-tmp-*` / stale `.tex-packer-bak-*` staging artifacts.
+///
+/// Must only be called while holding an exclusive [`BuildLock`] on `dir`.
+pub(crate) fn recover_and_sweep_staging(dir: &Path) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let journal_path = dir.join(TX_JOURNAL_FILENAME);
+    if journal_path.is_file() {
+        if let Ok(text) = std::fs::read_to_string(&journal_path)
+            && let Ok(journal) = serde_json::from_str::<TxJournal>(&text)
+        {
+            // Presence of the WAL journal means the batch never reached its commit point
+            // (Phase 3 deletes the journal before deleting backups). Roll back every staged
+            // replacement unconditionally so the output directory stays consistent.
+            for (bak, target) in journal.backups.iter().rev() {
+                if bak.is_file() {
+                    if target.exists() {
+                        std::fs::remove_file(target).map_err(|source| PipelineError::Io {
+                            path: target.clone(),
+                            source,
+                        })?;
+                    }
+                    std::fs::rename(bak, target).map_err(|source| PipelineError::Io {
+                        path: target.clone(),
+                        source,
+                    })?;
+                }
+            }
+            for created in &journal.newly_created {
+                if created.is_file() {
+                    let _ = std::fs::remove_file(created);
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&journal_path);
+    }
+
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                continue;
+            }
+            if name.starts_with(".tex-packer-tmp-") {
+                let _ = std::fs::remove_file(&path);
+            } else if let Some(rest) = name.strip_prefix(".tex-packer-bak-") {
+                // Format: `.tex-packer-bak-<pid>-<seq>-<original_filename>`.
+                // Only remove post-commit orphan `.bak` when its original target is safely live.
+                let mut parts = rest.splitn(3, '-');
+                let _pid = parts.next();
+                let _seq = parts.next();
+                if let Some(orig_name) = parts.next()
+                    && !orig_name.is_empty()
+                    && dir.join(orig_name).is_file()
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stage all payloads in sibling files before replacing any targets.
 ///
 /// Supply distinct paths with existing parent directories. Existing targets
-/// must be regular files. During replacement, backups allow best-effort rollback
-/// on a rename error. Readers may observe intermediate states across files.
+/// must be regular files. Writes a crash-recovery journal before swapping so an
+/// interrupted batch can be recovered cleanly on the next build, and propagates
+/// rollback failures explicitly rather than swallowing them.
 pub fn publish_files_transactionally(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
     for (target, _) in files {
         check_target_type(target)?;
     }
+    if files.len() == 1 {
+        return write_atomic(&files[0].0, &files[0].1);
+    }
+
     let pid = std::process::id();
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
 
-    // Phase 1: Stage all payloads to temporary sibling files.
+    // Phase 1: Stage & flush all payloads to temporary sibling files (close handles before rename).
     for (target, bytes) in files {
         let tmp = sibling_temp_path(target, "tmp", pid);
-        if let Err(source) = std::fs::write(&tmp, bytes) {
+        if let Err(source) = write_and_sync_temp(&tmp, bytes) {
             let _ = std::fs::remove_file(&tmp);
             for (prev_tmp, _) in &staged {
                 let _ = std::fs::remove_file(prev_tmp);
@@ -360,7 +535,10 @@ pub fn publish_files_transactionally(files: &[(PathBuf, Vec<u8>)]) -> Result<()>
         staged.push((tmp, target.clone()));
     }
 
-    // Phase 2: Transactional swap with rollback backups.
+    let journal_dir = files[0].0.parent().unwrap_or_else(|| Path::new("."));
+    let journal_path = journal_dir.join(TX_JOURNAL_FILENAME);
+
+    // Phase 2: Write-ahead journaled swap so any crash before Phase 3 rolls back cleanly.
     let mut backups: Vec<(PathBuf /* backup */, PathBuf /* target */)> = Vec::new();
     let mut newly_created: Vec<PathBuf> = Vec::new();
 
@@ -369,56 +547,210 @@ pub fn publish_files_transactionally(files: &[(PathBuf, Vec<u8>)]) -> Result<()>
         let had_existing = target.exists();
         if had_existing {
             let bak = sibling_temp_path(target, "bak", pid);
-            if let Err(source) = std::fs::rename(target, &bak) {
-                rollback_publish(&staged[idx..], &backups, &newly_created);
-                return Err(PipelineError::Io {
-                    path: target.clone(),
-                    source,
-                });
+            backups.push((bak.clone(), target.clone()));
+            if let Err(err) = persist_tx_journal(&journal_path, &backups, &newly_created) {
+                backups.pop();
+                let _ = rollback_publish(&staged[idx..], &backups, &newly_created);
+                let _ = std::fs::remove_file(&journal_path);
+                return Err(err);
             }
-            backups.push((bak, target.clone()));
+            if let Err(source) = std::fs::rename(target, &bak) {
+                backups.pop();
+                let rb = rollback_publish(&staged[idx..], &backups, &newly_created);
+                let _ = std::fs::remove_file(&journal_path);
+                return Err(merge_rollback_error(target.clone(), source, rb));
+            }
+        } else {
+            newly_created.push(target.clone());
+            if let Err(err) = persist_tx_journal(&journal_path, &backups, &newly_created) {
+                newly_created.pop();
+                let _ = rollback_publish(&staged[idx..], &backups, &newly_created);
+                let _ = std::fs::remove_file(&journal_path);
+                return Err(err);
+            }
         }
 
         if let Err(source) = std::fs::rename(tmp, target) {
-            rollback_publish(&staged[idx..], &backups, &newly_created);
-            return Err(PipelineError::Io {
-                path: target.clone(),
-                source,
-            });
-        }
-
-        if !had_existing {
-            newly_created.push(target.clone());
+            if !had_existing {
+                newly_created.pop();
+            }
+            let rb = rollback_publish(&staged[idx..], &backups, &newly_created);
+            let _ = std::fs::remove_file(&journal_path);
+            return Err(merge_rollback_error(target.clone(), source, rb));
         }
     }
 
-    // Phase 3: Commit complete -> clean up backups.
+    // Phase 3: Commit complete -> remove journal and backups.
+    let _ = std::fs::remove_file(&journal_path);
     for (bak, _) in backups {
         let _ = std::fs::remove_file(bak);
     }
     Ok(())
 }
 
+fn persist_tx_journal(
+    journal_path: &Path,
+    backups: &[(PathBuf, PathBuf)],
+    newly_created: &[PathBuf],
+) -> Result<()> {
+    let journal = TxJournal {
+        backups: backups.to_vec(),
+        newly_created: newly_created.to_vec(),
+    };
+    let bytes = serde_json::to_vec(&journal)?;
+    write_atomic(journal_path, &bytes)
+}
+
 fn rollback_publish(
     remaining_staged: &[(PathBuf, PathBuf)],
     backups: &[(PathBuf, PathBuf)],
     newly_created: &[PathBuf],
-) {
+) -> std::result::Result<(), Vec<String>> {
+    let mut errors = Vec::new();
     for (tmp, _) in remaining_staged {
-        let _ = std::fs::remove_file(tmp);
+        if tmp.exists()
+            && let Err(e) = std::fs::remove_file(tmp)
+        {
+            errors.push(format!("remove staged '{}': {e}", tmp.display()));
+        }
     }
     for created in newly_created {
-        let _ = std::fs::remove_file(created);
+        if created.exists()
+            && let Err(e) = std::fs::remove_file(created)
+        {
+            errors.push(format!("remove created '{}': {e}", created.display()));
+        }
     }
     for (bak, target) in backups.iter().rev() {
-        let _ = std::fs::remove_file(target);
-        let _ = std::fs::rename(bak, target);
+        if target.exists()
+            && let Err(e) = std::fs::remove_file(target)
+        {
+            errors.push(format!(
+                "remove partial target '{}' during rollback: {e}",
+                target.display()
+            ));
+        }
+        if bak.exists()
+            && let Err(e) = std::fs::rename(bak, target)
+        {
+            errors.push(format!(
+                "restore backup '{}' -> '{}': {e}",
+                bak.display(),
+                target.display()
+            ));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
     }
 }
 
-/// Replace one file using the staging and rollback of [`publish_files_transactionally`].
+fn merge_rollback_error(
+    target: PathBuf,
+    source: std::io::Error,
+    rollback: std::result::Result<(), Vec<String>>,
+) -> PipelineError {
+    match rollback {
+        Ok(()) => PipelineError::Io {
+            path: target,
+            source,
+        },
+        Err(rb_errs) => PipelineError::Io {
+            path: target,
+            source: std::io::Error::new(
+                source.kind(),
+                format!("{source}; rollback also failed: {}", rb_errs.join("; ")),
+            ),
+        },
+    }
+}
+
+fn write_and_sync_temp(tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(tmp)?;
+    file.write_all(bytes)?;
+    file.flush()?;
+    file.sync_all()?;
+    drop(file);
+    Ok(())
+}
+
+/// Atomically replaces one regular file without truncating an existing target on failure.
+///
+/// On Unix, renames the synced sibling temp file directly over `target` with zero missing-target
+/// window. On Windows, attempts direct rename first and falls back to backup-and-swap when
+/// replacing an existing file, propagating any rollback error explicitly.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    publish_files_transactionally(&[(target.to_path_buf(), bytes.to_vec())])
+    check_target_type(target)?;
+    let pid = std::process::id();
+    let tmp = sibling_temp_path(target, "tmp", pid);
+    if let Err(source) = write_and_sync_temp(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PipelineError::Io { path: tmp, source });
+    }
+
+    match std::fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(windows)]
+            {
+                if target.exists() {
+                    let bak = sibling_temp_path(target, "bak", pid);
+                    if let Err(source) = std::fs::rename(target, &bak) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(PipelineError::Io {
+                            path: target.to_path_buf(),
+                            source,
+                        });
+                    }
+                    if let Err(source) = std::fs::rename(&tmp, target) {
+                        let rb = rollback_publish(
+                            &[(tmp, target.to_path_buf())],
+                            &[(bak, target.to_path_buf())],
+                            &[],
+                        );
+                        return Err(merge_rollback_error(target.to_path_buf(), source, rb));
+                    }
+                    let _ = std::fs::remove_file(&bak);
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(PipelineError::Io {
+                path: target.to_path_buf(),
+                source: first_err,
+            })
+        }
+    }
+}
+
+/// Atomically writes an immutable content-addressed cache blob. If a peer process concurrently
+/// materialized the identical blob at `target`, treats the race cleanly as success.
+fn write_immutable_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    if target.is_file() {
+        return Ok(());
+    }
+    let pid = std::process::id();
+    let tmp = sibling_temp_path(target, "tmp", pid);
+    if let Err(source) = write_and_sync_temp(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(PipelineError::Io { path: tmp, source });
+    }
+    match std::fs::rename(&tmp, target) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp);
+            if target.is_file() {
+                Ok(())
+            } else {
+                Err(PipelineError::Io {
+                    path: target.to_path_buf(),
+                    source: err,
+                })
+            }
+        }
+    }
 }
 
 fn sibling_temp_path(target: &Path, tag: &str, pid: u32) -> PathBuf {
@@ -432,3 +764,76 @@ fn sibling_temp_path(target: &Path, tag: &str, pid: u32) -> PathBuf {
 }
 
 static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_lock_serializes_sorted_dirs_and_respects_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let guard = BuildLock::acquire(&[b.as_path(), a.as_path()], None, None).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let err = BuildLock::acquire(&[a.as_path()], Some(Duration::from_secs(2)), Some(&cancel));
+        assert!(matches!(err, Err(PipelineError::Cancelled)));
+
+        let err = BuildLock::acquire(&[a.as_path()], Some(Duration::from_millis(25)), None);
+        assert!(matches!(err, Err(PipelineError::Io { .. })));
+
+        drop(guard);
+        let _reacquired = BuildLock::acquire(&[a.as_path(), b.as_path()], None, None).unwrap();
+    }
+
+    #[test]
+    fn recover_and_sweep_rolls_back_wal_journal_and_cleans_post_commit_orphans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Simulate a mid-batch crash:
+        // - `a.png` was overwritten with v2 while its backup still holds v1
+        // - `b.png` was moved to backup and missing when the process died
+        // - `c.png` was newly created before the crash
+        // - an orphan `.tex-packer-tmp-*` file was left behind
+        let a = root.join("a.png");
+        let bak_a = root.join(".tex-packer-bak-999-1-a.png");
+        let b = root.join("b.png");
+        let bak_b = root.join(".tex-packer-bak-999-2-b.png");
+        let c = root.join("c.png");
+        let tmp_orphan = root.join(".tex-packer-tmp-999-3-d.png");
+
+        std::fs::write(&a, b"v2-partial").unwrap();
+        std::fs::write(&bak_a, b"v1-a").unwrap();
+        std::fs::write(&bak_b, b"v1-b").unwrap();
+        std::fs::write(&c, b"v2-new").unwrap();
+        std::fs::write(&tmp_orphan, b"junk").unwrap();
+
+        let journal = TxJournal {
+            backups: vec![(bak_a.clone(), a.clone()), (bak_b.clone(), b.clone())],
+            newly_created: vec![c.clone()],
+        };
+        std::fs::write(
+            root.join(TX_JOURNAL_FILENAME),
+            serde_json::to_vec(&journal).unwrap(),
+        )
+        .unwrap();
+
+        recover_and_sweep_staging(root).unwrap();
+
+        assert_eq!(std::fs::read(&a).unwrap(), b"v1-a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"v1-b");
+        assert!(!c.exists(), "newly created file must be rolled back");
+        assert!(!bak_a.exists() && !bak_b.exists());
+        assert!(!tmp_orphan.exists());
+        assert!(!root.join(TX_JOURNAL_FILENAME).exists());
+
+        // Post-commit orphan `.bak`: journal is gone, original `a.png` is live -> sweep removes `.bak`.
+        let post_bak = root.join(".tex-packer-bak-888-7-a.png");
+        std::fs::write(&post_bak, b"old-backup").unwrap();
+        recover_and_sweep_staging(root).unwrap();
+        assert!(!post_bak.exists());
+        assert_eq!(std::fs::read(&a).unwrap(), b"v1-a");
+    }
+}

@@ -1004,3 +1004,89 @@ fn buddy_allocator_extreme_grow_rejects_atomically() {
     assert_eq!(alloc.size(), Extent::new(3, 3).unwrap());
     assert!(alloc.deallocate(kept.token));
 }
+
+#[test]
+fn seeded_maxrects_preserves_obstacles_and_failed_inserts() {
+    use tex_packer_layout::{MaxRectsFreeSpace, Orientation};
+    let size = Extent::new(8, 6).unwrap();
+    let fixed = [Rect::new(0, 0, 5, 6), Rect::new(5, 4, 3, 2)];
+    let mut free = MaxRectsFreeSpace::new(size, &fixed).unwrap();
+    let request = Extent::new(4, 3).unwrap();
+    assert!(free.insert(request, false).is_none());
+    assert_eq!(
+        free.insert(request, true),
+        Some((Rect::new(5, 0, 3, 4), Orientation::Rotated90Cw))
+    );
+    assert!(free.insert(Extent::new(1, 1).unwrap(), false).is_none());
+    for invalid in [
+        fixed[0],
+        Rect::new(7, 0, 2, 1),
+        Rect::new(u32::MAX, 0, 2, 1),
+        Rect::new(5, 0, 0, 1),
+    ] {
+        assert!(MaxRectsFreeSpace::new(size, &[fixed[0], invalid]).is_none());
+    }
+    let middle = Rect::new(2, 2, 4, 2);
+    let mut free = MaxRectsFreeSpace::new(size, &[middle]).unwrap();
+    let mut occupied = vec![middle];
+    while let Some((rect, _)) = free.insert(Extent::new(1, 1).unwrap(), false) {
+        assert!(Rect::from_extent(0, 0, size).contains(&rect));
+        assert!(occupied.iter().all(|r| !r.intersects(&rect)));
+        occupied.push(rect);
+    }
+    assert_eq!(occupied.len(), 41);
+}
+
+#[test]
+fn borrowed_scoring_is_deterministic_for_multipage_objectives() {
+    let items: Vec<_> = (0..19)
+        .map(|i| LayoutItem::new(i, 4 + i % 7, 6 + i % 5).unwrap())
+        .collect();
+    #[cfg(feature = "parallel")]
+    let pools = [1, 4].map(|n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .unwrap()
+    });
+    for objective in [
+        Objective::MinimizePages,
+        Objective::MinimizeArea,
+        Objective::MinimizeGpuBytes { bytes_per_pixel: 8 },
+    ] {
+        let mut previous = None;
+        for search in [
+            Search::Fast,
+            Search::Balanced,
+            Search::Thorough,
+            Search::Insane {
+                iterations: 35,
+                seed: 33,
+            },
+        ] {
+            let opts = LayoutOptions {
+                page: PageConstraint::fit_within(Extent::new(20, 20).unwrap()),
+                objective,
+                search,
+                spacing: Spacing::ZERO,
+                ..Default::default()
+            };
+            let run = || pack(&items, &opts).unwrap();
+            #[cfg(feature = "parallel")]
+            let (a, b) = (pools[0].install(run), pools[1].install(run));
+            #[cfg(not(feature = "parallel"))]
+            let (a, b) = (run(), run());
+            assert_eq!(a, b);
+            let count = a.pages().len() as u128;
+            assert!(count > 1);
+            let area = a.pages().iter().map(|p| p.size.area()).sum::<u128>();
+            let score = if objective == Objective::MinimizePages {
+                (count, area)
+            } else {
+                (area, count)
+            };
+            assert!(previous.is_none_or(|old| score <= old));
+            previous = Some(score);
+        }
+    }
+}

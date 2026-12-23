@@ -2,6 +2,52 @@
 
 All notable changes to `tex-packer` are documented in this file. The project stays on `0.x` minor releases and prefers clean, well-documented breaking improvements over legacy shims.
 
+## v0.7.0 - 2026-12-23
+
+`v0.7.0` consolidates core architectural abstractions and closes concurrency, path-safety, runtime-atlas, and multi-channel correctness gaps across all five workspace crates with zero new third-party dependencies.
+
+### Added
+
+- **Seeded `MaxRects` & Zero-Clone Candidate Scoring (`tex-packer-layout`)**:
+  - Exposed `#![no_std]` `MaxRectsFreeSpace::{new, insert}` for incremental page packing from pre-placed obstacles, replacing `tex-packer-core`'s hand-rolled `O(N²)` free-rectangle pruning.
+  - Switched offline search candidate scoring (`Balanced` / `Thorough` / `Insane`) to borrow raw placements and materialize only the winning layout, preserving bit-identical determinism and tier monotonicity.
+- **`AtlasIndex<'a>`, `Atlas::sprite_at`, Unified Mip Math & `RuntimeAtlas` Upgrades (`tex-packer-core`)**:
+  - Added O(1) `Atlas::sprite_at(usize)` (pairing directly with generated `SpriteId::index()`) and borrowed `AtlasIndex<'a>` (`Atlas::build_index()`) with O(1) `sprite`, `sprite_indices`, `animation`, `texture_binding`, and `page_sprite_indices` lookups.
+  - Consolidated all 8-bit and 16-bit/HDR BFS dilation paths into a single generic `DilationKernel`, and exported canonical `sampling::{mip_extent_size, mip_rect_bounds, premultiply_rgba_f32}` helpers shared by core rendering and GUI overlays.
+  - Split `runtime` into five cohesive submodules (`mod`, `slots`, `pages`, `fences`, `commands`) while preserving public paths; added entry pinning (`RuntimeAtlas::{pin, unpin, is_pinned}`), `BTreeSet`-backed `O(k log N)` LRU eviction, optional runtime upload preprocessing (`RuntimeAtlasOptions::{alpha_bleed, bleed_threshold, premultiplied_alpha, mask_secondary_channels}` + `with_*` builders), and `RuntimeStats::retired_pages`.
+- **Single-Source Paths, Cross-Process `BuildLock`, WAL Recovery & Atomic Manifests (`tex-packer-pipeline`)**:
+  - Added [`paths`](crates/tex-packer-pipeline/src/paths.rs) as the workspace's sole `fs::canonicalize` owner, exporting `canonicalize_clean` and `nearest_existing_ancestor` alongside `normalize_path_key` and `path_is_within` (resolving existing symlinked ancestors left-to-right, collapsing `.`/`..` across nonexistent tails, and stripping Windows `\\?\` verbatim prefixes).
+  - Added stdlib `File::try_lock()` cross-process `BuildLock` (sorted `PathKey` lock acquisition order to prevent deadlocks), write-ahead transaction journal (`.tex-packer-tx.json`) + `recover_and_sweep_staging` for mid-batch crash recovery and orphan `.tmp`/`.bak` cleanup, and `ProjectManifest::save_atomic`.
+  - Added bounded-concurrency, timed-out, cooperatively cancellable external subprocess execution for `toktx` with bounded pipe draining and guaranteed process termination.
+  - Added `AtlasDiff::sprite_order_changed` to detect sprite table reorderings alongside key/region/metadata diffs.
+
+### Fixed & Hardened
+
+- **Overwrite Protection & Concurrent Builds (`tex-packer-pipeline`, `tex-packer-cli`)**:
+  - Fixed a P0 input-overwrite bypass when nonexistent intermediate directories with `..` (e.g., `new/../sprites`) stalled ancestor resolution, and added a post-`create_dir_all` re-check plus fresh incremental cache reload and output plan recomputation under `BuildLock`.
+  - Wired `cli init`, `cli advise --write`, and GUI `save_manifest` through `ProjectManifest::save_atomic`, and propagated rollback failures explicitly in `write_atomic` and `publish_files_transactionally`.
+  - Hardened `tex-packer watch` to install watchers before the initial build, watch `nearest_existing_ancestor` for not-yet-created roots, re-sync watched roots on valid manifest edits even after failed builds, and filter self-written/staging events when `source_dir == out_dir`.
+- **Runtime Atlas & Multi-Channel Correctness (`tex-packer-core`)**:
+  - Cleared stale margin/gap pixels (`allocation \ dirty_rect`) on both CPU mirrors and `AtlasUpdate::Clear` (emitted before `Upload`) whenever reusing an existing page allocation, preventing bilinear glyph ghosts when `clear_on_evict == false`.
+  - Fixed `RuntimeAtlas::compact()` on grown pages to include grown dimensions and return `Ok(0)` without mutating state when compaction cannot fit within `max_pages`.
+  - Included exact raw primary alpha values in multi-channel deduplication fingerprints and equality checks so high-precision inputs (`Rgba16F` → `Rgba8`) with tiny alpha differences never alias different secondary PBR mips, and computed 16-bit/HDR premultiplied backgrounds in `f32`.
+- **Pipeline Decoding, HDR Compression, Unpack & Codegen (`tex-packer-pipeline`, `tex-packer-gui`)**:
+  - Unified `R8`/`R16` luminance extraction across RGB and RGBA/Aseprite sources, added expansion count/byte budgets and inner cancellation checks to Aseprite and grid-sheet slicing, and resolved `page_group` hash collisions deterministically.
+  - Detected negative or non-finite RGB channels before unsigned `BC6H` encoding (`Auto` falls back cleanly to lossless `Rgba16F`; explicit `Bc6h` errors clearly) and validated uncompressed KTX2 `Texture2DArray` mip-0 byte budgets upfront.
+  - Hardened `unpack_atlas` to protect all declared bindings and sibling channel/mip filenames under CLI overrides, reject `Rgb8` substitution for alpha-bearing bindings, and verify KTX2 DFD premultiplied-alpha flags.
+  - Deduplicated `SpriteId::from_key` match arms and emitted `rustc -D warnings`-clean identifiers under `DuplicateKeys::Preserve`.
+  - Wired GUI `viewport.rs` overlays and hit-testing to `sampling::{mip_extent_size, mip_rect_bounds}`, preserved `Reload Sources` intent across active exports (`pending_force_reload`), enabled BLAKE3 blob cache reuse on GUI exports, and bounded GPU preview texture cache size.
+
+### Breaking & Upgrade Guide (`v0.6 → v0.7`)
+
+- **`tex-packer-core`**:
+  - `RuntimeAtlasOptions` adds `alpha_bleed`, `bleed_threshold`, `premultiplied_alpha`, and `mask_secondary_channels` (defaulting to disabled/safe values; use `..Default::default()` or the `with_*` builder methods).
+  - `RuntimeStats` adds `pub retired_pages: usize`.
+- **`tex-packer-pipeline`**:
+  - `AtlasDiff` adds `pub sprite_order_changed: bool`.
+
+---
+
 ## v0.6.0 - 2026-12-22
 
 `v0.6.0` turns `tex-packer` into a complete, production-ready game-engine texture atlas toolchain: engine-grade PBR edge/mip fidelity, 16-bit and HDR half-float pipelines, Aseprite/grid/`.9.png`/rules authoring, single-file **KTX2 v2.0 `Texture2DArray`** with pure-Rust **BC4 / BC5 / BC6H / BC7** block compression, zero-dependency **`TPAT` v1** binary metadata, typed Rust binding codegen, lossless atlas unpacking, and full LRU + multi-channel + zero-invalidation in-place growth in `RuntimeAtlas`.

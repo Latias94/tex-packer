@@ -26,6 +26,8 @@ pub struct AtlasDiff {
     pub sprite_metadata_changed: Vec<String>,
     /// Matched sprites with no placement, source geometry, or sprite metadata changes.
     pub unchanged: usize,
+    /// Whether the logical order of sprite keys changed (which alters numeric `SpriteId` indices).
+    pub sprite_order_changed: bool,
     /// Whether the ordered list of page dimensions changed.
     pub pages_changed: bool,
     /// Whether channel definitions or their order changed.
@@ -202,6 +204,12 @@ impl AtlasDiff {
                                 .map(|s| s.key())
                     })
                 });
+        let sprite_order_changed = old.sprite_infos().len() != new.sprite_infos().len()
+            || old
+                .sprite_infos()
+                .iter()
+                .zip(new.sprite_infos().iter())
+                .any(|(a, b)| a.key() != b.key());
         let textures_changed = old.textures() != new.textures();
 
         Self {
@@ -211,6 +219,7 @@ impl AtlasDiff {
             resized,
             sprite_metadata_changed,
             unchanged,
+            sprite_order_changed,
             pages_changed,
             channels_changed,
             meta_changed,
@@ -232,6 +241,7 @@ impl AtlasDiff {
             && self.moved.is_empty()
             && self.resized.is_empty()
             && self.sprite_metadata_changed.is_empty()
+            && !self.sprite_order_changed
             && !self.pages_changed
             && !self.channels_changed
             && !self.meta_changed
@@ -263,6 +273,12 @@ impl fmt::Display for AtlasDiff {
             self.resized.len(),
             self.unchanged
         )?;
+        if self.sprite_order_changed {
+            writeln!(
+                f,
+                "  ! Logical sprite key order changed (numeric SpriteId indices shifted)"
+            )?;
+        }
         if self.pages_changed {
             writeln!(f, "  ! Page dimensions changed")?;
         }

@@ -60,6 +60,7 @@ pub mod encode;
 pub mod error;
 mod ktx2_format;
 pub mod manifest;
+pub mod paths;
 pub mod preset;
 pub mod publish;
 pub mod unpack;
@@ -73,7 +74,7 @@ pub use codegen::{generate_rust_bindings, write_rust_bindings_file};
 pub use diff::{AtlasDiff, MovedSprite, ResizedSprite, estimate_gpu_bytes};
 pub use discover::{
     DecodedAssetSet, DecodedSprite, DiscoveredAnimation, DiscoveredSprite, decode_sprites,
-    discover_sprites, discovery_fingerprint, normalize_path_key, path_is_within,
+    discover_sprites, discovery_fingerprint,
 };
 pub use encode::{
     EncodedTexture, encode_ktx2, encode_ktx2_array, encode_ktx2_with_compression, encode_png,
@@ -86,6 +87,9 @@ pub use manifest::{
     MetadataFormat, ObjectiveKind, OutputSection, PageGroupMode, PageShapeKind, PixelFormatKind,
     PngCompression, ProjectManifest, SamplingSection, SearchTier, SourceSection, SpriteRule,
     TextureFormat,
+};
+pub use paths::{
+    canonicalize_clean, nearest_existing_ancestor, normalize_path_key, path_is_within,
 };
 pub use preset::AtlasPreset;
 pub use publish::{

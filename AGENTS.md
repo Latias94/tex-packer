@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Repository operating contract for `tex-packer` (`0.6.x` architecture).
+Repository operating contract for `tex-packer` (`0.7.x` architecture).
 
 ## Verification Commands
 

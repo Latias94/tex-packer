@@ -24,23 +24,23 @@ use tex_packer_core::{
 };
 
 use crate::cache::{
-    BuildCache, BuildCacheState, PageHashIndex, bytes_blake3_hex, hex_encode,
-    publish_files_transactionally,
+    BuildCache, BuildCacheState, BuildLock, PageHashIndex, bytes_blake3_hex, hex_encode,
+    publish_files_transactionally, recover_and_sweep_staging,
 };
 use crate::codegen::generate_rust_bindings;
 use crate::diff::AtlasDiff;
 use crate::discover::{
     DecodedAssetSet, DiscoveredAnimation, decode_sprites, discover_sprites, discovery_fingerprint,
-    normalize_path_key, resolve_path,
 };
 use crate::encode::{
-    EncodedTexture, encode_ktx2_array_textured, encode_rendered_page_with_options,
+    EncodedTexture, encode_ktx2_array_textured, encode_rendered_page_cancellable,
     infer_encoded_gpu_format,
 };
 use crate::error::{PipelineError, Result};
 use crate::manifest::{
     BuildMode, ChannelConfig, GpuCompression, MetadataFormat, ProjectManifest, TextureFormat,
 };
+use crate::paths::{PathKey, normalize_path_key, resolve_path};
 
 /// Execution request for a complete pipeline build or dry-run check.
 pub struct BuildRequest<'a> {
@@ -217,30 +217,17 @@ pub fn execute_build_with_manifest(
     atlas.clear_textures();
 
     // 3. Preflight: verify rendered page buffer limits (so `check`/`--dry-run` rejects OOM pages too!).
-    validate_rendered_buffer_limits(&atlas, req.manifest.atlas.max_buffer_bytes)?;
+    validate_rendered_buffer_limits(
+        &atlas,
+        req.manifest.atlas.max_buffer_bytes,
+        req.manifest.output.texture,
+        req.manifest.output.texture_array,
+        req.manifest.output.compression,
+    )?;
 
     // 4. Plan deterministic output filenames.
     let ext = req.manifest.output.texture.extension();
     let is_array = req.manifest.output.texture_array;
-    let base_page_files: Vec<String> = if is_array {
-        let arr = array_filename(&req.manifest.atlas.name, 0, &atlas.channels()[0].name, ext);
-        vec![arr; atlas.pages().len()]
-    } else {
-        (0..atlas.pages().len())
-            .map(|p| {
-                page_filename(
-                    &req.manifest.atlas.name,
-                    0,
-                    &atlas.channels()[0].name,
-                    p,
-                    "",
-                    ext,
-                )
-            })
-            .collect()
-    };
-
-    let mut planned_rel_files: Vec<String> = Vec::new();
     let mip_suffixes: Vec<String> = match req.manifest.output.texture {
         TextureFormat::Ktx2 => vec![String::new()],
         TextureFormat::Png | TextureFormat::Webp => (0..req.manifest.sampling.mip_levels.max(1))
@@ -253,49 +240,6 @@ pub fn execute_build_with_manifest(
             })
             .collect(),
     };
-    if is_array {
-        for (ch_idx, ch) in atlas.channels().iter().enumerate() {
-            planned_rel_files.push(array_filename(
-                &req.manifest.atlas.name,
-                ch_idx,
-                &ch.name,
-                ext,
-            ));
-        }
-    } else {
-        for page in atlas.pages() {
-            for (ch_idx, ch) in atlas.channels().iter().enumerate() {
-                for suf in &mip_suffixes {
-                    planned_rel_files.push(page_filename(
-                        &req.manifest.atlas.name,
-                        ch_idx,
-                        &ch.name,
-                        page.index as usize,
-                        suf,
-                        ext,
-                    ));
-                }
-            }
-        }
-    }
-    for &meta_fmt in &req.manifest.output.metadata {
-        if meta_fmt == MetadataFormat::TpHash && atlas.pages().len() > 1 {
-            for page in atlas.pages() {
-                planned_rel_files.push(format!(
-                    "{}_{}.tp-hash.json",
-                    req.manifest.atlas.name, page.index
-                ));
-            }
-        } else {
-            planned_rel_files.push(metadata_filename(&req.manifest.atlas.name, meta_fmt));
-        }
-    }
-    let mut planned_files: Vec<PathBuf> = planned_rel_files
-        .iter()
-        .map(|rel| output_dir.join(rel))
-        .collect();
-
-    // 5. P0 Safety Guard: Refuse if ANY planned output path collides with ANY discovered input image!
     let extra = if let Some(path) = save_manifest {
         let path = resolve_path(req.base_dir, path);
         let dir = path.parent().unwrap_or(req.base_dir);
@@ -304,16 +248,26 @@ pub fn execute_build_with_manifest(
             .rebase_paths(req.base_dir, dir)
             .to_toml_pretty()?
             .into_bytes();
-        planned_files.push(path.clone());
         Some((path, bytes))
     } else {
         None
     };
+    let (mut base_page_files, mut planned_files) = plan_output_files(
+        &atlas,
+        req.manifest,
+        &output_dir,
+        is_array,
+        ext,
+        &mip_suffixes,
+        extra.as_ref().map(|(p, _)| p.as_path()),
+    );
+
+    // 5. P0 Safety Guard: Refuse if ANY planned output path collides with ANY discovered input image!
     let mut all_targets = planned_files.clone();
     if let Some(c) = &cache {
         all_targets.push(c.state_path_for(&output_dir_key, &req.manifest.atlas.name));
     }
-    let protected = check_no_input_overwrite(&all_targets, &assets)?;
+    let _ = check_no_input_overwrite(&all_targets, &assets)?;
 
     let plan = prepared.bind(&atlas)?;
 
@@ -353,6 +307,96 @@ pub fn execute_build_with_manifest(
         });
     }
 
+    // Acquire cross-process exclusive lock over output_dir (+ cache_dir + manifest parent) BEFORE
+    // mutating the filesystem, recovering any crashed staging journal and re-verifying input
+    // overwrite safety after directories physically exist on disk!
+    let mut lock_dirs: Vec<&Path> = vec![output_dir.as_path()];
+    if let Some(ref c) = cache {
+        lock_dirs.push(c.dir());
+    }
+    if let Some((ref mpath, _)) = extra
+        && let Some(parent) = mpath.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        lock_dirs.push(parent);
+    }
+    let _build_lock = BuildLock::acquire(&lock_dirs, None, req.cancel)?;
+    recover_and_sweep_staging(&output_dir)?;
+    if let Some(ref c) = cache {
+        recover_and_sweep_staging(c.dir())?;
+        recover_and_sweep_staging(&c.dir().join("blobs"))?;
+    }
+
+    // P1-1 fresh cache state under lock: if another concurrent process published while we were
+    // decoding, reload `prev_state` and recompute incremental layout cleanly under the lock!
+    let mut prev_state = prev_state;
+    let mut prev_atlas = prev_atlas;
+    let mut plan = plan;
+    if let Some(ref c) = cache {
+        let fresh_state = c.load_state_scoped(&output_dir_key, &req.manifest.atlas.name);
+        let state_changed = match (&prev_state, &fresh_state) {
+            (Some(a), Some(b)) => {
+                a.input_fingerprint != b.input_fingerprint
+                    || a.layout_options_hash != b.layout_options_hash
+                    || a.published_files != b.published_files
+            }
+            (None, Some(_)) | (Some(_), None) => true,
+            (None, None) => false,
+        };
+        if state_changed {
+            prev_state = fresh_state;
+            prev_atlas = prev_state
+                .as_ref()
+                .and_then(|s| Atlas::from_json(&s.atlas_json).ok());
+            if req.manifest.build.mode == BuildMode::Incremental
+                && let (Some(state), Some(prev)) = (&prev_state, &prev_atlas)
+            {
+                let unchanged_keys: HashSet<&str> = assets
+                    .sprites
+                    .iter()
+                    .filter(|s| {
+                        state
+                            .sprite_hashes
+                            .get(&s.key)
+                            .is_some_and(|old_h| *old_h == hex_encode(&s.content_hash))
+                    })
+                    .map(|s| s.key.as_str())
+                    .collect();
+                atlas = prepared.layout_incremental_with_unchanged(prev, Some(&unchanged_keys))?;
+                if !assets.animations.is_empty() {
+                    let clips = resolve_discovered_animations(&assets.animations, &atlas)?;
+                    atlas.set_animations(clips)?;
+                }
+                atlas.clear_textures();
+                validate_rendered_buffer_limits(
+                    &atlas,
+                    req.manifest.atlas.max_buffer_bytes,
+                    req.manifest.output.texture,
+                    req.manifest.output.texture_array,
+                    req.manifest.output.compression,
+                )?;
+                (base_page_files, planned_files) = plan_output_files(
+                    &atlas,
+                    req.manifest,
+                    &output_dir,
+                    is_array,
+                    ext,
+                    &mip_suffixes,
+                    extra.as_ref().map(|(p, _)| p.as_path()),
+                );
+                plan = prepared.bind(&atlas)?;
+            }
+        }
+    }
+
+    // P0-1 post-mkdir re-check: now that `output_dir` (and manifest parent) physically exist on
+    // disk and the final layout is locked in, verify again that no real symlink/alias collides!
+    let mut final_targets = planned_files.clone();
+    if let Some(c) = &cache {
+        final_targets.push(c.state_path_for(&output_dir_key, &req.manifest.atlas.name));
+    }
+    let protected = check_no_input_overwrite(&final_targets, &assets)?;
+
     // 7. Render & encode `(page, channel)` tasks (or per-channel KTX2 Texture2DArray) in parallel
     //    with BLAKE3 blob cache reuse.
     let hash_index = cache.as_ref().map(|_| PageHashIndex::new(&atlas, &assets));
@@ -370,8 +414,8 @@ pub fn execute_build_with_manifest(
     };
     let mut channel_gpu_formats: Vec<Option<GpuTextureFormat>> = vec![None; atlas.channels().len()];
     let mut channel_files: Vec<Vec<String>> = vec![Vec::new(); atlas.channels().len()];
-    // Resolve uniform per-channel compression upfront so multi-page non-array HDR channels never
-    // produce mixed BC6H + Rgba16Float pages under `Auto` (guaranteeing truthful ChannelTextureBinding!).
+    // Resolve uniform per-channel compression upfront so multi-page HDR channels never mix
+    // BC6H + Rgba16Float across pages AND never silently clip negative/non-finite HDR RGB values!
     let channel_effective_compressions: Vec<GpuCompression> = atlas
         .channels()
         .iter()
@@ -385,10 +429,10 @@ pub fn execute_build_with_manifest(
                     tex_packer_core::ChannelSemantic::TangentNormal { .. }
                 )
             {
-                if channel_assets_have_non_opaque_alpha(&assets, ch_idx, ch.default_fill) {
-                    GpuCompression::None
-                } else {
+                if channel_assets_support_bc6h(&assets, ch_idx, ch.default_fill) {
                     GpuCompression::Bc6h
+                } else {
+                    GpuCompression::None
                 }
             } else {
                 req.manifest.output.compression
@@ -411,14 +455,23 @@ pub fn execute_build_with_manifest(
             .map(|ch_idx| {
                 check_cancelled(req.cancel)?;
                 let ch = &atlas.channels()[ch_idx];
+                let effective_comp = channel_effective_compressions[ch_idx];
                 let rel = array_filename(&req.manifest.atlas.name, ch_idx, &ch.name, ext);
                 let render_hash = hash_index
                     .as_ref()
                     .map(|idx| {
                         let mut h = blake3::Hasher::new();
-                        h.update(b"tex-packer-ktx2-array-v1\0");
+                        h.update(b"tex-packer-ktx2-array-v2\0");
                         for p in atlas.pages() {
-                            h.update(idx.compute(req.manifest, p.index, ch_idx).as_bytes());
+                            h.update(
+                                idx.compute_with_compression(
+                                    req.manifest,
+                                    p.index,
+                                    ch_idx,
+                                    effective_comp,
+                                )
+                                .as_bytes(),
+                            );
                             h.update(&[0u8]);
                         }
                         h.finalize().to_hex().to_string()
@@ -455,9 +508,10 @@ pub fn execute_build_with_manifest(
                 let tex = encode_ktx2_array_textured(
                     &refs,
                     ch.semantic,
-                    req.manifest.output.compression,
+                    effective_comp,
                     req.manifest.output.compression_effort,
                     premul,
+                    req.cancel,
                 )?;
                 Ok(ArrayArtifact {
                     channel_index: ch_idx,
@@ -575,7 +629,7 @@ pub fn execute_build_with_manifest(
 
                 let rendered = plan.render_page(p_idx, ch_idx)?;
                 check_cancelled(req.cancel)?;
-                let encoded = encode_rendered_page_with_options(
+                let encoded = encode_rendered_page_cancellable(
                     &rendered,
                     ch.semantic,
                     req.manifest.output.texture,
@@ -583,6 +637,7 @@ pub fn execute_build_with_manifest(
                     effective_comp,
                     req.manifest.output.compression_effort,
                     rendered.premultiplied_alpha,
+                    req.cancel,
                 )?;
 
                 let files = encoded
@@ -764,7 +819,7 @@ pub fn execute_build_with_manifest(
         for (old_rel, old_hash) in &prev.published_files {
             if !published_hashes.contains_key(old_rel) {
                 let old_path = output_dir.join(old_rel);
-                if protected.contains(&normalize_path_key(&old_path)) {
+                if protected.contains(&PathKey::new(&old_path)) {
                     continue;
                 }
                 if let Ok(existing_bytes) = std::fs::read(&old_path)
@@ -821,25 +876,22 @@ pub fn execute_build_with_manifest(
 fn check_no_input_overwrite(
     planned_files: &[PathBuf],
     assets: &DecodedAssetSet,
-) -> Result<HashSet<String>> {
-    let mut input_map: HashMap<String, &PathBuf> = HashMap::new();
+) -> Result<HashSet<PathKey>> {
+    let mut input_map: HashMap<PathKey, &PathBuf> = HashMap::new();
     // Protect EVERY discovered/read input file (including fully-skipped empty grid sheets and sidecars!).
     for p in &assets.input_files {
-        input_map.insert(normalize_path_key(p), p);
+        input_map.insert(PathKey::new(p), p);
     }
     for sprite in &assets.sprites {
-        input_map.insert(
-            normalize_path_key(&sprite.primary_path),
-            &sprite.primary_path,
-        );
+        input_map.insert(PathKey::new(&sprite.primary_path), &sprite.primary_path);
         for p in &sprite.source_paths {
-            input_map.insert(normalize_path_key(p), p);
+            input_map.insert(PathKey::new(p), p);
         }
     }
     let mut protected = HashSet::new();
     for out_path in planned_files {
         crate::cache::check_target_type(out_path)?;
-        let key = normalize_path_key(out_path);
+        let key = PathKey::new(out_path);
         if !protected.insert(key.clone()) {
             return Err(PipelineError::InvalidManifest {
                 reason: format!("duplicate output '{}'", out_path.display()),
@@ -856,10 +908,17 @@ fn check_no_input_overwrite(
     Ok(protected)
 }
 
-fn validate_rendered_buffer_limits(atlas: &Atlas, max_buffer_bytes: usize) -> Result<()> {
+fn validate_rendered_buffer_limits(
+    atlas: &Atlas,
+    max_buffer_bytes: usize,
+    texture: TextureFormat,
+    is_array: bool,
+    compression: GpuCompression,
+) -> Result<()> {
     let limit = max_buffer_bytes as u128;
-    for page in atlas.pages() {
-        for ch in atlas.channels() {
+    for ch in atlas.channels() {
+        let mut array_mip0_bytes: u128 = 0;
+        for page in atlas.pages() {
             let bytes = (page.size.width() as u128)
                 * (page.size.height() as u128)
                 * (ch.format.bytes_per_pixel() as u128);
@@ -870,6 +929,20 @@ fn validate_rendered_buffer_limits(atlas: &Atlas, max_buffer_bytes: usize) -> Re
                 }
                 .into());
             }
+            array_mip0_bytes = array_mip0_bytes.saturating_add(bytes);
+        }
+        // Align uncompressed KTX2 Texture2DArray mip-0 total payload with `unpack_atlas` budget
+        // so builds never emit a valid uncompressed array exceeding the unpacker's ceiling.
+        if is_array
+            && texture == TextureFormat::Ktx2
+            && compression == GpuCompression::None
+            && array_mip0_bytes > limit
+        {
+            return Err(tex_packer_core::TexPackerError::AllocationLimitExceeded {
+                requested: array_mip0_bytes,
+                limit: max_buffer_bytes,
+            }
+            .into());
         }
     }
     Ok(())
@@ -973,32 +1046,109 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<()> {
     }
 }
 
-/// Checks whether any pixel in `assets` for `channel_index` (or its `default_fill`) has
-/// non-opaque alpha (`!= 1.0`), ensuring multi-page non-array HDR channels choose one
-/// consistent GPU format (`Bc6hUfloat` vs `Rgba16Float`) across all pages.
-fn channel_assets_have_non_opaque_alpha(
+/// Returns `true` ONLY when every pixel in `assets` for `channel_index` (and `default_fill`)
+/// is both fully opaque (`a == 1.0`) AND has non-negative finite RGB values, ensuring unsigned
+/// `BC6H_UF16` under `Auto` never drops HDR alpha or clips negative linear data.
+fn channel_assets_support_bc6h(
     assets: &DecodedAssetSet,
     channel_index: usize,
     default_fill: [u8; 4],
 ) -> bool {
     if default_fill[3] < 255 {
-        return true;
+        return false;
     }
     for sprite in &assets.sprites {
         if let Some(Some(buf)) = sprite.channels.get(channel_index) {
-            if !buf.format().has_alpha() {
-                continue;
-            }
+            let has_alpha = buf.format().has_alpha();
             let view = buf.as_view();
             for y in 0..buf.height() {
                 for x in 0..buf.width() {
-                    let a = view.pixel_alpha_f32(x, y);
-                    if !a.is_finite() || a != 1.0 {
-                        return true;
+                    let px = view.pixel_rgba_f32(x, y);
+                    if has_alpha && (!px[3].is_finite() || px[3] != 1.0) {
+                        return false;
+                    }
+                    if !px[0].is_finite()
+                        || !px[1].is_finite()
+                        || !px[2].is_finite()
+                        || px[0] < 0.0
+                        || px[1] < 0.0
+                        || px[2] < 0.0
+                    {
+                        return false;
                     }
                 }
             }
         }
     }
-    false
+    true
+}
+
+fn plan_output_files(
+    atlas: &Atlas,
+    manifest: &ProjectManifest,
+    output_dir: &Path,
+    is_array: bool,
+    ext: &str,
+    mip_suffixes: &[String],
+    extra_manifest_path: Option<&Path>,
+) -> (Vec<String>, Vec<PathBuf>) {
+    let base_page_files: Vec<String> = if is_array {
+        let arr = array_filename(&manifest.atlas.name, 0, &atlas.channels()[0].name, ext);
+        vec![arr; atlas.pages().len()]
+    } else {
+        (0..atlas.pages().len())
+            .map(|p| {
+                page_filename(
+                    &manifest.atlas.name,
+                    0,
+                    &atlas.channels()[0].name,
+                    p,
+                    "",
+                    ext,
+                )
+            })
+            .collect()
+    };
+
+    let mut planned_rel_files: Vec<String> = Vec::new();
+    if is_array {
+        for (ch_idx, ch) in atlas.channels().iter().enumerate() {
+            planned_rel_files.push(array_filename(&manifest.atlas.name, ch_idx, &ch.name, ext));
+        }
+    } else {
+        for page in atlas.pages() {
+            for (ch_idx, ch) in atlas.channels().iter().enumerate() {
+                for suf in mip_suffixes {
+                    planned_rel_files.push(page_filename(
+                        &manifest.atlas.name,
+                        ch_idx,
+                        &ch.name,
+                        page.index as usize,
+                        suf,
+                        ext,
+                    ));
+                }
+            }
+        }
+    }
+    for &meta_fmt in &manifest.output.metadata {
+        if meta_fmt == MetadataFormat::TpHash && atlas.pages().len() > 1 {
+            for page in atlas.pages() {
+                planned_rel_files.push(format!(
+                    "{}_{}.tp-hash.json",
+                    manifest.atlas.name, page.index
+                ));
+            }
+        } else {
+            planned_rel_files.push(metadata_filename(&manifest.atlas.name, meta_fmt));
+        }
+    }
+    let mut planned_files: Vec<PathBuf> = planned_rel_files
+        .iter()
+        .map(|rel| output_dir.join(rel))
+        .collect();
+    if let Some(mpath) = extra_manifest_path {
+        planned_files.push(mpath.to_path_buf());
+    }
+    (base_page_files, planned_files)
 }

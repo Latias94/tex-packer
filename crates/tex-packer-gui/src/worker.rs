@@ -233,7 +233,7 @@ fn worker_loop(req_rx: Receiver<WorkerRequest>, res_tx: Sender<JobOutcome>) {
                 dry_run,
                 cancel: Some(&cancel),
                 preloaded_assets,
-                retain_rendered_pages: true,
+                retain_rendered_pages: dry_run,
             });
             match build {
                 Ok(report) => {

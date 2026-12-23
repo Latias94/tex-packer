@@ -24,11 +24,11 @@ use tex_packer_core::{
 };
 
 use crate::cache::{check_target_type, publish_files_transactionally};
-use crate::discover::normalize_path_key;
 use crate::encode::encode_png;
 use crate::error::{PipelineError, Result};
 use crate::ktx2_format::{KTX2_IDENTIFIER, parse_ktx2_dfd_flags, uncompressed_spec_from_vk};
 use crate::manifest::{PngCompression, TextureFormat};
+use crate::paths::PathKey;
 use crate::publish::{array_filename, page_filename};
 
 use tex_packer_core::pixel::DEFAULT_MAX_BUFFER_BYTES as MAX_UNPACK_BUFFER_BYTES;
@@ -224,18 +224,21 @@ pub fn unpack_atlas(metadata_path: &Path, opts: &UnpackOptions) -> Result<Unpack
         && ch_spec.semantic == ChannelSemantic::ColorSrgb
         && !ch_spec.format.is_float();
 
-    // Protected inputs: metadata file + every loaded file + ALL sibling channel bindings & mip files
-    // belonging to this atlas so unpacking one channel can never overwrite another channel's textures!
-    let mut protected_inputs: HashMap<String, PathBuf> = HashMap::new();
+    // Protected inputs: metadata file + every loaded file + ALL declared bindings + ALL sibling
+    // channel/mip filenames under the effective `atlas_name` (even when `--name` overrides the
+    // embedded binding names or when bindings only cover a subset of channels!).
+    let mut protected_inputs: HashMap<PathKey, PathBuf> = HashMap::new();
     let mut protect = |p: PathBuf| {
-        protected_inputs.insert(normalize_path_key(&p), p);
+        protected_inputs.insert(PathKey::new(&p), p);
     };
     protect(metadata_path.to_path_buf());
     for p in loaded_input_files {
         protect(p);
     }
     let mip_levels = atlas.meta().mip_levels.max(1);
+    let mut bound_channels: HashSet<&str> = HashSet::with_capacity(atlas.textures().len());
     for binding in atlas.textures() {
+        bound_channels.insert(binding.channel.as_str());
         for fname in &binding.files {
             protect(pages_dir.join(fname));
             if binding.container != TextureContainer::Ktx2 && mip_levels > 1 {
@@ -248,9 +251,10 @@ pub fn unpack_atlas(metadata_path: &Path, opts: &UnpackOptions) -> Result<Unpack
             }
         }
     }
-    // Also protect default naming conventions for all sibling channels when `atlas.textures()` is absent.
-    if atlas.textures().is_empty() {
-        for (ch_idx, ch) in atlas.channels().iter().enumerate() {
+    let protect_default_names_for_all =
+        opts.atlas_name.is_some() || opts.texture_format.is_some() || opts.texture_array.is_some();
+    for (ch_idx, ch) in atlas.channels().iter().enumerate() {
+        if protect_default_names_for_all || !bound_channels.contains(ch.name.as_str()) {
             protect(pages_dir.join(array_filename(&atlas_name, ch_idx, &ch.name, "ktx2")));
             for page in atlas.pages() {
                 for ext in ["png", "webp", "ktx2"] {
@@ -284,14 +288,14 @@ pub fn unpack_atlas(metadata_path: &Path, opts: &UnpackOptions) -> Result<Unpack
     let out_ext = if is_hdr_out { "exr" } else { "png" };
 
     // Pre-compute and validate ALL output paths before writing a single file!
-    let mut seen_outputs: HashSet<String> = HashSet::new();
+    let mut seen_outputs: HashSet<PathKey> = HashSet::new();
     let mut batch: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(atlas.sprite_infos().len());
 
     for sv in atlas.sprites() {
         let rel_path = safe_sprite_rel_path(sv.key(), out_ext);
         let out_path = opts.output_dir.join(rel_path);
         check_target_type(&out_path)?;
-        let out_key = normalize_path_key(&out_path);
+        let out_key = PathKey::new(&out_path);
         if let Some(in_path) = protected_inputs.get(&out_key) {
             return Err(PipelineError::OutputOverwritesInput {
                 output: out_path,
@@ -661,13 +665,18 @@ fn load_channel_pages(
         candidates.pop().unwrap().1
     };
 
+    let expected_premul =
+        (channel_index == 0 && ch.semantic == ChannelSemantic::ColorSrgb && !ch.format.is_float())
+            .then_some(atlas.meta().premultiplied_alpha);
+
     match chosen {
         DetectedSource::Ktx2Array(arr_path) => {
             let bytes = std::fs::read(&arr_path).map_err(|source| PipelineError::Io {
                 path: arr_path.clone(),
                 source,
             })?;
-            let (layers, decoded_gpu) = decode_uncompressed_ktx2_mip0(&bytes, &arr_path, true)?;
+            let (layers, decoded_gpu) =
+                decode_uncompressed_ktx2_mip0(&bytes, &arr_path, true, expected_premul)?;
             if let Some((_, exp_gpu)) = expected_binding
                 && decoded_gpu != exp_gpu
             {
@@ -708,7 +717,7 @@ fn load_channel_pages(
                 }
                 let buf = if ext == "ktx2" {
                     let (mut layers, decoded_gpu) =
-                        decode_uncompressed_ktx2_mip0(&raw, &path, false)?;
+                        decode_uncompressed_ktx2_mip0(&raw, &path, false, expected_premul)?;
                     if let Some((_, exp_gpu)) = expected_binding
                         && decoded_gpu != exp_gpu
                     {
@@ -765,18 +774,30 @@ fn validate_raster_format_against_binding(
     expected: GpuTextureFormat,
     path: &Path,
 ) -> Result<()> {
-    let expected_high_prec = matches!(
-        expected,
-        GpuTextureFormat::R16Unorm
-            | GpuTextureFormat::Rgba16Unorm
-            | GpuTextureFormat::Rgba16Srgb
-            | GpuTextureFormat::Rgba16Float
-    );
-    if expected.is_block_compressed()
-        || expected == GpuTextureFormat::Rgba16Float
-        || decoded.is_float()
-        || decoded.is_high_precision() != expected_high_prec
-    {
+    let ok = match expected {
+        GpuTextureFormat::R8Unorm | GpuTextureFormat::R8Srgb => {
+            matches!(
+                decoded,
+                PixelFormat::R8 | PixelFormat::Rgb8 | PixelFormat::Rgba8
+            )
+        }
+        GpuTextureFormat::Rg8Unorm | GpuTextureFormat::Rg8Srgb => {
+            matches!(decoded, PixelFormat::Rgb8 | PixelFormat::Rgba8)
+        }
+        GpuTextureFormat::Rgb8Unorm | GpuTextureFormat::Rgb8Srgb => {
+            matches!(decoded, PixelFormat::Rgb8 | PixelFormat::Rgba8)
+        }
+        GpuTextureFormat::Rgba8Unorm
+        | GpuTextureFormat::Rgba8Srgb
+        | GpuTextureFormat::Bgra8Unorm
+        | GpuTextureFormat::Bgra8Srgb => matches!(decoded, PixelFormat::Rgba8 | PixelFormat::Bgra8),
+        GpuTextureFormat::R16Unorm => matches!(decoded, PixelFormat::R16),
+        GpuTextureFormat::Rgba16Unorm | GpuTextureFormat::Rgba16Srgb => {
+            matches!(decoded, PixelFormat::Rgba16)
+        }
+        _ => false,
+    };
+    if !ok {
         return Err(PipelineError::Decode {
             path: path.to_path_buf(),
             reason: format!(
@@ -793,6 +814,7 @@ fn decode_uncompressed_ktx2_mip0(
     raw: &[u8],
     path: &Path,
     expect_array: bool,
+    expected_premultiplied: Option<bool>,
 ) -> Result<(Vec<PixelBuffer>, GpuTextureFormat)> {
     let err = |msg: &str| PipelineError::Decode {
         path: path.to_path_buf(),
@@ -853,6 +875,13 @@ fn decode_uncompressed_ktx2_mip0(
     if vk_format == 91 && dfd_flags.is_none() {
         return Err(err(
             "KTX2 RGBA16_UNORM texture is missing a valid Data Format Descriptor",
+        ));
+    }
+    if let (Some(exp_pm), Some(flags)) = (expected_premultiplied, dfd_flags)
+        && flags.premultiplied_alpha != exp_pm
+    {
+        return Err(err(
+            "KTX2 DFD premultiplied-alpha flag conflicts with atlas metadata",
         ));
     }
     let spec = uncompressed_spec_from_vk(vk_format, dfd_flags).ok_or_else(|| {

@@ -2,7 +2,7 @@
 //! key with [`Atlas::sprite`] to join its source geometry with a physical region
 //! and page. [`PackOutput`] also owns the pixel buffers for each channel.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
 use tex_packer_layout::{
@@ -843,6 +843,41 @@ pub struct Atlas {
     pub(crate) textures: Vec<ChannelTextureBinding>,
 }
 
+/// Borrowed lookup tables built by [`Atlas::build_index`]. Name lookups take
+/// expected constant time and preserve logical input order for duplicate keys.
+pub struct AtlasIndex<'a> {
+    atlas: &'a Atlas,
+    keys: HashMap<&'a str, Vec<usize>>,
+    pages: Vec<Vec<usize>>,
+    animations: HashMap<&'a str, &'a AnimationClip>,
+    textures: HashMap<&'a str, &'a ChannelTextureBinding>,
+}
+
+impl<'a> AtlasIndex<'a> {
+    /// Returns the first logical sprite with this key.
+    pub fn sprite(&self, key: &str) -> Option<SpriteView<'a>> {
+        self.atlas.sprite_at(*self.sprite_indices(key).first()?)
+    }
+    /// Returns every matching logical index in input order, or an empty slice.
+    pub fn sprite_indices(&self, key: &str) -> &[usize] {
+        self.keys.get(key).map_or(&[], Vec::as_slice)
+    }
+    /// Finds an animation by clip name.
+    pub fn animation(&self, name: &str) -> Option<&'a AnimationClip> {
+        self.animations.get(name).copied()
+    }
+    /// Finds the published texture binding by channel name.
+    pub fn texture_binding(&self, channel_name: &str) -> Option<&'a ChannelTextureBinding> {
+        self.textures.get(channel_name).copied()
+    }
+    /// Returns logical indices on a page, including aliases. Unknown pages yield an empty slice.
+    pub fn page_sprite_indices(&self, page_index: u32) -> &[usize] {
+        self.pages
+            .get(page_index as usize)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 impl Atlas {
     /// Step 1 of the streaming pipeline: analyzes sprites (trim, multi-channel dedup, polygons)
     /// while borrowing caller pixel buffers with zero full-image cloning.
@@ -1270,20 +1305,54 @@ impl Atlas {
         })
     }
 
-    /// Iterates every logical sprite in original input order joined with its physical region.
-    pub fn sprites(&self) -> impl ExactSizeIterator<Item = SpriteView<'_>> + '_ {
-        self.sprites.iter().enumerate().map(|(index, sprite)| {
-            let region = &self.regions[sprite.region_index as usize];
-            let page = &self.pages[region.page_index as usize];
-            SpriteView {
-                index,
-                sprite,
-                region,
-                page,
-            }
-        })
+    /// Builds reusable lookup tables in linear time without copying names or payloads.
+    pub fn build_index(&self) -> AtlasIndex<'_> {
+        let mut keys = HashMap::<_, Vec<_>>::with_capacity(self.sprites.len());
+        let mut pages = vec![Vec::new(); self.pages.len()];
+        for (idx, sprite) in self.sprites.iter().enumerate() {
+            keys.entry(sprite.key()).or_default().push(idx);
+            pages[self.regions[sprite.region_index as usize].page_index as usize].push(idx);
+        }
+        AtlasIndex {
+            atlas: self,
+            keys,
+            pages,
+            animations: self
+                .animations
+                .iter()
+                .map(|clip| (clip.name.as_ref(), clip))
+                .collect(),
+            textures: self
+                .textures
+                .iter()
+                .map(|binding| (binding.channel.as_str(), binding))
+                .collect(),
+        }
     }
 
+    /// Joins a logical sprite index to its region and page in constant time.
+    pub fn sprite_at(&self, index: usize) -> Option<SpriteView<'_>> {
+        Some(self.sprite_view(index, self.sprites.get(index)?))
+    }
+
+    fn sprite_view<'a>(&'a self, index: usize, sprite: &'a SpriteInfo) -> SpriteView<'a> {
+        let region = &self.regions[sprite.region_index as usize];
+        let page = &self.pages[region.page_index as usize];
+        SpriteView {
+            index,
+            sprite,
+            region,
+            page,
+        }
+    }
+
+    /// Iterates every logical sprite in original input order joined with its physical region.
+    pub fn sprites(&self) -> impl ExactSizeIterator<Item = SpriteView<'_>> + '_ {
+        self.sprites
+            .iter()
+            .enumerate()
+            .map(|(index, sprite)| self.sprite_view(index, sprite))
+    }
     /// Looks up the first sprite matching `key`.
     pub fn sprite(&self, key: &str) -> Option<SpriteView<'_>> {
         self.sprites().find(|v| v.key() == key)

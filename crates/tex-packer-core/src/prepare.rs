@@ -5,7 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use tex_packer_layout::{
-    Extent, LayoutItem, LayoutOptions, Orientation, Rect, RotationPolicy, Spacing,
+    Extent, LayoutItem, LayoutOptions, MaxRectsFreeSpace, Orientation, Rect, RotationPolicy,
+    Spacing,
 };
 use xxhash_rust::xxh3::Xxh3;
 
@@ -23,7 +24,8 @@ use crate::polygon::{SpritePolygon, extract_tight_polygon};
 use crate::sampling::{
     AlphaMaskRef, AlphaMode, BleedScratch, GutterMode, SamplingOptions,
     alpha_bleed_rgba_with_scratch, dilate_masked_channel_ref, downsample_alpha_mask_f32,
-    downsample_sprite_mip_masked_ref, premultiply_color, premultiply_rgba,
+    downsample_sprite_mip_masked_ref, mip_extent_size, mip_rect_bounds, premultiply_color,
+    premultiply_rgba, premultiply_rgba_f32,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -264,8 +266,9 @@ impl<'a> PreparedAtlas<'a> {
         if options.deduplicate {
             let mut buckets: HashMap<ContentFingerprint, Vec<usize>> =
                 HashMap::with_capacity(prepared.len());
+            let raw_mask = options.channels.len() > 1 && options.sampling.mask_secondary_channels;
             for sprite_idx in 0..prepared.len() {
-                let fp = sprite_fingerprint(&prepared[sprite_idx], &options.channels);
+                let fp = sprite_fingerprint(&prepared[sprite_idx], &options.channels, raw_mask);
                 let matched = buckets.get(&fp).and_then(|cand_groups| {
                     cand_groups.iter().copied().find(|&g_idx| {
                         let canon = groups[g_idx].canonical_sprite;
@@ -273,6 +276,7 @@ impl<'a> PreparedAtlas<'a> {
                             &prepared[canon],
                             &prepared[sprite_idx],
                             &options.channels,
+                            raw_mask,
                         )
                     })
                 });
@@ -633,22 +637,29 @@ impl<'a> PreparedAtlas<'a> {
         });
 
         let min_margin = origin_offset.saturating_add(sp.border);
-        let mut page_free_rects: Vec<Vec<Rect>> = previous
+        // Work in the aligned usable rectangle, translating back only on insertion.
+        let seed_page = |size: Extent, placed: &[(usize, Region)]| {
+            let usable = Extent::new(
+                (size.width().saturating_sub(min_margin) / align) * align,
+                (size.height().saturating_sub(min_margin) / align) * align,
+            )
+            .ok()?;
+            let occupied = placed
+                .iter()
+                .map(|(_, reg)| {
+                    let mut rect = reg.allocation;
+                    rect.x = rect.x.checked_sub(origin_offset)?;
+                    rect.y = rect.y.checked_sub(origin_offset)?;
+                    Some(rect)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((MaxRectsFreeSpace::new(usable, &occupied)?, origin_offset))
+        };
+        let mut page_free_rects: Vec<_> = previous
             .pages
             .iter()
-            .enumerate()
-            .map(|(p_idx, prev_page)| {
-                let usable_w = (prev_page.size.width().saturating_sub(min_margin) / align) * align;
-                let usable_h = (prev_page.size.height().saturating_sub(min_margin) / align) * align;
-                if usable_w == 0 || usable_h == 0 {
-                    return Vec::new();
-                }
-                let mut fr = vec![Rect::new(origin_offset, origin_offset, usable_w, usable_h)];
-                for &(_, reg) in &page_placed[p_idx] {
-                    subtract_rect_from_free_list(&mut fr, reg.allocation);
-                }
-                fr
-            })
+            .zip(&page_placed)
+            .map(|(page, placed)| seed_page(page.size, placed))
             .collect();
 
         let mut remaining: Vec<usize> = Vec::new();
@@ -713,20 +724,8 @@ impl<'a> PreparedAtlas<'a> {
                     });
                     if !extracted.is_empty() {
                         // Rebuild free rects for `p_idx` after unpinning this group.
-                        let prev_page = &previous.pages[p_idx];
-                        let usable_w =
-                            (prev_page.size.width().saturating_sub(min_margin) / align) * align;
-                        let usable_h =
-                            (prev_page.size.height().saturating_sub(min_margin) / align) * align;
-                        let mut fr = if usable_w > 0 && usable_h > 0 {
-                            vec![Rect::new(origin_offset, origin_offset, usable_w, usable_h)]
-                        } else {
-                            Vec::new()
-                        };
-                        for &(_, reg) in &page_placed[p_idx] {
-                            subtract_rect_from_free_list(&mut fr, reg.allocation);
-                        }
-                        page_free_rects[p_idx] = fr;
+                        page_free_rects[p_idx] =
+                            seed_page(previous.pages[p_idx].size, &page_placed[p_idx]);
                         remaining.extend(extracted);
                     }
                 }
@@ -737,7 +736,7 @@ impl<'a> PreparedAtlas<'a> {
         // Gap-fill ungrouped sprites onto existing pages.
         let mut free_rem = unpinned_free;
         for (p_idx, free_rects) in page_free_rects.iter_mut().enumerate() {
-            if free_rem.is_empty() || free_rects.is_empty() {
+            if free_rem.is_empty() || free_rects.is_none() {
                 continue;
             }
             let mut next_remaining = Vec::new();
@@ -1051,28 +1050,38 @@ impl<'a> PreparedAtlas<'a> {
             && is_color_srgb
             && has_alpha_4ch;
 
-        let effective_bg = if do_premul {
-            premultiply_color(ch_spec.default_fill, ch_spec.semantic.color_space())
-        } else {
-            ch_spec.default_fill
-        };
-
-        // Allocate base mip 0 canvas filled with channel's default background.
         let is_tangent_normal = normal_rotation.is_some();
-        let mut base = PixelBuffer::new_channel_filled(
-            page.size,
-            ch_spec.format,
-            ch_spec.semantic.color_space(),
-            effective_bg,
-            is_tangent_normal,
-            self.options.max_buffer_bytes,
-        )?;
+        let space = ch_spec.semantic.color_space();
+        let new_canvas = |size| {
+            let fill = ch_spec.default_fill;
+            let format = ch_spec.format;
+            let limit = self.options.max_buffer_bytes;
+            if do_premul && format.is_high_precision() {
+                let light = if format.is_float() {
+                    crate::ColorSpace::Linear
+                } else {
+                    space
+                };
+                // Match the straight sample read from the cropped buffer. In particular,
+                // a half-float alpha can differ from the original normalized byte.
+                let rgba = premultiply_rgba_f32(canonical_default_fill_f32(ch_spec), light);
+                PixelBuffer::new_filled_f32(size, format, space, rgba, limit)
+            } else {
+                let rgba = if do_premul {
+                    premultiply_color(fill, space)
+                } else {
+                    fill
+                };
+                PixelBuffer::new_channel_filled(size, format, space, rgba, is_tangent_normal, limit)
+            }
+        };
+        let mut base = new_canvas(page.size)?;
 
         // Reusable 1x1 placeholder for `EmptySpritePolicy::TransparentPixel`:
         // primary channel gets genuine transparent `[0,0,0,0]`, secondary PBR channels keep
-        // their semantic neutral `effective_bg` (e.g. flat normal `[128,128,255,255]`, ORM default).
+        // their semantic neutral `ch_spec.default_fill` (e.g. flat normal `[128,128,255,255]`, ORM default).
         let empty_placeholder_fill = if is_secondary {
-            effective_bg
+            ch_spec.default_fill
         } else {
             [0, 0, 0, 0]
         };
@@ -1173,14 +1182,7 @@ impl<'a> PreparedAtlas<'a> {
                 }
             } else {
                 // Missing optional channel (e.g. sprite has no normal/ORM map): fill content with channel default!
-                let filled = PixelBuffer::new_channel_filled(
-                    Extent::new(crop.w, crop.h)?,
-                    ch_spec.format,
-                    ch_spec.semantic.color_space(),
-                    effective_bg,
-                    is_tangent_normal,
-                    self.options.max_buffer_bytes,
-                )?;
+                let filled = new_canvas(Extent::new(crop.w, crop.h)?)?;
                 Some(filled)
             };
 
@@ -1270,20 +1272,10 @@ impl<'a> PreparedAtlas<'a> {
             let clamp_to_grid = gutter_mode == GutterMode::ClampEdge;
 
             for level in 1..mip_levels {
-                cur_w = (cur_w / 2).max(1);
-                cur_h = (cur_h / 2).max(1);
-                let mip_extent = Extent::new(cur_w, cur_h)?;
-                let mut mip_canvas = PixelBuffer::new_channel_filled(
-                    mip_extent,
-                    ch_spec.format,
-                    ch_spec.semantic.color_space(),
-                    effective_bg,
-                    is_tangent_normal,
-                    self.options.max_buffer_bytes,
-                )?;
+                (cur_w, cur_h) = mip_extent_size(cur_w, cur_h, 1, false);
+                let mut mip_canvas = new_canvas(Extent::new(cur_w, cur_h)?)?;
 
-                let shift = level;
-                let mip_extrude = extrude >> shift;
+                let mip_extrude = extrude >> level;
                 let mut next_sprites = Vec::with_capacity(current_sprites.len());
 
                 for (region, prev_buf, prev_mask) in current_sprites {
@@ -1326,11 +1318,11 @@ impl<'a> PreparedAtlas<'a> {
                             );
                         }
                     }
-                    let dst_x = (region.content.x >> shift).min(cur_w.saturating_sub(1));
-                    let dst_y = (region.content.y >> shift).min(cur_h.saturating_sub(1));
-                    // `down` is already in physical atlas orientation!
-                    let rw = down.width();
-                    let rh = down.height();
+                    let bounds = mip_rect_bounds(region.content, level, clamp_to_grid);
+                    let dst_x = bounds.x.min(cur_w - 1);
+                    let dst_y = bounds.y.min(cur_h - 1);
+                    let (rw, rh) = (bounds.w, bounds.h);
+                    debug_assert_eq!((down.width(), down.height()), (rw, rh));
                     if dst_x + rw <= cur_w && dst_y + rh <= cur_h {
                         let safe_ext = mip_extrude
                             .min(dst_x)
@@ -1512,7 +1504,11 @@ fn canonical_default_fill_f32(ch_spec: &ChannelSpec) -> [f32; 4] {
     ch_spec.format.quantize_rgba_f32(raw)
 }
 
-fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> ContentFingerprint {
+fn sprite_fingerprint(
+    sprite: &PreparedSprite<'_>,
+    channels: &[ChannelSpec],
+    raw_mask: bool,
+) -> ContentFingerprint {
     let crop = sprite.source.crop;
     let mut hasher = Xxh3::new();
     hasher.update(&crop.w.to_le_bytes());
@@ -1528,11 +1524,10 @@ fn sprite_fingerprint(sprite: &PreparedSprite<'_>, channels: &[ChannelSpec]) -> 
     // equivalent inputs deduplicate cleanly while preserving exact 16-bit / HDR precision.
     if !sprite.force_transparent_pixel {
         let mut chunk_buf = [0u8; 4096];
-        // When primary input carries alpha that the target primary format discards (e.g. RGBA -> RGB8),
-        // secondary PBR masking/mips still consume the original primary alpha silhouette, so hash it too!
+        // Secondary maps consume source coverage before target alpha quantization.
         if let Some(pview) = sprite.channel_views[0]
             && pview.format().has_alpha()
-            && !channels[0].format.has_alpha()
+            && raw_mask
         {
             let mut pos = 0usize;
             for dy in 0..crop.h {
@@ -1700,52 +1695,21 @@ fn place_group_in_free_rects(
     alloc_extra: u32,
     align: u32,
     content_offset: u32,
-    free_rects: &mut Vec<Rect>,
+    free_rects: &mut Option<(MaxRectsFreeSpace, u32)>,
 ) -> Option<Region> {
     let can_rot = g.allow_rotation && rotation == RotationPolicy::Allowed;
-    let mut best: Option<(u32, u32, Rect, Orientation)> = None;
-    for &ori in if can_rot {
-        &[Orientation::Upright, Orientation::Rotated90Cw][..]
-    } else {
-        &[Orientation::Upright][..]
-    } {
-        let oriented = ori.apply(g.content_size);
-        let Some(aw) = oriented
-            .width()
-            .checked_add(alloc_extra)
-            .and_then(|v| v.checked_next_multiple_of(align))
-        else {
-            continue;
-        };
-        let Some(ah) = oriented
-            .height()
-            .checked_add(alloc_extra)
-            .and_then(|v| v.checked_next_multiple_of(align))
-        else {
-            continue;
-        };
-        for &fr in free_rects.iter() {
-            if aw <= fr.w && ah <= fr.h {
-                let rem_x = fr.w - aw;
-                let rem_y = fr.h - ah;
-                let short = rem_x.min(rem_y);
-                let long = rem_x.max(rem_y);
-                let cand = Rect::new(fr.x, fr.y, aw, ah);
-                let is_better = match best {
-                    None => true,
-                    Some((bs, bl, br, _)) => (short, long, cand.y, cand.x) < (bs, bl, br.y, br.x),
-                };
-                if is_better {
-                    best = Some((short, long, cand, ori));
-                }
-            }
-        }
-    }
-
-    let (_, _, alloc, ori) = best?;
+    let (packer, origin) = free_rects.as_mut()?;
+    let aligned = |v: u32| v.checked_add(alloc_extra)?.checked_next_multiple_of(align);
+    let size = Extent::new(
+        aligned(g.content_size.width())?,
+        aligned(g.content_size.height())?,
+    )
+    .ok()?;
+    let (mut alloc, ori) = packer.insert(size, can_rot)?;
+    alloc.x += *origin;
+    alloc.y += *origin;
     let oriented = ori.apply(g.content_size);
     let content = Rect::from_extent(alloc.x + content_offset, alloc.y + content_offset, oriented);
-    subtract_rect_from_free_list(free_rects, alloc);
     Some(Region {
         page_index,
         content,
@@ -1781,6 +1745,7 @@ fn sprites_equal_all_channels(
     a: &PreparedSprite<'_>,
     b: &PreparedSprite<'_>,
     channels: &[ChannelSpec],
+    raw_mask: bool,
 ) -> bool {
     let ca = a.source.crop;
     let cb = b.source.crop;
@@ -1797,11 +1762,10 @@ fn sprites_equal_all_channels(
     if a.force_transparent_pixel {
         return true;
     }
-    // Preserve native primary alpha equality whenever primary input carries alpha used for
-    // secondary PBR masking even if `channels[0].format` drops alpha (e.g. Rgb8).
+    // Compare exactly the same native alpha samples as the fingerprint.
     if let (Some(pa), Some(pb)) = (a.channel_views[0], b.channel_views[0])
         && pa.format().has_alpha()
-        && !channels[0].format.has_alpha()
+        && raw_mask
     {
         for dy in 0..ca.h {
             for dx in 0..ca.w {
@@ -1919,55 +1883,4 @@ fn view_matches_fill(view: PixelView<'_>, crop: Rect, ch_spec: &ChannelSpec) -> 
         }
     }
     true
-}
-
-fn subtract_rect_from_free_list(free_rects: &mut Vec<Rect>, used: Rect) {
-    let mut i = 0;
-    while i < free_rects.len() {
-        let fr = free_rects[i];
-        if !fr.intersects(&used) {
-            i += 1;
-            continue;
-        }
-        free_rects.swap_remove(i);
-        if used.x > fr.x {
-            free_rects.push(Rect::new(fr.x, fr.y, used.x - fr.x, fr.h));
-        }
-        if used.end_x() < fr.end_x() {
-            let ux2 = used.end_x() as u32;
-            free_rects.push(Rect::new(
-                ux2,
-                fr.y,
-                (fr.end_x() - used.end_x()) as u32,
-                fr.h,
-            ));
-        }
-        if used.y > fr.y {
-            free_rects.push(Rect::new(fr.x, fr.y, fr.w, used.y - fr.y));
-        }
-        if used.end_y() < fr.end_y() {
-            let uy2 = used.end_y() as u32;
-            free_rects.push(Rect::new(
-                fr.x,
-                uy2,
-                fr.w,
-                (fr.end_y() - used.end_y()) as u32,
-            ));
-        }
-    }
-    // Prune free rectangles strictly contained inside another free rectangle.
-    let mut a = 0;
-    while a < free_rects.len() {
-        let mut removed = false;
-        for b in 0..free_rects.len() {
-            if a != b && free_rects[b].contains(&free_rects[a]) {
-                free_rects.swap_remove(a);
-                removed = true;
-                break;
-            }
-        }
-        if !removed {
-            a += 1;
-        }
-    }
 }

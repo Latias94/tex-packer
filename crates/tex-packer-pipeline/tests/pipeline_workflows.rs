@@ -2334,3 +2334,311 @@ fn source_partition_conservation_and_path_is_within_ssot() {
         "PBR pairs inside excluded output dir must not pollute source channel detection"
     );
 }
+
+#[test]
+fn audit_wave4_p0_nonexistent_parent_dir_p1_luma_hdr_unpack_and_p2_codegen_diff() {
+    use tex_packer_core::{
+        Atlas, DuplicateKeys, GpuTextureFormat, Options, PixelView, SpriteInput,
+    };
+    use tex_packer_pipeline::{
+        GpuCompression, UnpackOptions, generate_rust_bindings, normalize_path_key, unpack_atlas,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. P0-1: Output path containing nonexistent intermediate dir + `..` (`new/../sprites`)
+    //    MUST resolve to the same canonical PathKey as `sprites` and fail BOTH dry-run AND build!
+    {
+        let sprites = dir.path().join("sprites");
+        std::fs::create_dir_all(&sprites).unwrap();
+        write_solid_png(&sprites.join("clash_0.png"), 4, 4, [255, 0, 0, 255]);
+
+        let tricky_out = dir
+            .path()
+            .join("nonexistent_mid")
+            .join("..")
+            .join("sprites");
+        assert_eq!(
+            normalize_path_key(&tricky_out),
+            normalize_path_key(&sprites),
+            "nonexistent intermediate dir followed by `..` must normalize to exact target path"
+        );
+
+        let mut manifest = ProjectManifest::ad_hoc(sprites.clone(), tricky_out);
+        manifest.atlas.name = "clash".into();
+        let err_dry = execute_build(BuildRequest {
+            manifest: &manifest,
+            base_dir: dir.path(),
+            dry_run: true,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_dry, PipelineError::OutputOverwritesInput { .. }),
+            "dry-run must catch `new/../sprites` input overwrite, got {err_dry:?}"
+        );
+        assert!(
+            !dir.path().join("nonexistent_mid").exists(),
+            "dry-run must not create nonexistent intermediate dirs"
+        );
+
+        let err_build = execute_build(BuildRequest {
+            manifest: &manifest,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err_build, PipelineError::OutputOverwritesInput { .. }),
+            "real build must refuse `new/../sprites` input overwrite, got {err_build:?}"
+        );
+
+        // `rebase_paths` with nonexistent output dir must keep clean relative path (not absolute/`\\?\`).
+        let sub_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let m_rel = ProjectManifest::ad_hoc(sprites.clone(), dir.path().join("future_dist"));
+        let rebased = m_rel.rebase_paths(dir.path(), &sub_dir);
+        assert!(
+            rebased.output.dir.is_relative(),
+            "rebased nonexistent output dir must stay relative, got {:?}",
+            rebased.output.dir
+        );
+        let saved_toml = sub_dir.join("atlas.toml");
+        rebased
+            .save_atomic(&saved_toml, &[sprites.join("clash_0.png")])
+            .unwrap();
+        assert!(saved_toml.is_file());
+        // save_atomic must refuse overwriting a protected source image!
+        assert!(matches!(
+            rebased.save_atomic(&sprites.join("clash_0.png"), &[sprites.join("clash_0.png")]),
+            Err(PipelineError::OutputOverwritesInput { .. })
+        ));
+    }
+
+    // 2. P1-7: Pure green RGB8 PNG vs opaque RGBA8 PNG targeting `R8` & `R16` MUST yield identical luma!
+    {
+        let src = dir.path().join("luma_src");
+        std::fs::create_dir_all(&src).unwrap();
+        let rgb_img = image::ImageBuffer::from_pixel(4, 4, image::Rgb([0u8, 255, 0]));
+        rgb_img.save(src.join("green_rgb.png")).unwrap();
+        let rgba_img = image::ImageBuffer::from_pixel(4, 4, image::Rgba([0u8, 255, 0, 255]));
+        rgba_img.save(src.join("green_rgba.png")).unwrap();
+
+        for fmt in [PixelFormatKind::R8, PixelFormatKind::R16] {
+            let mut m =
+                ProjectManifest::ad_hoc(src.clone(), dir.path().join(format!("luma_{fmt:?}")));
+            m.atlas.trim = false;
+            m.atlas.deduplicate = false;
+            m.channels = vec![ChannelConfig {
+                name: "height".into(),
+                semantic: ChannelSemanticKind::LinearData,
+                format: fmt,
+                suffix: None,
+                default_fill: None,
+            }];
+            let rep = execute_build(BuildRequest {
+                manifest: &m,
+                base_dir: dir.path(),
+                dry_run: true,
+                cancel: None,
+                preloaded_assets: None,
+                retain_rendered_pages: true,
+            })
+            .unwrap();
+            let s_rgb = rep.atlas.sprite("green_rgb").unwrap();
+            let s_rgba = rep.atlas.sprite("green_rgba").unwrap();
+            let page = &rep.rendered_pages[0].mips[0];
+            let v_rgb = page
+                .as_view()
+                .pixel_rgba_f32(s_rgb.content().x, s_rgb.content().y);
+            let v_rgba = page
+                .as_view()
+                .pixel_rgba_f32(s_rgba.content().x, s_rgba.content().y);
+            assert!(
+                (v_rgb[0] - v_rgba[0]).abs() < 1e-4 && v_rgb[0] > 0.5,
+                "{fmt:?} RGB vs opaque RGBA pure green must match luma (~0.587), got rgb={v_rgb:?} rgba={v_rgba:?}"
+            );
+        }
+    }
+
+    // 3. P1-8: Signed negative HDR EXR under `compression = "auto"` MUST keep lossless Rgba16Float
+    //    (not clip negative RGB to 0 via unsigned BC6H_UF16), and explicit `bc6h` MUST reject it!
+    {
+        let src = dir.path().join("hdr_neg_src");
+        std::fs::create_dir_all(&src).unwrap();
+        let exr_img = image::ImageBuffer::from_pixel(4, 4, image::Rgba([-0.5f32, 1.5, 0.25, 1.0]));
+        exr_img.save(src.join("signed.exr")).unwrap();
+
+        let mut m = ProjectManifest::ad_hoc(src.clone(), dir.path().join("hdr_neg_out"));
+        m.atlas.trim = false;
+        m.channels = vec![ChannelConfig {
+            name: "emissive".into(),
+            semantic: ChannelSemanticKind::LinearData,
+            format: PixelFormatKind::Rgba16f,
+            suffix: None,
+            default_fill: Some([0, 0, 0, 255]),
+        }];
+        m.output.texture = TextureFormat::Ktx2;
+        m.output.compression = GpuCompression::Auto;
+        let rep = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+        assert_eq!(
+            rep.atlas.texture_binding("emissive").unwrap().gpu_format,
+            GpuTextureFormat::Rgba16Float,
+            "Auto must keep Rgba16Float when HDR pixels contain negative RGB"
+        );
+
+        m.output.compression = GpuCompression::Bc6h;
+        m.output.dir = dir.path().join("hdr_neg_bc6h_out");
+        let err = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Encode { .. }),
+            "explicit BC6H must reject negative HDR RGB, got {err:?}"
+        );
+    }
+
+    // 4. P1-2: Orphan staging files & crashed `.tex-packer-tx.json` journal are recovered cleanly.
+    {
+        let src = dir.path().join("recover_src");
+        let out = dir.path().join("recover_out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        write_solid_png(&src.join("ok.png"), 4, 4, [10, 20, 30, 255]);
+        let orphan_tmp = out.join(".tex-packer-tmp-99999-0-stale.png");
+        std::fs::write(&orphan_tmp, b"junk").unwrap();
+
+        let m = ProjectManifest::ad_hoc(src, out.clone());
+        execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+        assert!(
+            !orphan_tmp.exists(),
+            "StagingSweeper under BuildLock must sweep orphaned .tex-packer-tmp-* files"
+        );
+    }
+
+    // 5. P2-4 & P2-5: Duplicate-key codegen compiles cleanly under `rustc -D warnings`,
+    //    and `AtlasDiff` detects `sprite_order_changed` when logical key order changes!
+    {
+        let px_a = [255u8, 0, 0, 255].repeat(4);
+        let px_b = [0u8, 255, 0, 255].repeat(4);
+        let opts = Options {
+            duplicate_keys: DuplicateKeys::Preserve,
+            deduplicate: false,
+            ..Default::default()
+        };
+        let dup_out = Atlas::pack(
+            &[
+                SpriteInput::single("dup", PixelView::from_rgba8(2, 2, &px_a).unwrap()),
+                SpriteInput::single("dup", PixelView::from_rgba8(2, 2, &px_b).unwrap()),
+            ],
+            &opts,
+        )
+        .unwrap();
+        let code = generate_rust_bindings(&dup_out.atlas, "dup_test");
+        let rs_path = dir.path().join("dup_ids.rs");
+        let rlib_path = dir.path().join("libdup_ids.rlib");
+        std::fs::write(&rs_path, &code).unwrap();
+        let status = std::process::Command::new("rustc")
+            .args([
+                "--crate-type=lib",
+                "--edition=2024",
+                "-D",
+                "warnings",
+                rs_path.to_str().unwrap(),
+                "-o",
+                rlib_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("rustc must be available");
+        assert!(
+            status.success(),
+            "generated duplicate-key bindings must compile with zero warnings:\n{code}"
+        );
+
+        let order_opts = Options {
+            deduplicate: false,
+            ..Default::default()
+        };
+        let a1 = Atlas::pack(
+            &[
+                SpriteInput::single("alpha", PixelView::from_rgba8(2, 2, &px_a).unwrap()),
+                SpriteInput::single("beta", PixelView::from_rgba8(2, 2, &px_b).unwrap()),
+            ],
+            &order_opts,
+        )
+        .unwrap();
+        let a2 = Atlas::pack(
+            &[
+                SpriteInput::single("beta", PixelView::from_rgba8(2, 2, &px_b).unwrap()),
+                SpriteInput::single("alpha", PixelView::from_rgba8(2, 2, &px_a).unwrap()),
+            ],
+            &order_opts,
+        )
+        .unwrap();
+        let diff = AtlasDiff::compute(&a1.atlas, &a2.atlas);
+        assert!(diff.sprite_order_changed);
+        assert!(!diff.is_empty());
+    }
+
+    // 6. P2-6: Unpack rejects RGB8 PNG substituted for an RGBA8 texture binding!
+    {
+        let src = dir.path().join("unpack_fmt_src");
+        let out = dir.path().join("unpack_fmt_out");
+        std::fs::create_dir_all(&src).unwrap();
+        write_solid_png(&src.join("s.png"), 4, 4, [10, 20, 30, 128]);
+        let mut m = ProjectManifest::ad_hoc(src, out.clone());
+        m.atlas.name = "fmtchk".into();
+        let rep = execute_build(BuildRequest {
+            manifest: &m,
+            base_dir: dir.path(),
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })
+        .unwrap();
+        let p0 = rep.atlas.pages()[0].size;
+        let rgb_fake =
+            image::ImageBuffer::from_pixel(p0.width(), p0.height(), image::Rgb([1u8, 2, 3]));
+        rgb_fake.save(out.join("fmtchk_0.png")).unwrap();
+        let err = unpack_atlas(
+            &out.join("fmtchk.json"),
+            &UnpackOptions {
+                output_dir: dir.path().join("unpack_fmt_extracted"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, PipelineError::Decode { .. }),
+            "RGB8 PNG substituted for RGBA8 binding must be rejected, got {err:?}"
+        );
+    }
+}

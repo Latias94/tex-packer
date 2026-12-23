@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use tex_packer_layout::{Extent, Spacing};
+use tex_packer_layout::{Extent, Rect, Spacing};
 
 use crate::channel::ChannelSemantic;
 use crate::compositing::{
@@ -22,6 +22,7 @@ const MAX_BLEED_RINGS: usize = 16;
 pub(crate) enum AlphaMaskRef<'a> {
     U8(&'a [u8]),
     F32(&'a [f32]),
+    View(PixelView<'a>),
 }
 
 impl<'a> AlphaMaskRef<'a> {
@@ -30,12 +31,17 @@ impl<'a> AlphaMaskRef<'a> {
         match self {
             Self::U8(s) => s.len(),
             Self::F32(s) => s.len(),
+            Self::View(view) => view.width() as usize * view.height() as usize,
         }
     }
 
     #[inline]
     fn weight(self, idx: usize) -> f32 {
         match self {
+            Self::View(view) => {
+                let w = view.width() as usize;
+                view.pixel_alpha_f32((idx % w) as u32, (idx / w) as u32)
+            }
             Self::U8(s) => s[idx] as f32 / 255.0,
             Self::F32(s) => {
                 let v = s[idx];
@@ -51,6 +57,10 @@ impl<'a> AlphaMaskRef<'a> {
     #[inline]
     fn exceeds(self, idx: usize, threshold: u8) -> bool {
         match self {
+            Self::View(view) => {
+                let w = view.width() as usize;
+                view.alpha_exceeds_threshold((idx % w) as u32, (idx / w) as u32, threshold)
+            }
             Self::U8(s) => s[idx] > threshold,
             Self::F32(s) => {
                 let v = s[idx];
@@ -296,8 +306,6 @@ pub struct BleedScratch {
     in_queue: Vec<bool>,
     frontier: Vec<u32>,
     next_frontier: Vec<u32>,
-    ring_rgba: Vec<(u32, [u8; 4])>,
-    ring_f32: Vec<(u32, [f32; 4])>,
 }
 
 impl BleedScratch {
@@ -313,8 +321,6 @@ impl BleedScratch {
         self.in_queue.resize(total, false);
         self.frontier.clear();
         self.next_frontier.clear();
-        self.ring_rgba.clear();
-        self.ring_f32.clear();
     }
 }
 
@@ -333,101 +339,15 @@ pub fn alpha_bleed_rgba_with_scratch(
     threshold: u8,
     scratch: &mut BleedScratch,
 ) {
-    let fmt = buf.format();
-    if matches!(fmt, PixelFormat::Rgba16 | PixelFormat::Rgba16F) {
-        alpha_bleed_high_precision(buf, threshold, scratch);
+    if !buf.format().has_alpha() {
         return;
     }
-    if !matches!(fmt, PixelFormat::Rgba8 | PixelFormat::Bgra8) {
-        return;
-    }
-    let w = buf.width() as usize;
-    let h = buf.height() as usize;
-    let total = w * h;
-    if total <= 1 || total > u32::MAX as usize {
-        return;
-    }
-
-    let is_srgb = !fmt.is_float() && buf.color_space() == ColorSpace::Srgb;
-    let lut = &*SRGB_TO_LINEAR_LUT;
-    scratch.reset(total);
-
-    let bytes = buf.bytes_mut();
-    for idx in 0..total {
-        if bytes[idx * 4 + 3] > threshold {
-            scratch.filled[idx] = true;
-        }
-    }
-
-    seed_initial_frontier(w, h, scratch);
-
-    for _ in 0..MAX_BLEED_RINGS {
-        if scratch.frontier.is_empty() {
-            break;
-        }
-        scratch.ring_rgba.clear();
-        scratch.next_frontier.clear();
-
-        for &idx_u32 in &scratch.frontier {
-            let idx = idx_u32 as usize;
-            let x = idx % w;
-            let y = idx / w;
-            if is_srgb {
-                let (mut s0, mut s1, mut s2, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
-                visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                    let off = nidx * 4;
-                    s0 += lut[bytes[off] as usize];
-                    s1 += lut[bytes[off + 1] as usize];
-                    s2 += lut[bytes[off + 2] as usize];
-                    count += 1;
-                });
-                if count > 0 {
-                    let inv = 1.0 / count as f32;
-                    scratch.ring_rgba.push((
-                        idx_u32,
-                        [
-                            linear_to_srgb(s0 * inv),
-                            linear_to_srgb(s1 * inv),
-                            linear_to_srgb(s2 * inv),
-                            bytes[idx * 4 + 3],
-                        ],
-                    ));
-                }
-            } else {
-                let (mut s0, mut s1, mut s2, mut count) = (0u32, 0u32, 0u32, 0u32);
-                visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                    let off = nidx * 4;
-                    s0 += bytes[off] as u32;
-                    s1 += bytes[off + 1] as u32;
-                    s2 += bytes[off + 2] as u32;
-                    count += 1;
-                });
-                if let Some(r0) = (s0 + count / 2).checked_div(count) {
-                    scratch.ring_rgba.push((
-                        idx_u32,
-                        [
-                            r0 as u8,
-                            ((s1 + count / 2) / count) as u8,
-                            ((s2 + count / 2) / count) as u8,
-                            bytes[idx * 4 + 3],
-                        ],
-                    ));
-                }
-            }
-        }
-
-        for &(idx_u32, px) in &scratch.ring_rgba {
-            let idx = idx_u32 as usize;
-            let off = idx * 4;
-            bytes[off] = px[0];
-            bytes[off + 1] = px[1];
-            bytes[off + 2] = px[2];
-            // Preserve original alpha!
-            scratch.filled[idx] = true;
-        }
-
-        advance_frontier(w, h, scratch);
-    }
+    let semantic = if buf.color_space() == ColorSpace::Srgb {
+        ChannelSemantic::ColorSrgb
+    } else {
+        ChannelSemantic::LinearData
+    };
+    dilate(buf, semantic, None, threshold, scratch);
 }
 
 /// Performs silhouette-masked dilation on integer or floating-point surfaces
@@ -460,119 +380,277 @@ pub(crate) fn dilate_masked_channel_ref(
     threshold: u8,
     scratch: &mut BleedScratch,
 ) {
+    dilate(buf, semantic, Some(alpha_mask), threshold, scratch);
+}
+
+struct Neighbors<'a> {
+    idx: usize,
+    w: usize,
+    h: usize,
+    filled: &'a [bool],
+}
+
+impl Neighbors<'_> {
+    #[inline]
+    fn visit(&self, f: impl FnMut(usize)) {
+        visit_filled_neighbors(
+            self.idx % self.w,
+            self.idx / self.w,
+            self.w,
+            self.h,
+            self.filled,
+            f,
+        );
+    }
+}
+
+trait DilationKernel {
+    /// Returns false when no valid neighbor contributed (e.g. non-finite normals).
+    fn apply(
+        bytes: &mut [u8],
+        fmt: PixelFormat,
+        semantic: ChannelSemantic,
+        preserve_alpha: bool,
+        neighbors: Neighbors<'_>,
+    ) -> bool;
+}
+
+fn dilate(
+    buf: &mut PixelBuffer,
+    semantic: ChannelSemantic,
+    mask: Option<AlphaMaskRef<'_>>,
+    threshold: u8,
+    scratch: &mut BleedScratch,
+) {
     let w = buf.width() as usize;
     let h = buf.height() as usize;
     let total = w * h;
-    if total <= 1 || total > u32::MAX as usize || alpha_mask.len() != total {
+    if total <= 1 || total > u32::MAX as usize || mask.is_some_and(|m| m.len() != total) {
         return;
     }
-
     let fmt = buf.format();
-    if fmt.is_high_precision() {
-        dilate_masked_high_precision(buf, semantic, alpha_mask, threshold, scratch);
-        return;
-    }
-    let lut = &*SRGB_TO_LINEAR_LUT;
     scratch.reset(total);
-
-    for (idx, filled) in scratch.filled.iter_mut().enumerate().take(total) {
-        if alpha_mask.exceeds(idx, threshold) {
-            *filled = true;
-        }
-    }
-
-    seed_initial_frontier(w, h, scratch);
-
     let bytes = buf.bytes_mut();
+    for (idx, filled) in scratch.filled.iter_mut().enumerate() {
+        *filled = match mask {
+            Some(mask) => mask.exceeds(idx, threshold),
+            None if fmt.is_high_precision() => {
+                let alpha = fmt.read_pixel_rgba_f32(bytes, idx)[3];
+                alpha.is_finite() && alpha > threshold as f32 / 255.0
+            }
+            None => bytes[idx * 4 + 3] > threshold,
+        };
+    }
+    seed_initial_frontier(w, h, scratch);
+    if fmt.is_high_precision() {
+        propagate::<f32>(bytes, fmt, semantic, mask.is_none(), w, h, scratch);
+    } else {
+        propagate::<u8>(bytes, fmt, semantic, mask.is_none(), w, h, scratch);
+    }
+}
+
+fn propagate<K: DilationKernel>(
+    bytes: &mut [u8],
+    fmt: PixelFormat,
+    semantic: ChannelSemantic,
+    preserve_alpha: bool,
+    w: usize,
+    h: usize,
+    scratch: &mut BleedScratch,
+) {
     for _ in 0..MAX_BLEED_RINGS {
         if scratch.frontier.is_empty() {
             break;
         }
-        scratch.ring_rgba.clear();
-        scratch.next_frontier.clear();
-
-        for &idx_u32 in &scratch.frontier {
-            let idx = idx_u32 as usize;
-            let x = idx % w;
-            let y = idx / w;
-            let dst_orig = fmt.read_pixel_rgba_u8(bytes, idx);
-
-            let out = match semantic {
-                ChannelSemantic::TangentNormal { .. } => {
-                    let (mut nx, mut ny, mut nz, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
-                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                        let p = fmt.read_pixel_rgba_u8(bytes, nidx);
-                        let v = decode_normal_u8_vec(p, fmt);
-                        nx += v[0];
-                        ny += v[1];
-                        nz += v[2];
-                        count += 1;
-                    });
-                    if count == 0 {
-                        continue;
-                    }
-                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                    let unit = if len > 1e-6 {
-                        [nx / len, ny / len, nz / len]
-                    } else {
-                        [0.0, 0.0, 1.0]
-                    };
-                    encode_normal_u8_rgba(unit, dst_orig[3])
-                }
-                ChannelSemantic::ColorSrgb => {
-                    let (mut sr, mut sg, mut sb, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
-                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                        let p = fmt.read_pixel_rgba_u8(bytes, nidx);
-                        sr += lut[p[0] as usize];
-                        sg += lut[p[1] as usize];
-                        sb += lut[p[2] as usize];
-                        count += 1;
-                    });
-                    if count == 0 {
-                        continue;
-                    }
-                    let inv = 1.0 / count as f32;
-                    [
-                        linear_to_srgb(sr * inv),
-                        linear_to_srgb(sg * inv),
-                        linear_to_srgb(sb * inv),
-                        dst_orig[3],
-                    ]
-                }
-                ChannelSemantic::LinearData => {
-                    let (mut sr, mut sg, mut sb, mut sa, mut count) =
-                        (0u32, 0u32, 0u32, 0u32, 0u32);
-                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                        let p = fmt.read_pixel_rgba_u8(bytes, nidx);
-                        sr += p[0] as u32;
-                        sg += p[1] as u32;
-                        sb += p[2] as u32;
-                        sa += p[3] as u32;
-                        count += 1;
-                    });
-                    let Some(avg_r) = (sr + count / 2).checked_div(count) else {
-                        continue;
-                    };
-                    let half = count / 2;
-                    [
-                        avg_r as u8,
-                        ((sg + half) / count) as u8,
-                        ((sb + half) / count) as u8,
-                        ((sa + half) / count) as u8,
-                    ]
-                }
-            };
-
-            scratch.ring_rgba.push((idx_u32, out));
+        // Writes are invisible to neighbors until the whole ring is marked filled.
+        scratch.frontier.retain(|&idx| {
+            K::apply(
+                bytes,
+                fmt,
+                semantic,
+                preserve_alpha,
+                Neighbors {
+                    idx: idx as usize,
+                    w,
+                    h,
+                    filled: &scratch.filled,
+                },
+            )
+        });
+        for &idx in &scratch.frontier {
+            scratch.filled[idx as usize] = true;
         }
-
-        for &(idx_u32, rgba) in &scratch.ring_rgba {
-            let idx = idx_u32 as usize;
-            fmt.write_pixel_rgba_u8(bytes, idx, rgba);
-            scratch.filled[idx] = true;
-        }
-
         advance_frontier(w, h, scratch);
+    }
+}
+
+impl DilationKernel for u8 {
+    #[inline]
+    fn apply(
+        bytes: &mut [u8],
+        fmt: PixelFormat,
+        semantic: ChannelSemantic,
+        preserve_alpha: bool,
+        neighbors: Neighbors<'_>,
+    ) -> bool {
+        let idx = neighbors.idx;
+        let dst_orig = fmt.read_pixel_rgba_u8(bytes, idx);
+
+        let mut out = match semantic {
+            ChannelSemantic::TangentNormal { .. } => {
+                let (mut nx, mut ny, mut nz, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                neighbors.visit(|nidx| {
+                    let p = fmt.read_pixel_rgba_u8(bytes, nidx);
+                    let v = decode_normal_u8_vec(p, fmt);
+                    nx += v[0];
+                    ny += v[1];
+                    nz += v[2];
+                    count += 1;
+                });
+                if count == 0 {
+                    return false;
+                }
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                let unit = if len > 1e-6 {
+                    [nx / len, ny / len, nz / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                encode_normal_u8_rgba(unit, dst_orig[3])
+            }
+            ChannelSemantic::ColorSrgb => {
+                let lut = &*SRGB_TO_LINEAR_LUT;
+                let (mut sr, mut sg, mut sb, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                neighbors.visit(|nidx| {
+                    let p = fmt.read_pixel_rgba_u8(bytes, nidx);
+                    sr += lut[p[0] as usize];
+                    sg += lut[p[1] as usize];
+                    sb += lut[p[2] as usize];
+                    count += 1;
+                });
+                if count == 0 {
+                    return false;
+                }
+                let inv = 1.0 / count as f32;
+                [
+                    linear_to_srgb(sr * inv),
+                    linear_to_srgb(sg * inv),
+                    linear_to_srgb(sb * inv),
+                    dst_orig[3],
+                ]
+            }
+            ChannelSemantic::LinearData => {
+                let (mut sr, mut sg, mut sb, mut sa, mut count) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                neighbors.visit(|nidx| {
+                    let p = fmt.read_pixel_rgba_u8(bytes, nidx);
+                    sr += p[0] as u32;
+                    sg += p[1] as u32;
+                    sb += p[2] as u32;
+                    sa += p[3] as u32;
+                    count += 1;
+                });
+                let Some(avg_r) = (sr + count / 2).checked_div(count) else {
+                    return false;
+                };
+                let half = count / 2;
+                [
+                    avg_r as u8,
+                    ((sg + half) / count) as u8,
+                    ((sb + half) / count) as u8,
+                    ((sa + half) / count) as u8,
+                ]
+            }
+        };
+
+        if preserve_alpha {
+            out[3] = dst_orig[3];
+        }
+        fmt.write_pixel_rgba_u8(bytes, idx, out);
+        true
+    }
+}
+
+impl DilationKernel for f32 {
+    #[inline]
+    fn apply(
+        bytes: &mut [u8],
+        fmt: PixelFormat,
+        semantic: ChannelSemantic,
+        preserve_alpha: bool,
+        neighbors: Neighbors<'_>,
+    ) -> bool {
+        let idx = neighbors.idx;
+        let is_srgb = semantic == ChannelSemantic::ColorSrgb && !fmt.is_float();
+        let orig = fmt.read_pixel_rgba_f32(bytes, idx);
+        let mut out = match semantic {
+            ChannelSemantic::TangentNormal { .. } => {
+                let (mut nx, mut ny, mut nz, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
+                neighbors.visit(|nidx| {
+                    let p = fmt.read_pixel_rgba_f32(bytes, nidx);
+                    if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                        return;
+                    }
+                    let v = decode_normal_pixel_f32(p, fmt);
+                    nx += v[0];
+                    ny += v[1];
+                    nz += v[2];
+                    count += 1;
+                });
+                if count == 0 {
+                    return false;
+                }
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                let unit = if len > 1e-6 {
+                    [nx / len, ny / len, nz / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                encode_normal_pixel_f32(unit, orig[3], fmt)
+            }
+            ChannelSemantic::ColorSrgb | ChannelSemantic::LinearData => {
+                let (mut s0, mut s1, mut s2, mut s3, mut count) =
+                    (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
+                neighbors.visit(|nidx| {
+                    let p = fmt.read_pixel_rgba_f32(bytes, nidx);
+                    if is_srgb {
+                        s0 += srgb_f32_to_linear(p[0]);
+                        s1 += srgb_f32_to_linear(p[1]);
+                        s2 += srgb_f32_to_linear(p[2]);
+                    } else {
+                        s0 += p[0];
+                        s1 += p[1];
+                        s2 += p[2];
+                    }
+                    s3 += p[3];
+                    count += 1;
+                });
+                if count == 0 {
+                    return false;
+                }
+                let inv = 1.0 / count as f32;
+                let (r, g, b) = if is_srgb {
+                    (
+                        linear_f32_to_srgb(s0 * inv),
+                        linear_f32_to_srgb(s1 * inv),
+                        linear_f32_to_srgb(s2 * inv),
+                    )
+                } else {
+                    (s0 * inv, s1 * inv, s2 * inv)
+                };
+                let a_out = if matches!(semantic, ChannelSemantic::ColorSrgb) {
+                    orig[3]
+                } else {
+                    s3 * inv
+                };
+                [r, g, b, a_out]
+            }
+        };
+
+        if preserve_alpha {
+            out[3] = orig[3];
+        }
+        fmt.write_pixel_rgba_f32(bytes, idx, out);
+        true
     }
 }
 
@@ -592,7 +670,8 @@ fn seed_initial_frontier(w: usize, h: usize, scratch: &mut BleedScratch) {
 }
 
 fn advance_frontier(w: usize, h: usize, scratch: &mut BleedScratch) {
-    for &(idx_u32, _) in &scratch.ring_rgba {
+    scratch.next_frontier.clear();
+    for &idx_u32 in &scratch.frontier {
         let idx = idx_u32 as usize;
         let x = idx % w;
         let y = idx / w;
@@ -647,211 +726,6 @@ fn visit_filled_neighbors(
     }
 }
 
-fn alpha_bleed_high_precision(buf: &mut PixelBuffer, threshold: u8, scratch: &mut BleedScratch) {
-    let w = buf.width() as usize;
-    let h = buf.height() as usize;
-    let total = w * h;
-    if total <= 1 || total > u32::MAX as usize {
-        return;
-    }
-    let fmt = buf.format();
-    let is_srgb = !fmt.is_float() && buf.color_space() == ColorSpace::Srgb;
-    let thresh_f = threshold as f32 / 255.0;
-    scratch.reset(total);
-
-    let bytes = buf.bytes_mut();
-    for (idx, filled) in scratch.filled.iter_mut().enumerate().take(total) {
-        let px = fmt.read_pixel_rgba_f32(bytes, idx);
-        if px[3].is_finite() && px[3] > thresh_f {
-            *filled = true;
-        }
-    }
-    seed_initial_frontier(w, h, scratch);
-
-    for _ in 0..MAX_BLEED_RINGS {
-        if scratch.frontier.is_empty() {
-            break;
-        }
-        scratch.ring_f32.clear();
-        scratch.next_frontier.clear();
-        for &idx_u32 in &scratch.frontier {
-            let idx = idx_u32 as usize;
-            let x = idx % w;
-            let y = idx / w;
-            let orig = fmt.read_pixel_rgba_f32(bytes, idx);
-            let (mut s0, mut s1, mut s2, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
-            visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                let p = fmt.read_pixel_rgba_f32(bytes, nidx);
-                if is_srgb {
-                    s0 += srgb_f32_to_linear(p[0]);
-                    s1 += srgb_f32_to_linear(p[1]);
-                    s2 += srgb_f32_to_linear(p[2]);
-                } else {
-                    s0 += p[0];
-                    s1 += p[1];
-                    s2 += p[2];
-                }
-                count += 1;
-            });
-            if count > 0 {
-                let inv = 1.0 / count as f32;
-                let (r, g, b) = if is_srgb {
-                    (
-                        linear_f32_to_srgb(s0 * inv),
-                        linear_f32_to_srgb(s1 * inv),
-                        linear_f32_to_srgb(s2 * inv),
-                    )
-                } else {
-                    (s0 * inv, s1 * inv, s2 * inv)
-                };
-                scratch.ring_f32.push((idx_u32, [r, g, b, orig[3]]));
-            }
-        }
-        for &(idx_u32, px) in &scratch.ring_f32 {
-            let idx = idx_u32 as usize;
-            fmt.write_pixel_rgba_f32(bytes, idx, px);
-            scratch.filled[idx] = true;
-        }
-        advance_frontier_f32(w, h, scratch);
-    }
-}
-
-fn dilate_masked_high_precision(
-    buf: &mut PixelBuffer,
-    semantic: ChannelSemantic,
-    alpha_mask: AlphaMaskRef<'_>,
-    threshold: u8,
-    scratch: &mut BleedScratch,
-) {
-    let w = buf.width() as usize;
-    let h = buf.height() as usize;
-    let total = w * h;
-    if total <= 1 || total > u32::MAX as usize || alpha_mask.len() != total {
-        return;
-    }
-    let fmt = buf.format();
-    let is_srgb = semantic == ChannelSemantic::ColorSrgb && !fmt.is_float();
-    scratch.reset(total);
-
-    for (idx, filled) in scratch.filled.iter_mut().enumerate().take(total) {
-        if alpha_mask.exceeds(idx, threshold) {
-            *filled = true;
-        }
-    }
-    seed_initial_frontier(w, h, scratch);
-
-    let bytes = buf.bytes_mut();
-    for _ in 0..MAX_BLEED_RINGS {
-        if scratch.frontier.is_empty() {
-            break;
-        }
-        scratch.ring_f32.clear();
-        scratch.next_frontier.clear();
-        for &idx_u32 in &scratch.frontier {
-            let idx = idx_u32 as usize;
-            let x = idx % w;
-            let y = idx / w;
-            let orig = fmt.read_pixel_rgba_f32(bytes, idx);
-            let out = match semantic {
-                ChannelSemantic::TangentNormal { .. } => {
-                    let (mut nx, mut ny, mut nz, mut count) = (0.0f32, 0.0f32, 0.0f32, 0u32);
-                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                        let p = fmt.read_pixel_rgba_f32(bytes, nidx);
-                        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
-                            return;
-                        }
-                        let v = decode_normal_pixel_f32(p, fmt);
-                        nx += v[0];
-                        ny += v[1];
-                        nz += v[2];
-                        count += 1;
-                    });
-                    if count == 0 {
-                        continue;
-                    }
-                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
-                    let unit = if len > 1e-6 {
-                        [nx / len, ny / len, nz / len]
-                    } else {
-                        [0.0, 0.0, 1.0]
-                    };
-                    encode_normal_pixel_f32(unit, orig[3], fmt)
-                }
-                ChannelSemantic::ColorSrgb | ChannelSemantic::LinearData => {
-                    let (mut s0, mut s1, mut s2, mut s3, mut count) =
-                        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u32);
-                    visit_filled_neighbors(x, y, w, h, &scratch.filled, |nidx| {
-                        let p = fmt.read_pixel_rgba_f32(bytes, nidx);
-                        if is_srgb {
-                            s0 += srgb_f32_to_linear(p[0]);
-                            s1 += srgb_f32_to_linear(p[1]);
-                            s2 += srgb_f32_to_linear(p[2]);
-                        } else {
-                            s0 += p[0];
-                            s1 += p[1];
-                            s2 += p[2];
-                        }
-                        s3 += p[3];
-                        count += 1;
-                    });
-                    if count == 0 {
-                        continue;
-                    }
-                    let inv = 1.0 / count as f32;
-                    let (r, g, b) = if is_srgb {
-                        (
-                            linear_f32_to_srgb(s0 * inv),
-                            linear_f32_to_srgb(s1 * inv),
-                            linear_f32_to_srgb(s2 * inv),
-                        )
-                    } else {
-                        (s0 * inv, s1 * inv, s2 * inv)
-                    };
-                    let a_out = if matches!(semantic, ChannelSemantic::ColorSrgb) {
-                        orig[3]
-                    } else {
-                        s3 * inv
-                    };
-                    [r, g, b, a_out]
-                }
-            };
-            scratch.ring_f32.push((idx_u32, out));
-        }
-        for &(idx_u32, px) in &scratch.ring_f32 {
-            let idx = idx_u32 as usize;
-            fmt.write_pixel_rgba_f32(bytes, idx, px);
-            scratch.filled[idx] = true;
-        }
-        advance_frontier_f32(w, h, scratch);
-    }
-}
-
-fn advance_frontier_f32(w: usize, h: usize, scratch: &mut BleedScratch) {
-    for &(idx_u32, _) in &scratch.ring_f32 {
-        let idx = idx_u32 as usize;
-        let x = idx % w;
-        let y = idx / w;
-        for dy in -1isize..=1 {
-            let ny = y as isize + dy;
-            if ny < 0 || ny >= h as isize {
-                continue;
-            }
-            for dx in -1isize..=1 {
-                let nx = x as isize + dx;
-                if nx < 0 || nx >= w as isize {
-                    continue;
-                }
-                let nidx = ny as usize * w + nx as usize;
-                if !scratch.filled[nidx] && !scratch.in_queue[nidx] {
-                    scratch.in_queue[nidx] = true;
-                    scratch.next_frontier.push(nidx as u32);
-                }
-            }
-        }
-    }
-    core::mem::swap(&mut scratch.frontier, &mut scratch.next_frontier);
-}
-
 fn has_filled_neighbor(x: usize, y: usize, w: usize, h: usize, filled: &[bool]) -> bool {
     for dy in -1isize..=1 {
         let ny = y as isize + dy;
@@ -874,32 +748,43 @@ fn has_filled_neighbor(x: usize, y: usize, w: usize, h: usize, filled: &[bool]) 
     false
 }
 
+/// Premultiplies RGB in linear light, preserving the original alpha. Use linear
+/// space for floating-point HDR samples. Non-finite alpha contributes zero light.
+pub fn premultiply_rgba_f32(p: [f32; 4], color_space: ColorSpace) -> [f32; 4] {
+    let a = if p[3].is_finite() {
+        p[3].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if a == 0.0 {
+        [0.0, 0.0, 0.0, p[3]]
+    } else if color_space == ColorSpace::Srgb {
+        [
+            linear_f32_to_srgb(srgb_f32_to_linear(p[0]) * a),
+            linear_f32_to_srgb(srgb_f32_to_linear(p[1]) * a),
+            linear_f32_to_srgb(srgb_f32_to_linear(p[2]) * a),
+            p[3],
+        ]
+    } else {
+        [p[0] * a, p[1] * a, p[2] * a, p[3]]
+    }
+}
+
 /// Converts a straight-alpha `Rgba8`, `Bgra8`, `Rgba16`, or `Rgba16F` buffer to premultiplied alpha.
 pub fn premultiply_rgba(buf: &mut PixelBuffer) {
     let fmt = buf.format();
     let srgb = !fmt.is_float() && buf.color_space() == ColorSpace::Srgb;
     if matches!(fmt, PixelFormat::Rgba16 | PixelFormat::Rgba16F) {
         let total = buf.width() as usize * buf.height() as usize;
+        let space = if srgb {
+            ColorSpace::Srgb
+        } else {
+            ColorSpace::Linear
+        };
         let bytes = buf.bytes_mut();
         for idx in 0..total {
             let p = fmt.read_pixel_rgba_f32(bytes, idx);
-            let a = if p[3].is_finite() {
-                p[3].clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let out = if a == 0.0 {
-                [0.0, 0.0, 0.0, p[3]]
-            } else if srgb {
-                [
-                    linear_f32_to_srgb(srgb_f32_to_linear(p[0]) * a),
-                    linear_f32_to_srgb(srgb_f32_to_linear(p[1]) * a),
-                    linear_f32_to_srgb(srgb_f32_to_linear(p[2]) * a),
-                    p[3],
-                ]
-            } else {
-                [p[0] * a, p[1] * a, p[2] * a, p[3]]
-            };
+            let out = premultiply_rgba_f32(p, space);
             fmt.write_pixel_rgba_f32(bytes, idx, out);
         }
         return;
@@ -952,6 +837,42 @@ pub fn premultiply_color(mut px: [u8; 4], color_space: ColorSpace) -> [u8; 4] {
         }
     }
     px
+}
+
+/// Computes mip dimensions. Grid-clamped sprites round odd extents up at each
+/// level, while ordinary textures round down with a minimum dimension of one.
+pub const fn mip_extent_size(
+    mut w: u32,
+    mut h: u32,
+    mut mip_level: u32,
+    clamp_to_grid: bool,
+) -> (u32, u32) {
+    while mip_level > 0 {
+        if clamp_to_grid {
+            w = w.div_ceil(2);
+            h = h.div_ceil(2);
+        } else {
+            w = if w < 2 { 1 } else { w / 2 };
+            h = if h < 2 { 1 } else { h / 2 };
+        }
+        if w <= 1 && h <= 1 {
+            break;
+        }
+        mip_level -= 1;
+    }
+    (w, h)
+}
+
+/// Projects a base-level rectangle onto a mip grid with a floor-rounded
+/// origin and dimensions given by [`mip_extent_size`].
+pub const fn mip_rect_bounds(rect: Rect, mip_level: u32, clamp_to_grid: bool) -> Rect {
+    let (w, h) = mip_extent_size(rect.w, rect.h, mip_level, clamp_to_grid);
+    Rect::new(
+        rect.x.unbounded_shr(mip_level),
+        rect.y.unbounded_shr(mip_level),
+        w,
+        h,
+    )
 }
 
 /// Downsamples a pixel view by 2× along both axes (clamped to `>= 1x1`) using exact area-weighted
@@ -1022,15 +943,7 @@ pub(crate) fn downsample_alpha_mask_f32(
     sh: u32,
     clamp_to_grid: bool,
 ) -> (Vec<f32>, u32, u32) {
-    let size = |v: u32| {
-        if clamp_to_grid {
-            v.div_ceil(2)
-        } else {
-            (v / 2).max(1)
-        }
-    };
-    let dst_w = size(sw);
-    let dst_h = size(sh);
+    let (dst_w, dst_h) = mip_extent_size(sw, sh, 1, clamp_to_grid);
     let scale_x = if clamp_to_grid {
         2.0
     } else {
@@ -1114,15 +1027,7 @@ pub(crate) fn downsample_sprite_mip_masked_ref(
     max_bytes: usize,
     clamp_to_grid: bool,
 ) -> Result<PixelBuffer> {
-    let size = |v: u32| {
-        if clamp_to_grid {
-            v.div_ceil(2)
-        } else {
-            (v / 2).max(1)
-        }
-    };
-    let dst_w = size(src.width());
-    let dst_h = size(src.height());
+    let (dst_w, dst_h) = mip_extent_size(src.width(), src.height(), 1, clamp_to_grid);
     let dst_size = Extent::new(dst_w, dst_h)?;
     let mut dst =
         PixelBuffer::new_zeroed(dst_size, src.format(), semantic.color_space(), max_bytes)?;

@@ -783,6 +783,9 @@ fn runtime_compact_retires_fenced_pages_safely_and_rolls_back_on_max_pages() {
     assert!(rt.evict(ha, 5));
     assert_eq!(rt.advance_fence(4), 0);
     rt.compact().unwrap();
+    assert_eq!(rt.stats().retired_pages, 1);
+    rt.advance_fence(4);
+    assert_eq!(rt.stats().retired_pages, 1);
     let cmds = rt.drain_updates();
     assert!(
         !cmds
@@ -791,6 +794,7 @@ fn runtime_compact_retires_fenced_pages_safely_and_rolls_back_on_max_pages() {
         "compact must NOT destroy old page while fence 5 is still pending"
     );
     rt.advance_fence(5);
+    assert_eq!(rt.stats().retired_pages, 0);
     let cmds2 = rt.drain_updates();
     assert!(
         cmds2
@@ -821,8 +825,8 @@ fn runtime_compact_retires_fenced_pages_safely_and_rolls_back_on_max_pages() {
     let before2 = rt2.resolve(h2).unwrap();
     let _ = rt2.drain_updates();
 
-    // If compact fails due to max_pages=1, state and handles must stay 100% intact!
-    if rt2.compact().is_err() {
+    // An unprofitable or infeasible plan must leave every handle intact.
+    if rt2.compact().unwrap() == 0 {
         assert_eq!(rt2.stats().num_pages, 1);
         assert_eq!(rt2.resolve(h1).unwrap(), before1);
         assert_eq!(rt2.resolve(h2).unwrap(), before2);
@@ -2016,6 +2020,11 @@ fn animation_clips_and_compact_tpat_binary_round_trip_and_strict_bounds() {
             repeat: Some(3),
         }])
         .unwrap();
+    assert_eq!(
+        atlas.build_index().animation("walk"),
+        atlas.animation("walk")
+    );
+    assert!(atlas.build_index().animation("missing").is_none());
 
     let clip = atlas.animation("walk").unwrap();
     assert_eq!(atlas.animation_page_index(clip), Some(0));
@@ -2355,6 +2364,11 @@ fn texture_bindings_gpu_format_vram_and_normal_swizzle_inverse_round_trip() {
             files: vec!["atlas.ktx2".into()],
         }])
         .unwrap();
+    assert_eq!(
+        atlas.build_index().texture_binding("albedo"),
+        atlas.texture_binding("albedo")
+    );
+    assert!(atlas.build_index().texture_binding("missing").is_none());
     assert_eq!(atlas.stats().estimated_gpu_bytes, 128 * 128);
     assert_eq!(
         atlas.texture_binding("albedo").unwrap().gpu_format,
@@ -2558,4 +2572,424 @@ fn audit_wave3_preserve_rgba16_zero_rgb8_alpha_dedup_and_tiny_hdr_mip_mask() {
         "tiny f16 alpha 2^-21 must preserve +X tilted normal instead of defaulting to flat +Z, got {:?}",
         n_px
     );
+}
+
+#[test]
+fn raw_half_alpha_survives_dedup_before_secondary_mips() {
+    let mut first = PixelBuffer::new_zeroed(
+        Extent::new(2, 1).unwrap(),
+        PixelFormat::Rgba16F,
+        ColorSpace::Linear,
+        16,
+    )
+    .unwrap();
+    let mut second = first.clone();
+    for (buffer, index) in [(&mut first, 0), (&mut second, 1)] {
+        PixelFormat::Rgba16F.write_pixel_rgba_f32(
+            buffer.bytes_mut(),
+            index,
+            [0., 0., 0., 2.0f32.powi(-21)],
+        );
+    }
+    let orm = PixelView::from_rgba8(2, 1, &[12, 34, 56, 255, 234, 123, 99, 255]).unwrap();
+    let sprites = [
+        SpriteInput::multi("left")
+            .channel("albedo", first.as_view())
+            .channel("orm", orm),
+        SpriteInput::multi("right")
+            .channel("albedo", second.as_view())
+            .channel("orm", orm),
+    ];
+    for format in [PixelFormat::Rgba8, PixelFormat::Rgba16] {
+        let mut opts = Options {
+            trim: TrimMode::None,
+            deduplicate: true,
+            rotation: RotationPolicy::Disallowed,
+            channels: vec![
+                ChannelSpec {
+                    format,
+                    ..ChannelSpec::albedo()
+                },
+                ChannelSpec::orm(),
+            ],
+            sampling: SamplingOptions {
+                mip_levels: 2,
+                mask_secondary_channels: true,
+                alpha_bleed: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let packed = Atlas::pack(&sprites, &opts).unwrap();
+        assert_eq!(packed.atlas.regions().len(), 2);
+        for (i, expected) in [12, 234].into_iter().enumerate() {
+            let view = packed.atlas.sprite_at(i).unwrap();
+            let rect = view.content();
+            let mip = &packed.page(0, "orm").unwrap().mips[1];
+            assert_eq!(
+                mip.as_view().pixel_rgba(rect.x / 2, rect.y / 2)[0],
+                expected
+            );
+        }
+        opts.sampling.mask_secondary_channels = false;
+        assert_eq!(
+            Atlas::pack(&sprites, &opts).unwrap().atlas.regions().len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn logical_index_preserves_duplicate_keys_aliases_and_pages() {
+    use tex_packer_core::{AtlasIndex, DuplicateKeys};
+    let a = PixelView::from_rgba8(1, 1, &[1, 2, 3, 255]).unwrap();
+    let b = PixelView::from_rgba8(1, 1, &[3, 2, 1, 255]).unwrap();
+    let atlas = Atlas::pack(
+        &[
+            SpriteInput::single("key", a),
+            SpriteInput::single("alias", a),
+            SpriteInput::single("key", b),
+        ],
+        &Options {
+            duplicate_keys: DuplicateKeys::Preserve,
+            deduplicate: true,
+            spacing: Spacing::ZERO,
+            page: PageConstraint::fixed_size(Extent::new(1, 1).unwrap()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .atlas;
+    let index: AtlasIndex<'_> = atlas.build_index();
+    assert_eq!(index.sprite_indices("key"), &[0, 2]);
+    assert_eq!(
+        index.sprite("key").unwrap().index,
+        atlas.sprite("key").unwrap().index
+    );
+    assert_eq!(index.sprite("key").unwrap().index, 0);
+    assert!(index.sprite("missing").is_none());
+    assert!(index.sprite_indices("missing").is_empty());
+    assert!(atlas.sprite_at(usize::MAX).is_none());
+    let page = |i| atlas.sprite_at(i).unwrap().region.page_index;
+    assert_eq!(index.page_sprite_indices(page(0)), &[0, 1]);
+    assert_eq!(index.page_sprite_indices(page(2)), &[2]);
+    assert!(index.page_sprite_indices(u32::MAX).is_empty());
+}
+
+#[test]
+fn premultiplied_background_matches_content_at_native_precision() {
+    use tex_packer_core::sampling::premultiply_rgba_f32;
+    for format in [PixelFormat::Rgba16, PixelFormat::Rgba16F] {
+        let fill = [193, 83, 37, 128];
+        let input = PixelView::from_rgba8(1, 1, &fill).unwrap();
+        let opts = Options {
+            page: PageConstraint::fixed_size(Extent::new(8, 8).unwrap()),
+            spacing: Spacing::ZERO,
+            channels: vec![ChannelSpec {
+                format,
+                default_fill: fill,
+                ..ChannelSpec::albedo()
+            }],
+            sampling: SamplingOptions {
+                alpha_mode: AlphaMode::Premultiplied,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let packed = Atlas::pack(&[SpriteInput::single("same", input)], &opts).unwrap();
+        let buf = &packed.page(0, "albedo").unwrap().mips[0];
+        let rect = packed.atlas.sprite_at(0).unwrap().content();
+        let content = buf.as_view().pixel_rgba_f32(rect.x, rect.y);
+        assert_eq!(content, buf.as_view().pixel_rgba_f32(7, 7));
+        if format == PixelFormat::Rgba16 {
+            let exact = premultiply_rgba_f32(fill.map(|v| v as f32 / 255.), ColorSpace::Srgb);
+            assert!((content[0] - exact[0]).abs() < 1. / 65535.);
+        }
+    }
+    assert_eq!(
+        premultiply_rgba_f32([4., 2., 1., 0.5], ColorSpace::Linear),
+        [2., 1., 0.5, 0.5]
+    );
+}
+
+#[test]
+fn odd_clamped_sprite_bounds_match_rendered_mip_coverage() {
+    use tex_packer_core::sampling::{mip_extent_size, mip_rect_bounds};
+    const SIZE: (u32, u32) = mip_extent_size(5, 3, 1, true);
+    assert_eq!(SIZE, (3, 2));
+    assert_eq!(mip_extent_size(5, 3, 0, false), (5, 3));
+    assert_eq!(mip_extent_size(5, 3, 1, false), (2, 1));
+    let rect = Rect::new(13, 9, 5, 3);
+    assert_eq!(mip_rect_bounds(rect, 2, true), Rect::new(3, 2, 2, 1));
+    assert_eq!(
+        mip_rect_bounds(rect, u32::MAX, false),
+        Rect::new(0, 0, 1, 1)
+    );
+    let px = solid_rgba(5, 3, [255; 4]);
+    let packed = Atlas::pack(
+        &[SpriteInput::single(
+            "odd",
+            PixelView::from_rgba8(5, 3, &px).unwrap(),
+        )],
+        &Options {
+            rotation: RotationPolicy::Disallowed,
+            sampling: SamplingOptions {
+                mip_levels: 3,
+                gutter_mode: GutterMode::ClampEdge,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let base = packed.atlas.sprite_at(0).unwrap().content();
+    for (i, mip) in packed.page(0, "albedo").unwrap().mips.iter().enumerate() {
+        let b = mip_rect_bounds(base, i as u32, true);
+        assert_eq!(
+            mip.as_view().pixel_rgba(b.x + b.w - 1, b.y + b.h - 1),
+            [255; 4]
+        );
+    }
+}
+
+#[test]
+fn reused_glyph_clears_every_gap_texel_before_upload() {
+    let size = Extent::new(16, 16).unwrap();
+    let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+        cpu_mirror: true,
+        ..RuntimeAtlasOptions::glyph_atlas(size, size)
+    })
+    .unwrap();
+    let large = rt
+        .insert(PixelView::from_r8(12, 12, &[255; 144]).unwrap())
+        .unwrap();
+    let prev = rt.resolve(large).unwrap();
+    assert!(rt.evict_immediate(large));
+    rt.drain_updates();
+    let small = rt
+        .insert(PixelView::from_r8(5, 4, &[93; 20]).unwrap())
+        .unwrap();
+    let reg = rt.resolve(small).unwrap();
+    assert_eq!(prev.page, reg.page);
+    assert_eq!(
+        (prev.content.x, prev.content.y),
+        (reg.content.x, reg.content.y)
+    );
+    let cmds = rt.drain_updates();
+    let (upload, clears) = cmds.split_last().unwrap();
+    assert!(matches!(upload, AtlasUpdate::Upload { rect, pixels, .. }
+            if *rect == reg.content && pixels.bytes() == [93; 20]));
+    let mirror = rt.page_pixels(reg.page).unwrap().as_view();
+    for y in 0..reg.allocation.h {
+        for x in 0..reg.allocation.w {
+            let cell = Rect::new(reg.allocation.x + x, reg.allocation.y + y, 1, 1);
+            let gap = !reg.content.contains(&cell);
+            assert_eq!(
+                mirror.pixel_rgba(cell.x, cell.y)[0],
+                if gap { 0 } else { 93 }
+            );
+            let count = clears
+                .iter()
+                .filter(|cmd| {
+                    matches!(cmd,
+                        AtlasUpdate::Clear { rect, page, channel_index: 0, color: [0, 0, 0, 0] }
+                            if *page == reg.page && rect.contains(&cell)
+                    )
+                })
+                .count();
+            assert_eq!(count, usize::from(gap));
+        }
+    }
+    assert!(rt.evict_immediate(small));
+    let empty = rt.allocate(Extent::new(5, 4).unwrap()).unwrap();
+    let region = rt.resolve(empty).unwrap();
+    assert!(
+        matches!(rt.drain_updates().as_slice(), [AtlasUpdate::Clear { rect, .. }]
+            if *rect == region.allocation)
+    );
+    assert_eq!(
+        rt.page_pixels(region.page)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(region.content.x, region.content.y)[0],
+        0
+    );
+}
+
+#[test]
+fn grown_single_page_compaction_without_savings_is_atomic_noop() {
+    let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+        page_size: Extent::new(8, 8).unwrap(),
+        max_page_size: Some(Extent::new(16, 16).unwrap()),
+        max_pages: Some(1),
+        spacing: Spacing::ZERO,
+        ..Default::default()
+    })
+    .unwrap();
+    let handles = [(); 3].map(|_| rt.allocate(Extent::new(8, 8).unwrap()).unwrap());
+    let before = handles.map(|h| rt.resolve(h).unwrap());
+    assert_eq!(before[0].page_size, Extent::new(16, 16).unwrap());
+    let rev = rt.layout_revision();
+    rt.drain_updates();
+    assert_eq!(rt.compact().unwrap(), 0);
+    assert_eq!(handles.map(|h| rt.resolve(h).unwrap()), before);
+    assert_eq!(rt.layout_revision(), rev);
+    assert!(rt.drain_updates().is_empty());
+}
+
+#[test]
+fn pinned_lru_respects_touches_ties_generations_and_explicit_eviction() {
+    let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+        page_size: Extent::new(16, 16).unwrap(),
+        spacing: Spacing::ZERO,
+        ..Default::default()
+    })
+    .unwrap();
+    let size = Extent::new(2, 2).unwrap();
+    let [a, b, c, d] = [(); 4].map(|_| rt.allocate(size).unwrap());
+    assert!(rt.pin(a) && rt.pin(a) && rt.is_pinned(a));
+    assert!(rt.touch_at(a, 8));
+    rt.begin_frame(10);
+    assert_eq!(rt.evict_lru(1, 1, 3), vec![b]);
+    assert_eq!(rt.evict_lru_for_area(4, 1, 3), vec![c]);
+    assert!(rt.touch(d));
+    assert!(rt.evict_lru_immediate(4, 1).is_empty());
+    assert!(rt.evict_lru_for_area(10, 1, 3).is_empty());
+    assert!(rt.unpin(a) && !rt.is_pinned(a));
+    assert_eq!(rt.evict_lru_immediate(4, 2), vec![a]);
+    assert!(!rt.pin(a) && !rt.unpin(a));
+    assert!(rt.pin(d) && rt.evict(d, 4));
+    assert!(!rt.is_pinned(d));
+    rt.advance_fence(4);
+    let next = rt.allocate(size).unwrap();
+    assert_eq!(next.slot, d.slot);
+    assert!(!rt.is_pinned(next));
+    assert!(rt.pin(next) && rt.evict_immediate(next));
+    assert!(!rt.is_pinned(next));
+}
+
+#[test]
+fn runtime_sampling_precedes_extrusion_and_uses_raw_primary_for_secondary() {
+    let mut opts = RuntimeAtlasOptions::multi_channel(
+        Extent::new(16, 16).unwrap(),
+        vec![ChannelSpec::albedo(), ChannelSpec::orm()],
+    )
+    .with_alpha_bleed(true)
+    .with_bleed_threshold(1)
+    .with_mask_secondary_channels(true);
+    opts.cpu_mirror = true;
+    opts.rotation = RotationPolicy::Disallowed;
+    opts.spacing = Spacing {
+        extrude: 1,
+        ..Spacing::ZERO
+    };
+    let primary =
+        PixelView::from_rgba8(3, 1, &[0, 0, 0, 255, 99, 99, 99, 1, 255, 255, 255, 255]).unwrap();
+    let secondary =
+        PixelView::from_rgba8(3, 1, &[10, 20, 30, 255, 0, 0, 0, 255, 50, 60, 70, 255]).unwrap();
+    let channels = [("orm", secondary), ("albedo", primary)];
+    let mut rt = RuntimeAtlas::new(opts.clone()).unwrap();
+    let handle = rt.insert_channels(None, &channels).unwrap();
+    let region = rt.resolve(handle).unwrap();
+    for update in [false, true] {
+        if update {
+            rt.update_channels(handle, &channels).unwrap();
+        }
+        for (idx, expected) in [(0, [188, 188, 188, 1]), (1, [30, 40, 50, 255])] {
+            let mirror = rt.page_channel_pixels(region.page, idx).unwrap().as_view();
+            for y in 0..3 {
+                assert_eq!(
+                    mirror.pixel_rgba(region.content.x + 1, region.content.y - 1 + y),
+                    expected
+                );
+            }
+        }
+    }
+    let mut rt = RuntimeAtlas::new(
+        opts.with_premultiplied_alpha(true)
+            .with_mask_secondary_channels(false),
+    )
+    .unwrap();
+    let h = rt.insert_channels(None, &channels).unwrap();
+    let r = rt.resolve(h).unwrap();
+    assert_eq!(
+        rt.page_channel_pixels(r.page, 1)
+            .unwrap()
+            .as_view()
+            .pixel_rgba(r.content.x + 1, r.content.y),
+        [0, 0, 0, 255]
+    );
+    let translucent = solid_rgba(3, 1, [255, 0, 0, 128]);
+    rt.update(h, PixelView::from_rgba8(3, 1, &translucent).unwrap())
+        .unwrap();
+    let cmds = rt.drain_updates();
+    assert!(
+        matches!(cmds.last(), Some(AtlasUpdate::Upload { pixels, .. })
+            if pixels.as_view().pixel_rgba(0, 0) == [188, 0, 0, 128])
+    );
+}
+
+#[test]
+fn compaction_retries_grown_size_when_initial_pages_exceed_limit() {
+    let small = Extent::new(8, 8).unwrap();
+    let grown = Extent::new(16, 16).unwrap();
+    let mut rt = RuntimeAtlas::new(RuntimeAtlasOptions {
+        page_size: small,
+        max_pages: Some(2),
+        spacing: Spacing::ZERO,
+        ..Default::default()
+    })
+    .unwrap();
+    let first = rt.allocate(small).unwrap();
+    let second = rt.allocate(small).unwrap();
+    let page = rt.resolve(first).unwrap().page;
+    rt.grow_page(page, grown).unwrap();
+    let third = rt.allocate(small).unwrap();
+    assert!(rt.pin(first));
+    assert_eq!(rt.stats().num_pages, 2);
+    assert_eq!(rt.compact().unwrap(), 3);
+    assert_eq!(rt.stats().num_pages, 1);
+    for handle in [first, second, third] {
+        assert_eq!(rt.resolve(handle).unwrap().page_size, grown);
+    }
+    assert!(rt.is_pinned(first));
+    assert_eq!(rt.evict_lru_immediate(3, 0), vec![second, third]);
+}
+
+#[test]
+fn dilation_rings_preserve_alpha_and_hdr_across_scratch_reuse() {
+    use tex_packer_core::sampling::{alpha_bleed_rgba_with_scratch, dilate_masked_channel};
+    use tex_packer_core::{BleedScratch, ChannelSemantic};
+    let mut scratch = BleedScratch::new();
+    let size = Extent::new(5, 1).unwrap();
+    for format in [
+        PixelFormat::Rgba8,
+        PixelFormat::Bgra8,
+        PixelFormat::Rgba16,
+        PixelFormat::Rgba16F,
+    ] {
+        let mut buf = PixelBuffer::new_zeroed(size, format, ColorSpace::Linear, 64).unwrap();
+        let peak = if format == PixelFormat::Rgba16F {
+            4.0
+        } else {
+            1.0
+        };
+        format.write_pixel_rgba_f32(buf.bytes_mut(), 0, [peak, 0., 0., 1.]);
+        format.write_pixel_rgba_f32(buf.bytes_mut(), 4, [0., 0., peak, 1.]);
+        alpha_bleed_rgba_with_scratch(&mut buf, 0, &mut scratch);
+        let center = buf.as_view().pixel_rgba_f32(2, 0);
+        assert_eq!(center[3], 0.);
+        assert_eq!(center[0], center[2]);
+        assert!((center[0] - peak * 0.5).abs() < 0.003);
+        dilate_masked_channel(
+            &mut buf,
+            ChannelSemantic::LinearData,
+            &[255, 0, 0, 0, 255],
+            0,
+            &mut scratch,
+        );
+        let center = buf.as_view().pixel_rgba_f32(2, 0);
+        assert_eq!(center[3], 1.);
+        assert_eq!(center[0], center[2]);
+    }
 }

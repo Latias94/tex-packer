@@ -1,5 +1,7 @@
 use egui::{CentralPanel, Color32, Pos2, Rect as EguiRect, Sense, Stroke, StrokeKind, Vec2};
-use tex_packer_core::Orientation;
+use tex_packer_core::sampling::{mip_extent_size, mip_rect_bounds};
+use tex_packer_core::{Orientation, Rect};
+use tex_packer_pipeline::GutterModeKind;
 
 use crate::app::TexPackerApp;
 
@@ -29,6 +31,7 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
         let page_index = page.index;
         let ch_index = app.current_channel;
         let mip_level = app.current_mip;
+        let mip_level_u32 = mip_level as u32;
 
         let Some(tex) = app.get_or_upload_page_texture(&ctx, page_index, ch_index, mip_level)
         else {
@@ -37,10 +40,12 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
 
         let (mip_w, mip_h) = app
             .mip_dimensions(page_index, ch_index, mip_level)
-            .unwrap_or((page.size.width(), page.size.height()));
+            .unwrap_or_else(|| {
+                mip_extent_size(page.size.width(), page.size.height(), mip_level_u32, false)
+            });
         let page_w = mip_w.max(1) as f32;
         let page_h = mip_h.max(1) as f32;
-        let mip_scale = (1u32 << mip_level) as f32;
+        let clamp_to_grid = app.manifest.sampling.gutter_mode == GutterModeKind::Clamp;
 
         // Handle fit-to-view request.
         if app.fit_requested {
@@ -107,17 +112,14 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
             StrokeKind::Outside,
         );
 
-        let to_screen_px = |px: u32, py: u32| -> Pos2 {
-            Pos2::new(
-                top_left.x + (px >> mip_level) as f32 * app.zoom,
-                top_left.y + (py >> mip_level) as f32 * app.zoom,
-            )
-        };
-        let to_screen_f = |px: f32, py: f32| -> Pos2 {
-            Pos2::new(
-                top_left.x + (px / mip_scale) * app.zoom,
-                top_left.y + (py / mip_scale) * app.zoom,
-            )
+        let to_screen_rect = |rect: Rect| -> EguiRect {
+            let m = mip_rect_bounds(rect, mip_level_u32, clamp_to_grid);
+            let min = Pos2::new(
+                top_left.x + m.x as f32 * app.zoom,
+                top_left.y + m.y as f32 * app.zoom,
+            );
+            let max = Pos2::new(min.x + m.w as f32 * app.zoom, min.y + m.h as f32 * app.zoom);
+            EguiRect::from_min_max(min, max)
         };
 
         // Click hit-test against regions on this page.
@@ -127,11 +129,7 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
             let mut hit = None;
             for r_idx in page.region_range() {
                 let reg = atlas.regions()[r_idx];
-                let r_min = to_screen_px(reg.content.x, reg.content.y);
-                let rw = (reg.content.w >> mip_level).max(1) as f32;
-                let rh = (reg.content.h >> mip_level).max(1) as f32;
-                let r_max = Pos2::new(r_min.x + rw * app.zoom, r_min.y + rh * app.zoom);
-                if EguiRect::from_min_max(r_min, r_max).contains(click_pos) {
+                if to_screen_rect(reg.content).contains(click_pos) {
                     hit = Some(r_idx);
                     break;
                 }
@@ -153,12 +151,8 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
             let alias_count = alias_slice.len();
 
             if app.overlays.show_allocation_rects {
-                let a_min = to_screen_px(reg.allocation.x, reg.allocation.y);
-                let aw = (reg.allocation.w >> mip_level).max(1) as f32;
-                let ah = (reg.allocation.h >> mip_level).max(1) as f32;
-                let a_max = Pos2::new(a_min.x + aw * app.zoom, a_min.y + ah * app.zoom);
                 painter.rect_stroke(
-                    EguiRect::from_min_max(a_min, a_max),
+                    to_screen_rect(reg.allocation),
                     0.0,
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(240, 180, 50, 150)),
                     StrokeKind::Inside,
@@ -166,11 +160,7 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
             }
 
             if app.overlays.show_content_rects || is_selected {
-                let c_min = to_screen_px(reg.content.x, reg.content.y);
-                let cw = (reg.content.w >> mip_level).max(1) as f32;
-                let ch = (reg.content.h >> mip_level).max(1) as f32;
-                let c_max = Pos2::new(c_min.x + cw * app.zoom, c_min.y + ch * app.zoom);
-                let c_rect = EguiRect::from_min_max(c_min, c_max);
+                let c_rect = to_screen_rect(reg.content);
                 let color = if is_selected {
                     Color32::from_rgb(255, 220, 60)
                 } else if app.overlays.highlight_aliases && alias_count > 1 {
@@ -208,12 +198,26 @@ pub fn render_viewport(app: &mut TexPackerApp, root_ui: &mut egui::Ui) {
                 let info = &atlas.sprite_infos()[first_si];
                 let crop = info.source.crop;
                 let crop_h = crop.h as f32;
+                let content_mip = mip_rect_bounds(reg.content, mip_level_u32, clamp_to_grid);
+                let scale_x = if reg.content.w > 0 {
+                    content_mip.w as f32 / reg.content.w as f32
+                } else {
+                    0.0
+                };
+                let scale_y = if reg.content.h > 0 {
+                    content_mip.h as f32 / reg.content.h as f32
+                } else {
+                    0.0
+                };
                 let map_local = |lx: f32, ly: f32| -> Pos2 {
                     let (ax, ay) = match reg.orientation {
                         Orientation::Upright => (lx, ly),
                         Orientation::Rotated90Cw => (crop_h - ly, lx),
                     };
-                    to_screen_f(reg.content.x as f32 + ax, reg.content.y as f32 + ay)
+                    Pos2::new(
+                        top_left.x + (content_mip.x as f32 + ax * scale_x) * app.zoom,
+                        top_left.y + (content_mip.y as f32 + ay * scale_y) * app.zoom,
+                    )
                 };
 
                 if app.overlays.show_polygons

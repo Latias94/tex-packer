@@ -993,6 +993,18 @@ impl PixelBuffer {
         }
     }
 
+    pub(crate) fn new_filled_f32(
+        size: Extent,
+        format: PixelFormat,
+        color_space: ColorSpace,
+        fill: [f32; 4],
+        max_bytes: usize,
+    ) -> Result<Self> {
+        let mut buf = Self::new_zeroed(size, format, color_space, max_bytes)?;
+        buf.fill_rgba_f32(fill);
+        Ok(buf)
+    }
+
     /// Allocates a buffer filled with a channel's default RGBA8 value, preserving exact
     /// 32768-centered flat normals (`[32768, 32768, 65535, 65535]`) for `Rgba16` tangent normals.
     pub(crate) fn new_channel_filled(

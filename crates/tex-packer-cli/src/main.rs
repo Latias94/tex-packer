@@ -12,7 +12,8 @@ use tex_packer_pipeline::{
     AtlasDiff, AtlasPreset, BuildMode, BuildReport, BuildRequest, CliOverrides, CompressionEffort,
     FindingKind, GpuCompression, KeyMode, MetadataFormat, ObjectiveKind, PageGroupMode,
     PageShapeKind, ProjectManifest, SearchTier, TextureFormat, UnpackOptions, advise_directory,
-    estimate_gpu_bytes, execute_build, generate_rust_bindings, infer_atlas_name, load_atlas_file,
+    canonicalize_clean, estimate_gpu_bytes, execute_build, generate_rust_bindings,
+    infer_atlas_name, load_atlas_file, nearest_existing_ancestor, normalize_path_key,
     path_is_within, unpack_atlas, write_rust_bindings_file,
 };
 
@@ -957,12 +958,7 @@ fn run(cli: Cli) -> Result<i32> {
             if proj.build.cache_dir.is_none() {
                 proj.build.cache_dir = Some(PathBuf::from(".tex-packer-cache"));
             }
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create parent directory for '{}'", path.display()))?;
-            }
-            let toml_text = proj.to_toml_pretty()?;
-            std::fs::write(&path, toml_text)
+            proj.save_atomic(&path, &[])
                 .with_context(|| format!("write '{}'", path.display()))?;
             if !as_json {
                 println!("Created manifest at {}", path.display());
@@ -1023,16 +1019,12 @@ fn run_advise(
                 }
             })
             .unwrap_or_else(|| cwd.clone());
-        if let Some(parent) = manifest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("create parent directory for '{}'", manifest_path.display())
-            })?;
-        }
         let mut rebased = report.recommended_manifest.rebase_paths(&cwd, &target_dir);
         if rebased.build.cache_dir.is_none() {
             rebased.build.cache_dir = Some(PathBuf::from(".tex-packer-cache"));
         }
-        std::fs::write(manifest_path, rebased.to_toml_pretty()?)
+        rebased
+            .save_atomic(manifest_path, &[])
             .with_context(|| format!("write manifest to '{}'", manifest_path.display()))?;
     }
 
@@ -1149,25 +1141,26 @@ fn run_watch(
     debounce_ms: u64,
     as_json: bool,
 ) -> Result<()> {
-    let manifest_abs = std::fs::canonicalize(manifest_path)
-        .with_context(|| format!("resolve manifest '{}'", manifest_path.display()))?;
+    let manifest_abs = canonicalize_clean(manifest_path);
+    if !manifest_abs.is_file() {
+        bail!("manifest '{}' does not exist", manifest_path.display());
+    }
+    let manifest_key = normalize_path_key(&manifest_abs);
 
-    let do_build = || -> Result<(ProjectManifest, PathBuf, PathBuf)> {
-        let (proj, base_dir) = load_manifest_with_overrides(&manifest_abs, overrides.clone())?;
-        let report = execute_build(BuildRequest {
-            manifest: &proj,
-            base_dir: &base_dir,
-            dry_run: false,
-            cancel: None,
-            preloaded_assets: None,
-            retain_rendered_pages: false,
-        })?;
-        print_build_report(&report, as_json)?;
-        Ok((proj, base_dir, report.output_dir))
+    let (mut current_proj, mut base_dir) =
+        load_manifest_with_overrides(&manifest_abs, overrides.clone())?;
+    let resolve_out = |proj: &ProjectManifest, bd: &Path| -> PathBuf {
+        if proj.output.dir.is_absolute() {
+            proj.output.dir.clone()
+        } else {
+            bd.join(&proj.output.dir)
+        }
     };
+    let mut out_dir = resolve_out(&current_proj, &base_dir);
+    let mut last_written_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    let (mut current_proj, mut base_dir, mut out_dir) = do_build()?;
-
+    // Install filesystem watches BEFORE running the initial build so an initial asset/missing-dir
+    // error still recovers automatically once the user fixes or adds the missing file!
     let (tx, rx) = mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
         let _ = tx.send(res);
@@ -1192,21 +1185,27 @@ fn run_watch(
             } else {
                 bd.join(&src.root)
             };
-            if root.exists() {
-                let mode = if src.recursive {
+            let (watch_target, mode) = if root.exists() {
+                let m = if src.recursive {
                     RecursiveMode::Recursive
                 } else {
                     RecursiveMode::NonRecursive
                 };
-                desired
-                    .entry(root)
-                    .and_modify(|m| {
-                        if mode == RecursiveMode::Recursive {
-                            *m = RecursiveMode::Recursive;
-                        }
-                    })
-                    .or_insert(mode);
-            }
+                (root, m)
+            } else if let Some(ancestor) = nearest_existing_ancestor(&root) {
+                // Watch nearest existing ancestor recursively so creating the missing source root triggers recovery.
+                (ancestor, RecursiveMode::Recursive)
+            } else {
+                continue;
+            };
+            desired
+                .entry(watch_target)
+                .and_modify(|m| {
+                    if mode == RecursiveMode::Recursive {
+                        *m = RecursiveMode::Recursive;
+                    }
+                })
+                .or_insert(mode);
         }
         // Unwatch removed or mode-changed roots first.
         let stale: Vec<PathBuf> = watched
@@ -1230,6 +1229,29 @@ fn run_watch(
 
     sync_watches(&mut watcher, &mut watched, &current_proj, &base_dir)?;
 
+    let run_build_once = |proj: &ProjectManifest, bd: &Path| -> Result<(PathBuf, Vec<PathBuf>)> {
+        let report = execute_build(BuildRequest {
+            manifest: proj,
+            base_dir: bd,
+            dry_run: false,
+            cancel: None,
+            preloaded_assets: None,
+            retain_rendered_pages: false,
+        })?;
+        print_build_report(&report, as_json)?;
+        Ok((report.output_dir, report.written_files))
+    };
+
+    match run_build_once(&current_proj, &base_dir) {
+        Ok((od, written)) => {
+            out_dir = od;
+            last_written_keys = written.iter().map(|p| normalize_path_key(p)).collect();
+        }
+        Err(err) => {
+            eprintln!("[WATCH ERROR] initial build failed (watching for fixes): {err:#}");
+        }
+    }
+
     if !as_json {
         println!(
             "Watching {} path(s) (debounce {} ms). Press Ctrl+C to stop.",
@@ -1240,7 +1262,14 @@ fn run_watch(
 
     let settle = Duration::from_millis(debounce_ms.max(20));
     while let Ok(event_res) = rx.recv() {
-        if !is_relevant_event(&event_res, &out_dir, &current_proj, &base_dir) {
+        if !is_relevant_event(
+            &event_res,
+            &manifest_key,
+            &out_dir,
+            &current_proj,
+            &base_dir,
+            &last_written_keys,
+        ) {
             continue;
         }
         // Coalesce ONLY relevant burst events until quiet for `settle`.
@@ -1248,7 +1277,14 @@ fn run_watch(
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             match rx.recv_timeout(remaining) {
                 Ok(next_res) => {
-                    if is_relevant_event(&next_res, &out_dir, &current_proj, &base_dir) {
+                    if is_relevant_event(
+                        &next_res,
+                        &manifest_key,
+                        &out_dir,
+                        &current_proj,
+                        &base_dir,
+                        &last_written_keys,
+                    ) {
                         deadline = Instant::now() + settle;
                     }
                 }
@@ -1256,18 +1292,29 @@ fn run_watch(
             }
         }
 
-        match do_build() {
-            Ok((proj, bd, od)) => {
+        // Reload manifest and sync watches BEFORE executing build so pointing at a new source
+        // directory immediately starts watching it even if its first build errors!
+        match load_manifest_with_overrides(&manifest_abs, overrides.clone()) {
+            Ok((proj, bd)) => {
                 current_proj = proj;
                 base_dir = bd;
-                out_dir = od;
+                out_dir = resolve_out(&current_proj, &base_dir);
                 if let Err(err) = sync_watches(&mut watcher, &mut watched, &current_proj, &base_dir)
                 {
                     eprintln!("[WATCH WARN] failed to update watched paths: {err:#}");
                 }
+                match run_build_once(&current_proj, &base_dir) {
+                    Ok((od, written)) => {
+                        out_dir = od;
+                        last_written_keys = written.iter().map(|p| normalize_path_key(p)).collect();
+                    }
+                    Err(err) => {
+                        eprintln!("[WATCH ERROR] {err:#}");
+                    }
+                }
             }
             Err(err) => {
-                eprintln!("[WATCH ERROR] {err:#}");
+                eprintln!("[WATCH ERROR] manifest reload failed: {err:#}");
             }
         }
     }
@@ -1276,9 +1323,11 @@ fn run_watch(
 
 fn is_relevant_event(
     res: &notify::Result<notify::Event>,
+    manifest_key: &str,
     out_dir: &Path,
     proj: &ProjectManifest,
     base_dir: &Path,
+    last_written_keys: &std::collections::HashSet<String>,
 ) -> bool {
     let Ok(ev) = res else {
         return false;
@@ -1293,8 +1342,25 @@ fn is_relevant_event(
             base_dir.join(c)
         }
     });
+    let out_overlaps_source = proj.sources.iter().any(|s| {
+        let root = if s.root.is_absolute() {
+            s.root.clone()
+        } else {
+            base_dir.join(&s.root)
+        };
+        path_is_within(out_dir, &root) || path_is_within(&root, out_dir)
+    });
     ev.paths.iter().any(|p| {
-        if path_is_within(p, out_dir) {
+        let pk = normalize_path_key(p);
+        if pk == manifest_key {
+            return true;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && (name == ".tex-packer.lock"
+                || name == ".tex-packer-tx.json"
+                || name.starts_with(".tex-packer-tmp-")
+                || name.starts_with(".tex-packer-bak-"))
+        {
             return false;
         }
         if let Some(cc) = &cache_dir
@@ -1302,7 +1368,7 @@ fn is_relevant_event(
         {
             return false;
         }
-        true
+        !(path_is_within(p, out_dir) && (!out_overlaps_source || last_written_keys.contains(&pk)))
     })
 }
 

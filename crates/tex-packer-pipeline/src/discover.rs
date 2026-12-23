@@ -33,6 +33,22 @@ use crate::manifest::{
     ChannelConfig, GridSliceConfig, KeyMode, PageGroupMode, ProjectManifest, SourceSection,
     SpriteRule,
 };
+pub use crate::paths::{normalize_path_key, path_is_within};
+use crate::paths::{normalize_rel_path, resolve_path};
+
+const MAX_EXPANDED_SPRITES_PER_SOURCE: usize = 65_536;
+const MAX_ANIMATION_FRAME_REFS: usize = 262_144;
+
+#[inline]
+fn is_internal_staging_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    name == ".tex-packer.lock"
+        || name == ".tex-packer-tx.json"
+        || name.starts_with(".tex-packer-tmp-")
+        || name.starts_with(".tex-packer-bak-")
+}
 
 /// Optional per-sprite sidecar metadata file (`<stem>.meta.toml`).
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -400,6 +416,9 @@ pub fn discover_sprites(
                 })?;
                 if entry.file_type().is_file() {
                     let path = entry.into_path();
+                    if is_internal_staging_file(&path) {
+                        continue;
+                    }
                     let rel = normalize_rel_path(&root, &path);
                     if include_set.is_match(&rel) && !exclude_set.is_match(&rel) {
                         matched_files.push(path);
@@ -606,7 +625,7 @@ pub fn decode_sprites(
             }
 
             if item.is_aseprite {
-                return decode_aseprite_item(item, &channel_specs, max_buffer_bytes);
+                return decode_aseprite_item(item, &channel_specs, max_buffer_bytes, cancel);
             }
 
             let mut buffers: Vec<Option<Arc<PixelBuffer>>> =
@@ -653,6 +672,9 @@ pub fn decode_sprites(
                         } else {
                             spec.format
                         };
+                        let luma_to_red = ch_idx == 0
+                            && matches!(spec.format, PixelFormat::R8 | PixelFormat::R16)
+                            && decode_fmt != spec.format;
                         let is_normal = spec.semantic.normal_rotation().is_some();
 
                         // Strip `.9.png` guide border only when THIS file itself is a `.9.png` and
@@ -669,6 +691,7 @@ pub fn decode_sprites(
                                 decode_fmt,
                                 spec.semantic.color_space(),
                                 is_normal,
+                                luma_to_red,
                                 max_buffer_bytes,
                             )?;
                             if full_buf.width() < 3 || full_buf.height() < 3 {
@@ -695,6 +718,7 @@ pub fn decode_sprites(
                                 decode_fmt,
                                 spec.semantic.color_space(),
                                 is_normal,
+                                luma_to_red,
                                 max_buffer_bytes,
                             )?;
                             (full_buf, None)
@@ -735,6 +759,7 @@ pub fn decode_sprites(
                     &source_paths,
                     auto_nine_slice,
                     max_buffer_bytes,
+                    cancel,
                 );
             }
 
@@ -776,6 +801,30 @@ pub fn decode_sprites(
 
     if sprites.is_empty() {
         return Err(PipelineError::NoInputsFound);
+    }
+
+    // Resolve any 32-bit hash collisions among distinct page-group labels deterministically
+    // while keeping order-independent stable IDs in the collision-free common case.
+    let mut distinct_labels: Vec<String> = sprites
+        .iter()
+        .filter_map(|s| s.page_group_label.clone())
+        .collect();
+    distinct_labels.sort();
+    distinct_labels.dedup();
+    let mut id_to_label: HashMap<u32, String> = HashMap::with_capacity(distinct_labels.len());
+    let mut label_to_id: HashMap<String, u32> = HashMap::with_capacity(distinct_labels.len());
+    for label in distinct_labels {
+        let mut id = stable_page_group_id(&label);
+        while id == 0 || id_to_label.contains_key(&id) {
+            id = id.wrapping_add(1);
+        }
+        id_to_label.insert(id, label.clone());
+        label_to_id.insert(label, id);
+    }
+    for s in &mut sprites {
+        if let Some(ref label) = s.page_group_label {
+            s.page_group = label_to_id.get(label).copied();
+        }
     }
 
     let mut set_hasher = blake3::Hasher::new();
@@ -1030,6 +1079,7 @@ fn decode_aseprite_item(
     item: &DiscoveredSprite,
     channel_specs: &[ChannelSpec],
     max_buffer_bytes: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<DecodedSprite>, Vec<DiscoveredAnimation>)> {
     let raw_bytes = std::fs::read(&item.primary_path).map_err(|source| PipelineError::Io {
         path: item.primary_path.clone(),
@@ -1085,7 +1135,10 @@ fn decode_aseprite_item(
             }
             let is_normal = spec.semantic.normal_rotation().is_some();
             let mut bufs = Vec::with_capacity(frame_count);
-            for f in sec_doc.frames {
+            for (f_idx, f) in sec_doc.frames.into_iter().enumerate() {
+                if (f_idx & 31) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(PipelineError::Cancelled);
+                }
                 let converted = if spec.format == PixelFormat::Rgba8 {
                     f.buffer
                 } else {
@@ -1095,6 +1148,7 @@ fn decode_aseprite_item(
                         spec.format,
                         spec.semantic.color_space(),
                         is_normal,
+                        false,
                         max_buffer_bytes,
                     )?
                 };
@@ -1109,6 +1163,7 @@ fn decode_aseprite_item(
                 spec.format,
                 spec.semantic.color_space(),
                 spec.semantic.normal_rotation().is_some(),
+                false,
                 max_buffer_bytes,
             )?;
             if buf.size() != expected_size {
@@ -1147,6 +1202,9 @@ fn decode_aseprite_item(
     let mut frame_keys = Vec::with_capacity(frame_count);
     let mut sprites = Vec::with_capacity(frame_count);
     for (idx, frame) in doc.frames.into_iter().enumerate() {
+        if (idx & 31) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(PipelineError::Cancelled);
+        }
         let fkey = if frame_count == 1 {
             item.key.clone()
         } else {
@@ -1155,7 +1213,9 @@ fn decode_aseprite_item(
 
         let primary_spec = &channel_specs[0];
         let decode_fmt = primary_decode_format(primary_spec.format, true);
-        let primary_buf = if decode_fmt == PixelFormat::Rgba8 {
+        let luma_to_red = matches!(primary_spec.format, PixelFormat::R8 | PixelFormat::R16)
+            && decode_fmt != primary_spec.format;
+        let primary_buf = if decode_fmt == PixelFormat::Rgba8 && !luma_to_red {
             frame.buffer
         } else {
             let dyn_img = image::DynamicImage::ImageRgba8(frame.buffer.to_rgba_image());
@@ -1164,6 +1224,7 @@ fn decode_aseprite_item(
                 decode_fmt,
                 primary_spec.semantic.color_space(),
                 primary_spec.semantic.normal_rotation().is_some(),
+                luma_to_red,
                 max_buffer_bytes,
             )?
         };
@@ -1193,7 +1254,21 @@ fn decode_aseprite_item(
 
     let mut anims = Vec::new();
     if !tags.is_empty() {
+        let mut total_refs = 0usize;
         for tag in &tags {
+            let tag_len = tag
+                .to_frame
+                .saturating_sub(tag.from_frame)
+                .saturating_add(1);
+            total_refs = total_refs.saturating_add(tag_len);
+            if total_refs > MAX_ANIMATION_FRAME_REFS {
+                return Err(PipelineError::Decode {
+                    path: item.primary_path.clone(),
+                    reason: format!(
+                        "Aseprite animation tag frame references ({total_refs}) exceed safety cap ({MAX_ANIMATION_FRAME_REFS})"
+                    ),
+                });
+            }
             let clip_name = if tags.len() == 1 && tag.name == item.key {
                 tag.name.clone()
             } else {
@@ -1233,6 +1308,7 @@ fn slice_grid_item(
     source_paths: &[PathBuf],
     default_nine_slice: Option<[u32; 4]>,
     max_buffer_bytes: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<DecodedSprite>, Vec<DiscoveredAnimation>)> {
     let primary = full_channels[0]
         .as_ref()
@@ -1261,15 +1337,37 @@ fn slice_grid_item(
         });
     }
 
+    let cols = ((pw - grid.margin - tw) / step_x) as usize + 1;
+    let rows = ((ph - grid.margin - th) / step_y) as usize + 1;
+    let max_candidate_tiles = cols
+        .checked_mul(rows)
+        .ok_or_else(|| PipelineError::Decode {
+            path: item.primary_path.clone(),
+            reason: "grid candidate tile count overflow".into(),
+        })?;
+    if !grid.skip_empty && max_candidate_tiles > MAX_EXPANDED_SPRITES_PER_SOURCE {
+        return Err(PipelineError::Decode {
+            path: item.primary_path.clone(),
+            reason: format!(
+                "grid slicing produces {max_candidate_tiles} tiles exceeding safety cap ({MAX_EXPANDED_SPRITES_PER_SOURCE})"
+            ),
+        });
+    }
+
     let default_group = item.group_animations.then(|| format!("sheet:{}", item.key));
 
     let mut sprites = Vec::new();
     let mut anim_frames = Vec::new();
     let mut tile_idx = 0usize;
+    let mut cumulative_tile_bytes: u128 = 0;
+    let tile_budget = (max_buffer_bytes as u128).saturating_mul(4);
     let tile_ext = Extent::new(tw, th)?;
 
     let mut y = grid.margin;
     while y.saturating_add(th) <= ph {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(PipelineError::Cancelled);
+        }
         let mut x = grid.margin;
         while x.saturating_add(tw) <= pw {
             let pview = primary.as_view();
@@ -1285,12 +1383,34 @@ fn slice_grid_item(
                 }
             }
             if !is_empty {
+                if tile_idx >= MAX_EXPANDED_SPRITES_PER_SOURCE {
+                    return Err(PipelineError::Decode {
+                        path: item.primary_path.clone(),
+                        reason: format!(
+                            "grid slicing exceeded safety cap of {MAX_EXPANDED_SPRITES_PER_SOURCE} non-empty tiles"
+                        ),
+                    });
+                }
                 let key = format!("{}_{tile_idx}", item.key);
                 let mut ch_tiles = Vec::with_capacity(full_channels.len());
                 for buf_opt in full_channels {
                     match buf_opt {
                         None => ch_tiles.push(None),
                         Some(buf) => {
+                            let tile_bytes = (tw as u128)
+                                * (th as u128)
+                                * (buf.format().bytes_per_pixel() as u128);
+                            cumulative_tile_bytes =
+                                cumulative_tile_bytes.saturating_add(tile_bytes);
+                            if cumulative_tile_bytes > tile_budget {
+                                return Err(
+                                    tex_packer_core::TexPackerError::AllocationLimitExceeded {
+                                        requested: cumulative_tile_bytes,
+                                        limit: max_buffer_bytes,
+                                    }
+                                    .into(),
+                                );
+                            }
                             let cropped = crop_pixel_buffer(buf, x, y, tile_ext, max_buffer_bytes)?;
                             ch_tiles.push(Some(Arc::new(cropped)));
                         }
@@ -1496,6 +1616,7 @@ fn convert_dynamic_image(
     format: PixelFormat,
     color_space: ColorSpace,
     is_tangent_normal: bool,
+    luma_to_red: bool,
     max_buffer_bytes: usize,
 ) -> Result<PixelBuffer> {
     let extent = Extent::new(img.width(), img.height())?;
@@ -1507,6 +1628,40 @@ fn convert_dynamic_image(
             limit: max_buffer_bytes,
         }
         .into());
+    }
+
+    // When targeting single-channel R8/R16 while retaining source alpha in an intermediate
+    // RGBA8/RGBA16 buffer, compute the exact same Rec.601 luminance used by `to_luma8`/`to_luma16`
+    // and store it in R so RGB and opaque-RGBA inputs produce bit-identical R8/R16 outputs.
+    if luma_to_red {
+        match format {
+            PixelFormat::Rgba8 => {
+                let la = img.to_luma_alpha8();
+                let raw = la.as_raw();
+                let mut out =
+                    Vec::with_capacity((extent.width() as usize) * (extent.height() as usize) * 4);
+                for px in raw.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+                return Ok(PixelBuffer::from_raw(extent, format, color_space, out)?);
+            }
+            PixelFormat::Rgba16 => {
+                let la = img.to_luma_alpha16();
+                let raw = la.as_raw();
+                let mut out =
+                    Vec::with_capacity((extent.width() as usize) * (extent.height() as usize) * 8);
+                for px in raw.as_chunks::<2>().0 {
+                    let l = px[0].to_le_bytes();
+                    let a = px[1].to_le_bytes();
+                    out.extend_from_slice(&l);
+                    out.extend_from_slice(&l);
+                    out.extend_from_slice(&l);
+                    out.extend_from_slice(&a);
+                }
+                return Ok(PixelBuffer::from_raw(extent, format, color_space, out)?);
+            }
+            _ => {}
+        }
     }
 
     // Preserve exact 128 (8-bit) / 32768 (16-bit) / 0.5 (16F) flat-normal centers when
@@ -1596,14 +1751,6 @@ fn build_glob_set(patterns: &[String]) -> Result<GlobSet> {
         pattern: patterns.join(","),
         reason: err.to_string(),
     })
-}
-
-pub(crate) fn resolve_path(base_dir: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        base_dir.join(path)
-    }
 }
 
 /// Exhaustive partition of matched source files into primary sprites and secondary-channel
@@ -1762,94 +1909,6 @@ fn normalized_stem(path: &Path, parse_nine_patch: bool) -> Option<String> {
     } else {
         Some(stem)
     }
-}
-
-/// Builds a comparison key using best-effort canonicalization of the path or
-/// its nearest existing ancestor. Uses forward slashes, strips the verbatim
-/// prefix, and folds ASCII case on Windows. Lossy Unicode conversion makes
-/// this key unsuitable for reconstructing the original filesystem path.
-pub fn normalize_path_key(path: &Path) -> String {
-    let resolved = canonicalize_best_effort(path);
-    let mut s = resolved.to_string_lossy().replace('\\', "/");
-    if let Some(stripped) = s.strip_prefix("//?/") {
-        s = stripped.to_string();
-    }
-    while s.len() > 1 && s.ends_with('/') {
-        s.pop();
-    }
-    #[cfg(windows)]
-    {
-        s.make_ascii_lowercase();
-    }
-    s
-}
-
-/// Returns `true` when `path` equals `dir` or resides strictly underneath `dir`, using
-/// [`normalize_path_key`] so Windows `\\?\` verbatim prefixes, case differences, and
-/// nonexistent/deleted leaf files compare accurately without sibling-prefix false positives.
-///
-/// ```
-/// use std::path::Path;
-/// use tex_packer_pipeline::path_is_within;
-///
-/// let pages = Path::new("atlas-output");
-/// assert!(path_is_within(pages, pages));
-/// assert!(path_is_within(&pages.join("ui_0.png"), pages));
-/// assert!(!path_is_within(Path::new("atlas-output-old"), pages));
-/// ```
-pub fn path_is_within(path: &Path, dir: &Path) -> bool {
-    let p = normalize_path_key(path);
-    let d = normalize_path_key(dir);
-    if p == d {
-        return true;
-    }
-    if d == "/" {
-        return p.starts_with('/');
-    }
-    p.starts_with(&d) && p.as_bytes().get(d.len()) == Some(&b'/')
-}
-
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(path) {
-        return c;
-    }
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let mut tail = Vec::new();
-    let mut cur = abs.as_path();
-    while !cur.exists() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_os_string());
-        } else {
-            break;
-        }
-        match cur.parent() {
-            Some(p) if !p.as_os_str().is_empty() => cur = p,
-            _ => break,
-        }
-    }
-    let mut base = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
-    for part in tail.into_iter().rev() {
-        base.push(part);
-    }
-    base
-}
-
-fn normalize_rel_path(root: &Path, path: &Path) -> String {
-    let rel = if root.is_file() {
-        path.file_name().map(Path::new).unwrap_or(path)
-    } else {
-        path.strip_prefix(root).unwrap_or(path)
-    };
-    rel.components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 fn compute_sprite_key(source: &SourceSection, root: &Path, path: &Path) -> Result<String> {

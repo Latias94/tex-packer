@@ -9,9 +9,9 @@ GPU-aware texture atlas core over [`tex-packer-layout`](https://crates.io/crates
 
 - **Borrowed zero-copy `PixelView<'a>` across 8-bit, 16-bit & HDR**: Supports `R8`, `Rg8`, `Rgb8`, `Rgba8`, `Bgra8`, `R16`, `Rgba16`, and `Rgba16F` (pure-Rust IEEE-754 binary16 `f16_to_f32` / `f32_to_f16`).
 - **Engine-grade PBR sampling**: Linear-light alpha bleeding with configurable threshold, secondary PBR channel silhouette dilation & primary-alpha-weighted mipmap chains (`mask_secondary_channels`), premultiplied alpha, LCM GPU block alignment, and explicit `NormalRotation::{Disallow, SwizzleDirectX, SwizzleOpenGl, Preserve}` conventions with exact `128`/`32768` flat-center symmetry.
-- **Ready-to-render geometry & animation metadata**: `SpriteView::{uv_quad, trimmed_pivot, trimmed_nine_slice, polygon_mesh}`, tight convex-hull polygon extraction (`PolygonOptions::inflate_px`), first-class `AnimationClip`s, and `ChannelTextureBinding` + `GpuTextureFormat` for exact block-compressed VRAM reporting.
+- **Ready-to-render geometry, O(1) indexing & animation metadata**: `Atlas::sprite_at`, borrowed `AtlasIndex<'a>` (`Atlas::build_index`), `SpriteView::{uv_quad, trimmed_pivot, trimmed_nine_slice, polygon_mesh}`, tight convex-hull polygon extraction (`PolygonOptions::inflate_px`), first-class `AnimationClip`s, and `ChannelTextureBinding` + `GpuTextureFormat` for exact block-compressed VRAM reporting.
 - **Zero-dependency compact binary `TPAT` v1**: `Atlas::to_bytes` / `Atlas::from_bytes` works even under `--no-default-features --target wasm32-unknown-unknown`, alongside optional Native Schema v4 JSON and TexturePacker Hash/Array exporters (`serde` feature).
-- **Dynamic GPU `RuntimeAtlas`**: Generational `Handle`, `AtlasUpdate` GPU command stream, lazy in-place `grow_page` (`ResizePage`), frame-clock LRU eviction, synchronized multi-channel PBR pages, and `WGPU_COPY_BYTES_PER_ROW_ALIGNMENT` row-padding helpers.
+- **Dynamic GPU `RuntimeAtlas`**: Generational `Handle`, `AtlasUpdate` GPU command stream, lazy in-place `grow_page` (`ResizePage`), entry pinning (`pin`/`unpin`), `BTreeSet`-backed O(k log N) LRU eviction, optional runtime alpha-bleed/premultiply preprocessing, synchronized multi-channel PBR pages, and `WGPU_COPY_BYTES_PER_ROW_ALIGNMENT` row-padding helpers.
 
 ## Example
 

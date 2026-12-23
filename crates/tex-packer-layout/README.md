@@ -14,7 +14,7 @@ Pure `#![no_std]` + `alloc` 2D rectangle packing and dynamic 2D atlas allocator 
   - `Balanced`: `Fast` + multi-sort true maximal `MaxRects` + repaired `Skyline+WasteMap` + discrete non-monotonic-safe page-size search
   - `Thorough`: `Balanced` + `GlobalBestMaxRects` + Filtered Beam Search (`FBS+COA`) + `ContactPoint`
   - `Insane`: `Thorough` + bounded fixed-seed parallel ILS sequence optimization
-- **Token-owned dynamic 2D allocators with in-place `grow()`**: `BucketedShelfAllocator`, `SplitTreeGuillotineAllocator`, and `QuadtreeBuddyAllocator` returning instance-scoped opaque `AllocToken` handles consumed on `deallocate`, plus zero-invalidation `grow(new_size)` for lazy GPU glyph atlases.
+- **Token-owned dynamic 2D allocators with in-place `grow()` & seeded `MaxRects`**: `BucketedShelfAllocator`, `SplitTreeGuillotineAllocator`, and `QuadtreeBuddyAllocator` returning instance-scoped opaque `AllocToken` handles consumed on `deallocate`, zero-invalidation `grow(new_size)` for lazy GPU glyph atlases, and `MaxRectsFreeSpace` for incremental page packing around pre-placed obstacles.
 
 ## Example
 

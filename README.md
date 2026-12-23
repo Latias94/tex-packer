@@ -5,7 +5,7 @@
 [![docs.rs](https://docs.rs/tex-packer-core/badge.svg)](https://docs.rs/tex-packer-core)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-A deterministic, GPU-aware texture atlas toolchain for Rust (`0.6.x` architecture): zero-dependency `#![no_std]` 2D layout kernel, 8/16-bit & HDR PBR compositing core, dynamic runtime GPU atlas, declarative incremental compiler, CLI, and `wgpu` desktop Inspector.
+A deterministic, GPU-aware texture atlas toolchain for Rust (`0.7.x` architecture): zero-dependency `#![no_std]` 2D layout kernel, 8/16-bit & HDR PBR compositing core, dynamic runtime GPU atlas, declarative incremental compiler, CLI, and `wgpu` desktop Inspector.
 
 ![tex-packer Desktop Inspector packing 120 sprites at 94.92% fill efficiency in 47 ms](screenshots/gui-overview.png)
 
@@ -16,7 +16,7 @@ Most sprite packers treat texture atlasing as a 2D bin-packing puzzle and leave 
 - **Zero-guesswork presets & live diagnostics**: Run `tex-packer advise ./sprites` or pick from 6 engine-contract presets (`quad-2d`, `sprite-2d`, `pixel-art`, `mip-2d`, `pbr-multi`, `fast-dev`) instead of tuning 25 interacting knobs.
 - **Engine-grade GPU sampling & PBR fidelity**: Linear-light alpha bleeding with configurable threshold, secondary PBR silhouette dilation + primary-alpha-weighted mipmaps (`Albedo` + `Normal` + `ORM` + `Emissive`), explicit `DirectX` / `OpenGL` / `Preserve` 90° normal rotation conventions with exact `128`/`32768` flat-center symmetry, and 16-bit (`R16`, `Rgba16`) + HDR half-float (`Rgba16F`) pipelines.
 - **Native GPU delivery & zero-dep runtime loading**: Single-file **KTX2 v2.0 `Texture2DArray`** with pure-Rust deterministic **BC4 / BC5 / BC6H / BC7** block compression, typed Rust `SpriteId` + `AnimationId` codegen, and a zero-dependency compact binary **`TPAT` v1** format that decodes directly on `wasm32-unknown-unknown`.
-- **Co-page flipbooks & runtime glyph growth**: Keep animation frames together on one page (`page_group`), and lazily grow runtime CJK glyph / streaming PBR atlases in place (`512² → 1024² → 2048²`) without invalidating live handles or UVs.
+- **Co-page flipbooks & runtime glyph growth**: Keep animation frames together on one page (`page_group`), look up sprites/bindings in O(1) via `AtlasIndex` / `Atlas::sprite_at`, and lazily grow runtime CJK glyph or streaming PBR atlases in place (`512² → 1024² → 2048²`) with entry pinning (`pin`/`unpin`), O(k log N) LRU eviction, and zero stale gap ghosts.
 
 ![tex-packer Inspector showing multi-channel PBR, 4-level mipmaps, pixel-exact deduplication, and tight convex-hull polygon overlays](screenshots/gui-pbr-polygons.png)
 
@@ -288,7 +288,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - [Architecture Decision Record (ADR-0001)](docs/adr/0001-v0-4-rebirth-architecture.md)
 - [Migration Guide: v0.3 → v0.4](docs/migrations/v0.4.md)
 - [Release Runbook](docs/releasing.md)
-- [Changelog & v0.5 → v0.6 Migration Notes](CHANGELOG.md)
+- [Changelog & Upgrade Guides](CHANGELOG.md)
 - JSON Schemas: [Native v4](schemas/tex-packer-atlas-document-v4.schema.json) · [TexturePacker Hash](schemas/tex-packer-atlas-hash.schema.json) · [TexturePacker Array](schemas/tex-packer-atlas-array.schema.json)
 
 ## Verification Gates

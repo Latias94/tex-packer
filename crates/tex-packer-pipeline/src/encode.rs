@@ -9,8 +9,11 @@
 //! The premultiplied-alpha flag describes pixels already rendered in that mode.
 //! It does not apply a second multiplication.
 
-use std::io::Cursor;
-use std::process::Command;
+use std::io::{Cursor, Read};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use image::ImageEncoder;
 use tex_packer_core::{
@@ -359,6 +362,7 @@ pub fn encode_ktx2(page: &RenderedPage, premultiplied_alpha: bool) -> Result<Vec
         CompressionEffort::Balanced,
         premultiplied_alpha,
         false,
+        None,
     )?
     .bytes)
 }
@@ -367,8 +371,8 @@ pub fn encode_ktx2(page: &RenderedPage, premultiplied_alpha: bool) -> Result<Vec
 /// (`BC4`, `BC5`, `BC6H`, `BC7`, `Auto`, or external `toktx` `UASTC` / `ASTC 4×4`).
 ///
 /// Incompatible channel and codec choices fail. Explicit BC6H also rejects
-/// non-opaque alpha because it stores RGB only. Automatic compression preserves
-/// non-opaque HDR color by keeping the channel uncompressed.
+/// non-opaque alpha or negative/non-finite RGB because `BC6H_UF16` is unsigned RGB only.
+/// Automatic compression preserves non-opaque or signed HDR data by keeping the channel uncompressed.
 pub fn encode_ktx2_with_compression(
     page: &RenderedPage,
     semantic: ChannelSemantic,
@@ -383,6 +387,7 @@ pub fn encode_ktx2_with_compression(
         effort,
         premultiplied_alpha,
         false,
+        None,
     )?
     .bytes)
 }
@@ -407,6 +412,7 @@ pub fn encode_ktx2_array(
         effort,
         premultiplied_alpha,
         true,
+        None,
     )?
     .bytes)
 }
@@ -417,6 +423,7 @@ pub(crate) fn encode_ktx2_array_textured(
     compression: GpuCompression,
     effort: CompressionEffort,
     premultiplied_alpha: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<EncodedTexture> {
     encode_ktx2_layers(
         pages,
@@ -425,6 +432,7 @@ pub(crate) fn encode_ktx2_array_textured(
         effort,
         premultiplied_alpha,
         true,
+        cancel,
     )
 }
 
@@ -435,6 +443,7 @@ fn encode_ktx2_layers(
     effort: CompressionEffort,
     premultiplied_alpha: bool,
     as_array: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<EncodedTexture> {
     let Some(first_page) = pages.first() else {
         return Err(PipelineError::Encode {
@@ -558,7 +567,13 @@ fn encode_ktx2_layers(
                 reason: "external toktx UASTC/ASTC4x4 compression currently supports per-page KTX2; use `compression = \"auto\"` / `bc7`/`bc5`/`bc4`/`bc6h` for KTX2 Texture2DArray".into(),
             });
         }
-        let bytes = encode_ktx2_via_toktx(first_page, semantic, compression, premultiplied_alpha)?;
+        let bytes = encode_ktx2_via_toktx(
+            first_page,
+            semantic,
+            compression,
+            premultiplied_alpha,
+            cancel,
+        )?;
         let fallback_gpu = match (compression, cs) {
             (GpuCompression::Uastc, _) => GpuTextureFormat::Uastc,
             (GpuCompression::Astc4x4, ColorSpace::Srgb) => GpuTextureFormat::Astc4x4Srgb,
@@ -574,9 +589,11 @@ fn encode_ktx2_layers(
             // Check TangentNormal FIRST so even Rgba16F normal maps select BC5 instead of BC6H!
             (ChannelSemantic::TangentNormal { .. }, _) => Some(TcFormat::Bc5),
             (_, PixelFormat::Rgba16F) => {
-                // BC6H is strictly RGB-only (GPU decodes alpha=1.0). Preserve lossless Rgba16F
-                // automatically whenever any pixel in any mip carries non-opaque alpha!
-                if pages_have_non_opaque_alpha(pages) {
+                // Unsigned BC6H_UF16 is strictly RGB-only and clamps negative floats to 0.
+                // Preserve lossless Rgba16F automatically whenever any mip carries non-opaque
+                // alpha OR negative/non-finite RGB values!
+                let hdr = inspect_hdr_bc6h_compat(pages);
+                if hdr.has_non_opaque_alpha || hdr.has_negative_or_non_finite_rgb {
                     None
                 } else {
                     Some(TcFormat::Bc6hUf16)
@@ -588,10 +605,17 @@ fn encode_ktx2_layers(
         GpuCompression::Bc4 => Some(TcFormat::Bc4),
         GpuCompression::Bc5 => Some(TcFormat::Bc5),
         GpuCompression::Bc6h => {
-            if fmt.has_alpha() && pages_have_non_opaque_alpha(pages) {
+            let hdr = inspect_hdr_bc6h_compat(pages);
+            if fmt.has_alpha() && hdr.has_non_opaque_alpha {
                 return Err(PipelineError::Encode {
                     format: "ktx2-bc6h",
                     reason: "BC6H is RGB-only and would discard non-opaque alpha values; use `compression = \"auto\"` or `none` to preserve HDR alpha".into(),
+                });
+            }
+            if hdr.has_negative_or_non_finite_rgb {
+                return Err(PipelineError::Encode {
+                    format: "ktx2-bc6h",
+                    reason: "BC6H_UF16 is unsigned and would clip negative or non-finite HDR RGB values; use `compression = \"auto\"` or `none` to preserve signed HDR data".into(),
                 });
             }
             Some(TcFormat::Bc6hUf16)
@@ -637,8 +661,14 @@ fn encode_ktx2_layers(
     };
     let mut level_payloads: Vec<Vec<u8>> = Vec::with_capacity(mip_count);
     for lvl in 0..mip_count {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(PipelineError::Cancelled);
+        }
         let mut combined = Vec::new();
         for page in pages {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(PipelineError::Cancelled);
+            }
             let buf = &page.mips[lvl];
             match resolved_bc {
                 None => combined.extend_from_slice(buf.bytes()),
@@ -824,25 +854,194 @@ fn compress_buffer_bcn(
     }
 }
 
-/// Returns `true` if any pixel across ANY mip level in `pages` has non-opaque alpha (`a != 1.0` or non-finite).
-fn pages_have_non_opaque_alpha(pages: &[&RenderedPage]) -> bool {
+#[derive(Debug, Clone, Copy, Default)]
+struct HdrBc6hCompat {
+    has_non_opaque_alpha: bool,
+    has_negative_or_non_finite_rgb: bool,
+}
+
+/// Inspects ALL mip levels in `pages` for unsigned `BC6H_UF16` compatibility:
+/// checks both non-opaque alpha (`a != 1.0`) and negative/non-finite RGB values.
+fn inspect_hdr_bc6h_compat(pages: &[&RenderedPage]) -> HdrBc6hCompat {
+    let mut out = HdrBc6hCompat::default();
     for rp in pages {
         for mip in &rp.mips {
-            if !mip.format().has_alpha() {
-                continue;
-            }
             let view = mip.as_view();
+            let has_alpha = mip.format().has_alpha();
             for y in 0..mip.height() {
                 for x in 0..mip.width() {
-                    let a = view.pixel_alpha_f32(x, y);
-                    if !a.is_finite() || a != 1.0 {
-                        return true;
+                    let px = view.pixel_rgba_f32(x, y);
+                    if has_alpha && (!px[3].is_finite() || px[3] != 1.0) {
+                        out.has_non_opaque_alpha = true;
+                    }
+                    if !px[0].is_finite()
+                        || !px[1].is_finite()
+                        || !px[2].is_finite()
+                        || px[0] < 0.0
+                        || px[1] < 0.0
+                        || px[2] < 0.0
+                    {
+                        out.has_negative_or_non_finite_rgb = true;
+                    }
+                    if out.has_non_opaque_alpha && out.has_negative_or_non_finite_rgb {
+                        return out;
                     }
                 }
             }
         }
     }
-    false
+    out
+}
+
+const MAX_CONCURRENT_EXTERNAL_ENCODERS: usize = 2;
+const EXTERNAL_ENCODER_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_SUBPROCESS_STDERR_BYTES: usize = 256 * 1024;
+
+static EXTERNAL_ENCODER_SEM: LazyLock<(Mutex<usize>, Condvar)> =
+    LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+struct ExternalEncoderPermit;
+
+impl ExternalEncoderPermit {
+    fn acquire(cancel: Option<&AtomicBool>) -> Result<Self> {
+        let (lock, cv) = &*EXTERNAL_ENCODER_SEM;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_EXTERNAL_ENCODERS {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(PipelineError::Cancelled);
+            }
+            let (guard, _) = cv
+                .wait_timeout(active, Duration::from_millis(50))
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(PipelineError::Cancelled);
+        }
+        *active += 1;
+        Ok(Self)
+    }
+}
+
+impl Drop for ExternalEncoderPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &*EXTERNAL_ENCODER_SEM;
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        cv.notify_one();
+    }
+}
+
+fn drain_pipe_bounded<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if captured.len() < max_bytes {
+                let take = (max_bytes - captured.len()).min(n);
+                captured.extend_from_slice(&chunk[..take]);
+            }
+        }
+        captured
+    })
+}
+
+/// Runs an external encoder subprocess with bounded concurrency, monotonic timeout,
+/// cooperative `cancel` polling, bounded pipe capture, and guaranteed kill+reap.
+pub(crate) fn run_external_subprocess(
+    mut cmd: Command,
+    tool_name: &'static str,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let _permit = ExternalEncoderPermit::acquire(cancel)?;
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return Err(PipelineError::Cancelled);
+    }
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().map_err(|e| PipelineError::Encode {
+        format: tool_name,
+        reason: format!(
+            "failed to launch external `{tool_name}` (install Khronos KTX-Software or use built-in pure-Rust `compression = \"auto\"`/`bc7`/`bc5`/`bc4`/`bc6h`): {e}"
+        ),
+    })?;
+
+    let stdout_drain = child
+        .stdout
+        .take()
+        .map(|s| drain_pipe_bounded(s, MAX_SUBPROCESS_STDERR_BYTES));
+    let stderr_drain = child
+        .stderr
+        .take()
+        .map(|s| drain_pipe_bounded(s, MAX_SUBPROCESS_STDERR_BYTES));
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stdout_drain {
+                let _ = h.join();
+            }
+            if let Some(h) = stderr_drain {
+                let _ = h.join();
+            }
+            return Err(PipelineError::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_drain {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_drain {
+                        let _ = h.join();
+                    }
+                    return Err(PipelineError::Encode {
+                        format: tool_name,
+                        reason: format!(
+                            "external `{tool_name}` timed out after {}s and was terminated",
+                            timeout.as_secs()
+                        ),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_drain {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_drain {
+                    let _ = h.join();
+                }
+                return Err(PipelineError::Encode {
+                    format: tool_name,
+                    reason: format!("failed waiting on external `{tool_name}`: {e}"),
+                });
+            }
+        }
+    };
+
+    if let Some(h) = stdout_drain {
+        let _ = h.join();
+    }
+    let stderr_bytes = stderr_drain.and_then(|h| h.join().ok()).unwrap_or_default();
+    Ok((status, stderr_bytes))
 }
 
 /// RAII temp directory guard ensuring guaranteed cleanup on early error or panic.
@@ -859,6 +1058,7 @@ fn encode_ktx2_via_toktx(
     semantic: ChannelSemantic,
     compression: GpuCompression,
     premultiplied_alpha: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<u8>> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -928,17 +1128,13 @@ fn encode_ktx2_via_toktx(
         cmd.arg(p);
     }
 
-    let output = cmd.output().map_err(|e| PipelineError::Encode {
-        format: "ktx2-toktx",
-        reason: format!(
-            "failed to launch external `toktx` (install Khronos KTX-Software or use built-in pure-Rust `compression = \"auto\"`/`bc7`/`bc5`/`bc4`/`bc6h`): {e}"
-        ),
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let (status, stderr_bytes) =
+        run_external_subprocess(cmd, "ktx2-toktx", EXTERNAL_ENCODER_TIMEOUT, cancel)?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         return Err(PipelineError::Encode {
             format: "ktx2-toktx",
-            reason: format!("toktx exited with {}: {}", output.status, stderr.trim()),
+            reason: format!("toktx exited with {status}: {}", stderr.trim()),
         });
     }
     let mut ktx_bytes = std::fs::read(&out_path).map_err(|source| PipelineError::Io {
@@ -992,6 +1188,29 @@ pub fn encode_rendered_page_with_options(
     effort: CompressionEffort,
     premultiplied_alpha: bool,
 ) -> Result<Vec<(String, EncodedTexture)>> {
+    encode_rendered_page_cancellable(
+        page,
+        semantic,
+        format,
+        png_compression,
+        compression,
+        effort,
+        premultiplied_alpha,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_rendered_page_cancellable(
+    page: &RenderedPage,
+    semantic: ChannelSemantic,
+    format: TextureFormat,
+    png_compression: PngCompression,
+    compression: GpuCompression,
+    effort: CompressionEffort,
+    premultiplied_alpha: bool,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<(String, EncodedTexture)>> {
     match format {
         TextureFormat::Ktx2 => {
             let tex = encode_ktx2_layers(
@@ -1001,12 +1220,16 @@ pub fn encode_rendered_page_with_options(
                 effort,
                 premultiplied_alpha,
                 false,
+                cancel,
             )?;
             Ok(vec![(String::new(), tex)])
         }
         TextureFormat::Png => {
             let mut out = Vec::with_capacity(page.mips.len());
             for (mip_idx, buf) in page.mips.iter().enumerate() {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(PipelineError::Cancelled);
+                }
                 let bytes = encode_png(buf, png_compression)?;
                 let gpu_format = gpu_format_for_png(buf.format(), buf.color_space());
                 let suffix = if mip_idx == 0 {
@@ -1021,6 +1244,9 @@ pub fn encode_rendered_page_with_options(
         TextureFormat::Webp => {
             let mut out = Vec::with_capacity(page.mips.len());
             for (mip_idx, buf) in page.mips.iter().enumerate() {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Err(PipelineError::Cancelled);
+                }
                 let bytes = encode_webp(buf)?;
                 let gpu_format = gpu_format_for_webp(buf.format(), buf.color_space());
                 let suffix = if mip_idx == 0 {

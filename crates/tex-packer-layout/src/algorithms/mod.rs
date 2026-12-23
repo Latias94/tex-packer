@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use crate::geometry::Extent;
 
+pub use maxrects::MaxRectsFreeSpace;
 pub use search::pack;
 
 /// Compact internal item representation in aligned grid units.

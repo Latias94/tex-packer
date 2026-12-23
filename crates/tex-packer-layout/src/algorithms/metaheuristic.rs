@@ -1,8 +1,6 @@
-use alloc::vec;
 use alloc::vec::Vec;
 
-use super::rectpack2d::RectPack2D;
-use super::skyline::{SkylineMode, SkylinePacker};
+use super::search::{Strategy, run_strategy};
 use super::{RawPlacement, WorkItem};
 
 /// Minimal deterministic `no_std` SplitMix64 PRNG (zero external dependencies).
@@ -50,82 +48,12 @@ pub(crate) fn decode_sequence_multipage(
     use_skyline: bool,
     max_pages: Option<u32>,
 ) -> Option<Vec<Vec<RawPlacement>>> {
-    let mut remaining: Vec<usize> = order.to_vec();
-    let mut start_offset = 0usize;
-    let mut rejected: Vec<usize> = Vec::with_capacity(remaining.len());
-    let mut pages: Vec<Vec<RawPlacement>> = Vec::new();
-    let min_item_area = items.iter().map(|i| i.grid_area()).min().unwrap_or(1);
-    let min_item_side = items.iter().map(|i| i.min_side()).min().unwrap_or(1);
-
-    while start_offset < remaining.len() {
-        if let Some(cap) = max_pages
-            && pages.len() >= cap as usize
-        {
-            return None;
-        }
-        let active = &remaining[start_offset..];
-
-        // Keep the full-page case linear even when rotations are allowed.
-        let first_idx = active[0];
-        if let Some((pw, ph, rot)) = items[first_idx].exclusive_size(gw, gh, min_item_side) {
-            pages.push(vec![RawPlacement {
-                work_idx: first_idx,
-                gx: 0,
-                gy: 0,
-                gw: pw,
-                gh: ph,
-                rotated: rot,
-            }]);
-            start_offset += 1;
-            continue;
-        }
-
-        rejected.clear();
-        let mut placements = Vec::new();
-        let mut stopped_at = active.len();
-        if use_skyline {
-            let mut engine = SkylinePacker::new(gw, gh, SkylineMode::Fitness, false);
-            for (pos, &idx) in active.iter().enumerate() {
-                if engine.is_full() || engine.remaining_area() < min_item_area {
-                    stopped_at = pos;
-                    break;
-                }
-                if let Some(p) = engine.try_place(&items[idx], idx) {
-                    placements.push(p);
-                } else {
-                    rejected.push(idx);
-                }
-            }
-        } else {
-            let mut engine = RectPack2D::new(gw, gh);
-            for (pos, &idx) in active.iter().enumerate() {
-                if engine.is_full() || engine.remaining_area() < min_item_area {
-                    stopped_at = pos;
-                    break;
-                }
-                if let Some(p) = engine.try_place(&items[idx], idx) {
-                    placements.push(p);
-                } else {
-                    rejected.push(idx);
-                }
-            }
-        }
-
-        if placements.is_empty() {
-            return None;
-        }
-        pages.push(placements);
-        if rejected.is_empty() {
-            start_offset += stopped_at;
-        } else {
-            if stopped_at < active.len() {
-                rejected.extend_from_slice(&active[stopped_at..]);
-            }
-            core::mem::swap(&mut remaining, &mut rejected);
-            start_offset = 0;
-        }
-    }
-    Some(pages)
+    let strategy = if use_skyline {
+        Strategy::SkylineFitness
+    } else {
+        Strategy::RectPack2D
+    };
+    run_strategy(items, order, gw, gh, strategy, max_pages)
 }
 
 pub(crate) struct SequenceSearchConfig {
@@ -139,7 +67,7 @@ pub(crate) struct SequenceSearchConfig {
 /// Bounded generational batch size for streaming deterministic ILS (limits peak RAM and enables parallel batches).
 const ILS_BATCH_SIZE: usize = 16;
 
-type BatchWinner<K> = Option<(K, usize, Vec<usize>, Vec<Vec<RawPlacement>>)>;
+type BatchWinner<K> = Option<(K, usize, Vec<Vec<RawPlacement>>)>;
 
 fn mutate_permutation(
     base: &[usize],
@@ -261,7 +189,7 @@ where
                     let pages =
                         decode_sequence_multipage(items, perm, gw, gh, *use_skyline, max_pages)?;
                     let key = score_pages(&pages)?;
-                    Some((key, *iter, perm.clone(), pages))
+                    Some((key, *iter, pages))
                 })
                 .reduce_with(|a, b| if (a.0, a.1) <= (b.0, b.1) { a } else { b })
         };
@@ -277,16 +205,16 @@ where
                         .as_ref()
                         .is_none_or(|(wk, wi, ..)| (key, *iter) < (*wk, *wi))
                 {
-                    winner = Some((key, *iter, perm.clone(), pages));
+                    winner = Some((key, *iter, pages));
                 }
             }
             winner
         };
 
-        if let Some((key, _, perm, pages)) = batch_winner
+        if let Some((key, iter, pages)) = batch_winner
             && best.as_ref().is_none_or(|(bk, _)| key < *bk)
         {
-            elite_perm = Some(perm);
+            elite_perm = Some(core::mem::take(&mut batch_buf[iter - done].1));
             best = Some((key, pages));
         }
 

@@ -76,7 +76,7 @@ pub mod runtime;
 pub mod sampling;
 
 pub use atlas::{
-    AnimationClip, AnimationDirection, AnimationFrame, Atlas, AtlasMeta, AtlasStats,
+    AnimationClip, AnimationDirection, AnimationFrame, Atlas, AtlasIndex, AtlasMeta, AtlasStats,
     ChannelTextureBinding, DuplicateKeys, EmptySpritePolicy, GpuTextureFormat, Options, PackOutput,
     PageInfo, Region, RenderedPage, SourceGeometry, SpriteInfo, SpriteMeshVertex,
     SpritePolygonMesh, SpriteView, TextureContainer, TrimMode, UvOrigin,

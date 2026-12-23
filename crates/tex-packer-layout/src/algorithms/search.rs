@@ -13,9 +13,9 @@ use crate::geometry::{Extent, Orientation, ValidatedSpacing};
 use crate::options::{LayoutItem, LayoutOptions, Objective, RotationPolicy, Search};
 use crate::plan::{LayoutPlan, Placement};
 
-type MaterializedPages = Vec<(Extent, Vec<RawPlacement>)>;
-type ScoredPages = (ScoreKey, MaterializedPages);
-type BestCandidate = (ScoreKey, usize, MaterializedPages);
+type RawPages = Vec<Vec<RawPlacement>>;
+type ScoredPages = (ScoreKey, RawPages);
+type BestCandidate = (ScoreKey, usize, RawPages);
 
 /// Runs deterministic offline 2D rectangle layout under the given options.
 ///
@@ -240,7 +240,7 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
         } else {
             run_strategy(&work_items, order, gw, gh, job.strategy, options.max_pages)?
         };
-        materialize_and_score(&raw_pages, spacing, options)
+        Some((score_pages(&raw_pages, spacing, options)?, raw_pages))
     };
 
     // Evaluate deterministic portfolio (parallelized with deterministic index-ordered reduction when enabled).
@@ -272,19 +272,15 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
     if let Search::Insane { iterations, seed } = options.search
         && iterations > 0
     {
-        let base_orders = vec![
-            orders[0].clone(),
-            orders[1].clone(),
-            orders[2].clone(),
-            orders[3].clone(),
-        ];
+        let base_orders = &orders[..4];
         // Also try the tightest target size from best solution if single-page.
         let mut target_sizes = vec![max_valid_page];
         if let Some((_, _, ref best_pages)) = best
             && best_pages.len() == 1
+            && let Some(size) = page_extent(&best_pages[0], spacing, options)
         {
             for &sz in &candidate_sizes {
-                if sz.area() < best_pages[0].0.area() && !target_sizes.contains(&sz) {
+                if sz.area() < size.area() && !target_sizes.contains(&sz) {
                     target_sizes.push(sz);
                 }
             }
@@ -307,8 +303,10 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
             }) {
                 continue;
             }
-            if has_groups {
-                if let Some((_, raw_pages)) = optimize_grouped_sequences(
+            let score = |pages: &[Vec<RawPlacement>]| score_pages(pages, spacing, options);
+            let seed = seed.wrapping_add((t_idx as u64).wrapping_mul(0x9E37_79B9));
+            let candidate = if has_groups {
+                optimize_grouped_sequences(
                     &work_items,
                     &group_specs,
                     &ungrouped_indices,
@@ -316,41 +314,31 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
                     gw,
                     gh,
                     per_size_iters,
-                    seed.wrapping_add((t_idx as u64).wrapping_mul(0x9E37_79B9)),
+                    seed,
                     options.max_pages,
-                    |pages| materialize_and_score(pages, spacing, options).map(|(k, _)| k),
-                ) && let Some((score, pages)) =
-                    materialize_and_score(&raw_pages, spacing, options)
-                {
-                    let cand_id = jobs.len() + t_idx;
-                    if best
-                        .as_ref()
-                        .is_none_or(|(bs, bi, _)| (score, cand_id) < (*bs, *bi))
-                    {
-                        best = Some((score, cand_id, pages));
-                    }
-                }
-            } else if let Some((_, raw_pages)) = optimize_sequences(
-                &work_items,
-                &base_orders,
-                SequenceSearchConfig {
-                    gw,
-                    gh,
-                    iterations: per_size_iters,
-                    seed: seed.wrapping_add((t_idx as u64).wrapping_mul(0x9E37_79B9)),
-                    max_pages: options.max_pages,
-                },
-                |pages| materialize_and_score(pages, spacing, options).map(|(k, _)| k),
-            ) && let Some((score, pages)) =
-                materialize_and_score(&raw_pages, spacing, options)
-            {
-                let cand_id = jobs.len() + t_idx;
-                if best
+                    score,
+                )
+            } else {
+                optimize_sequences(
+                    &work_items,
+                    base_orders,
+                    SequenceSearchConfig {
+                        gw,
+                        gh,
+                        iterations: per_size_iters,
+                        seed,
+                        max_pages: options.max_pages,
+                    },
+                    score,
+                )
+            };
+            let cand_id = jobs.len() + t_idx;
+            if let Some((score, pages)) = candidate
+                && best
                     .as_ref()
                     .is_none_or(|(bs, bi, _)| (score, cand_id) < (*bs, *bi))
-                {
-                    best = Some((score, cand_id, pages));
-                }
+            {
+                best = Some((score, cand_id, pages));
             }
         }
     }
@@ -389,7 +377,11 @@ pub fn pack(items: &[LayoutItem], options: &LayoutOptions) -> Result<LayoutPlan>
     let mut plan_pages = Vec::with_capacity(chosen_pages.len());
     let mut plan_placements = Vec::with_capacity(work_items.len());
 
-    for (page_idx, (page_size, raw_list)) in chosen_pages.into_iter().enumerate() {
+    for (page_idx, raw_list) in chosen_pages.into_iter().enumerate() {
+        let page_size =
+            page_extent(&raw_list, spacing, options).ok_or(LayoutError::InvariantViolation {
+                reason: "scored page lost its legal extent",
+            })?;
         let start = plan_placements.len();
         for raw in raw_list {
             let item = &work_items[raw.work_idx];
@@ -879,7 +871,7 @@ struct ScoreKey {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Strategy {
+pub(super) enum Strategy {
     RectPack2D,
     SkylineBottomLeft,
     SkylineFitness,
@@ -1040,7 +1032,7 @@ fn build_portfolio_jobs(
 /// Runs one concrete packing strategy across as many pages as needed, using double-buffered
 /// `remaining`/`rejected` with single-pass per page (guaranteeing `<= 2N` placement attempts
 /// on degenerate full-page inputs instead of `N²`).
-fn run_strategy(
+pub(super) fn run_strategy(
     items: &[WorkItem],
     order: &[usize],
     gw: u32,
@@ -1080,131 +1072,49 @@ fn run_strategy(
 
         rejected.clear();
 
+        // Keep each concrete engine statically dispatched in the inner loop.
+        macro_rules! sequential {
+            ($engine:expr) => {{
+                let mut engine = $engine;
+                let mut placed = Vec::new();
+                let mut stopped_at = active.len();
+                for (pos, &idx) in active.iter().enumerate() {
+                    if engine.is_full() || engine.remaining_area() < min_item_area {
+                        stopped_at = pos;
+                        break;
+                    }
+                    if let Some(p) = engine.try_place(&items[idx], idx) {
+                        placed.push(p);
+                    } else {
+                        rejected.push(idx);
+                    }
+                }
+                if rejected.is_empty() {
+                    (placed, Some(stopped_at))
+                } else {
+                    if stopped_at < active.len() {
+                        rejected.extend_from_slice(&active[stopped_at..]);
+                    }
+                    (placed, None)
+                }
+            }};
+        }
         let (placements, consumed_prefix) = match strategy {
-            Strategy::RectPack2D => {
-                let mut engine = RectPack2D::new(gw, gh);
-                let mut placed = Vec::new();
-                let mut stopped_at = active.len();
-                for (pos, &idx) in active.iter().enumerate() {
-                    if engine.is_full() || engine.remaining_area() < min_item_area {
-                        stopped_at = pos;
-                        break;
-                    }
-                    if let Some(p) = engine.try_place(&items[idx], idx) {
-                        placed.push(p);
-                    } else {
-                        rejected.push(idx);
-                    }
-                }
-                if rejected.is_empty() {
-                    (placed, Some(stopped_at))
-                } else {
-                    if stopped_at < active.len() {
-                        rejected.extend_from_slice(&active[stopped_at..]);
-                    }
-                    (placed, None)
-                }
-            }
+            Strategy::RectPack2D => sequential!(RectPack2D::new(gw, gh)),
             Strategy::SkylineBottomLeft => {
-                let mut engine = SkylinePacker::new(gw, gh, SkylineMode::BottomLeft, false);
-                let mut placed = Vec::new();
-                let mut stopped_at = active.len();
-                for (pos, &idx) in active.iter().enumerate() {
-                    if engine.is_full() || engine.remaining_area() < min_item_area {
-                        stopped_at = pos;
-                        break;
-                    }
-                    if let Some(p) = engine.try_place(&items[idx], idx) {
-                        placed.push(p);
-                    } else {
-                        rejected.push(idx);
-                    }
-                }
-                if rejected.is_empty() {
-                    (placed, Some(stopped_at))
-                } else {
-                    if stopped_at < active.len() {
-                        rejected.extend_from_slice(&active[stopped_at..]);
-                    }
-                    (placed, None)
-                }
+                sequential!(SkylinePacker::new(gw, gh, SkylineMode::BottomLeft, false))
             }
             Strategy::SkylineFitness => {
-                let mut engine = SkylinePacker::new(gw, gh, SkylineMode::Fitness, false);
-                let mut placed = Vec::new();
-                let mut stopped_at = active.len();
-                for (pos, &idx) in active.iter().enumerate() {
-                    if engine.is_full() || engine.remaining_area() < min_item_area {
-                        stopped_at = pos;
-                        break;
-                    }
-                    if let Some(p) = engine.try_place(&items[idx], idx) {
-                        placed.push(p);
-                    } else {
-                        rejected.push(idx);
-                    }
-                }
-                if rejected.is_empty() {
-                    (placed, Some(stopped_at))
-                } else {
-                    if stopped_at < active.len() {
-                        rejected.extend_from_slice(&active[stopped_at..]);
-                    }
-                    (placed, None)
-                }
+                sequential!(SkylinePacker::new(gw, gh, SkylineMode::Fitness, false))
             }
             Strategy::SkylineFitnessWaste => {
-                let mut engine = SkylinePacker::new(gw, gh, SkylineMode::Fitness, true);
-                let mut placed = Vec::new();
-                let mut stopped_at = active.len();
-                for (pos, &idx) in active.iter().enumerate() {
-                    if engine.is_full() || engine.remaining_area() < min_item_area {
-                        stopped_at = pos;
-                        break;
-                    }
-                    if let Some(p) = engine.try_place(&items[idx], idx) {
-                        placed.push(p);
-                    } else {
-                        rejected.push(idx);
-                    }
-                }
-                if rejected.is_empty() {
-                    (placed, Some(stopped_at))
-                } else {
-                    if stopped_at < active.len() {
-                        rejected.extend_from_slice(&active[stopped_at..]);
-                    }
-                    (placed, None)
-                }
+                sequential!(SkylinePacker::new(gw, gh, SkylineMode::Fitness, true))
             }
+            Strategy::MaxRects(rule) => sequential!(MaxRectsPacker::new(gw, gh, rule)),
             Strategy::GlobalSkylineFitness => {
                 let (placed, rem) = pack_global_skyline_fitness(items, active, gw, gh);
                 rejected = rem;
                 (placed, None)
-            }
-            Strategy::MaxRects(rule) => {
-                let mut engine = MaxRectsPacker::new(gw, gh, rule);
-                let mut placed = Vec::new();
-                let mut stopped_at = active.len();
-                for (pos, &idx) in active.iter().enumerate() {
-                    if engine.is_full() || engine.remaining_area() < min_item_area {
-                        stopped_at = pos;
-                        break;
-                    }
-                    if let Some(p) = engine.try_place(&items[idx], idx) {
-                        placed.push(p);
-                    } else {
-                        rejected.push(idx);
-                    }
-                }
-                if rejected.is_empty() {
-                    (placed, Some(stopped_at))
-                } else {
-                    if stopped_at < active.len() {
-                        rejected.extend_from_slice(&active[stopped_at..]);
-                    }
-                    (placed, None)
-                }
             }
             Strategy::GlobalBestMaxRects(rule) => {
                 let (placed, rem) = pack_global_best_maxrects(items, active, gw, gh, rule);
@@ -1237,35 +1147,37 @@ fn run_strategy(
     Some(pages)
 }
 
-/// Computes exact legal final page extents (`<= limit`, obeying `shape`) and evaluates `Objective`.
-fn materialize_and_score(
+fn page_extent(
+    raw_list: &[RawPlacement],
+    spacing: ValidatedSpacing,
+    options: &LayoutOptions,
+) -> Option<Extent> {
+    let mut max_end_gx = 0u32;
+    let mut max_end_gy = 0u32;
+    for p in raw_list {
+        max_end_gx = max_end_gx.max(p.end_gx());
+        max_end_gy = max_end_gy.max(p.end_gy());
+    }
+    let max_end_px_x = spacing
+        .origin_offset
+        .checked_add(max_end_gx.checked_mul(spacing.align)?)?;
+    let max_end_px_y = spacing
+        .origin_offset
+        .checked_add(max_end_gy.checked_mul(spacing.align)?)?;
+    let (req_w, req_h) = spacing.required_page_extent(max_end_px_x, max_end_px_y)?;
+    options.page.fit_bounding_box(req_w, req_h)
+}
+
+/// Score borrowed placements without allocating page metadata for losing jobs.
+fn score_pages(
     raw_pages: &[Vec<RawPlacement>],
     spacing: ValidatedSpacing,
     options: &LayoutOptions,
-) -> Option<ScoredPages> {
-    let mut out = Vec::with_capacity(raw_pages.len());
-    let mut total_area = 0u128;
-
-    for raw_list in raw_pages {
-        let mut max_end_gx = 0u32;
-        let mut max_end_gy = 0u32;
-        for p in raw_list {
-            max_end_gx = max_end_gx.max(p.end_gx());
-            max_end_gy = max_end_gy.max(p.end_gy());
-        }
-        let max_end_px_x = spacing
-            .origin_offset
-            .checked_add(max_end_gx.checked_mul(spacing.align)?)?;
-        let max_end_px_y = spacing
-            .origin_offset
-            .checked_add(max_end_gy.checked_mul(spacing.align)?)?;
-        let (req_w, req_h) = spacing.required_page_extent(max_end_px_x, max_end_px_y)?;
-        let final_size = options.page.fit_bounding_box(req_w, req_h)?;
-        total_area = total_area.checked_add(final_size.area())?;
-        out.push((final_size, raw_list.clone()));
-    }
-
-    let num_pages = out.len() as u128;
+) -> Option<ScoreKey> {
+    let total_area = raw_pages.iter().try_fold(0u128, |area, page| {
+        area.checked_add(page_extent(page, spacing, options)?.area())
+    })?;
+    let num_pages = raw_pages.len() as u128;
     let key = match options.objective {
         Objective::MinimizePages => ScoreKey {
             primary: num_pages,
@@ -1287,5 +1199,5 @@ fn materialize_and_score(
         }
     };
 
-    Some((key, out))
+    Some(key)
 }

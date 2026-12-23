@@ -79,6 +79,7 @@ pub struct TexPackerApp {
     /// Background build coordinator & status feedback.
     pub jobs: JobManager,
     pub dirty_repack: bool,
+    pub pending_force_reload: bool,
     pub dirty_since: Option<Instant>,
     pub last_elapsed_ms: Option<u64>,
     pub status_message: String,
@@ -115,6 +116,7 @@ impl TexPackerApp {
             show_advisor: true,
             jobs: JobManager::default(),
             dirty_repack: false,
+            pending_force_reload: false,
             dirty_since: None,
             last_elapsed_ms: None,
             status_message: "Open a folder or atlas.toml to start.".into(),
@@ -213,11 +215,13 @@ impl TexPackerApp {
         self.advisor_report = None;
         self.show_advisor = true;
         self.dirty_repack = false;
+        self.pending_force_reload = false;
         self.dirty_since = None;
     }
 
-    /// Saves the current configuration as a reusable `atlas.toml` manifest, rebasing relative paths
-    /// cleanly to the saved file's parent directory.
+    /// Saves the current configuration atomically as a reusable `atlas.toml` manifest, rebasing
+    /// relative paths cleanly to the saved file's parent directory (never truncating an existing
+    /// file on I/O failure or overwriting a loaded source asset).
     pub fn save_manifest(&mut self, path: PathBuf) {
         let target_dir = path
             .parent()
@@ -225,12 +229,12 @@ impl TexPackerApp {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let rebased = self.manifest.rebase_paths(&self.base_dir, &target_dir);
-        match rebased.to_toml_pretty().and_then(|txt| {
-            std::fs::write(&path, txt).map_err(|source| tex_packer_pipeline::PipelineError::Io {
-                path: path.clone(),
-                source,
-            })
-        }) {
+        let protected: Vec<PathBuf> = self
+            .assets
+            .as_ref()
+            .map(|a| a.input_files.clone())
+            .unwrap_or_default();
+        match rebased.save_atomic(&path, &protected) {
             Ok(()) => {
                 self.manifest = rebased;
                 self.base_dir = target_dir;
@@ -319,13 +323,18 @@ impl TexPackerApp {
         if !self.has_project {
             return;
         }
-        // Never let an auto-preview cancel or hide an explicit in-flight Export; defer it!
+        // Never let an auto-preview cancel or hide an explicit in-flight Export; defer it and
+        // preserve explicit `ForceReload` (`reuse_assets == false`) intent across merges!
         if kind == JobKind::Preview && self.jobs.busy_kind() == Some(JobKind::Export) {
             self.dirty_repack = true;
+            if !reuse_assets {
+                self.pending_force_reload = true;
+            }
             self.dirty_since = Some(Instant::now());
             return;
         }
         self.dirty_repack = false;
+        self.pending_force_reload = false;
         self.dirty_since = None;
         self.last_error = None;
         let preloaded = if reuse_assets {
@@ -371,6 +380,10 @@ impl TexPackerApp {
         } else {
             ColorImage::from_rgba_unmultiplied(size, rgba_img.as_raw())
         };
+        const MAX_CACHED_GPU_TEXTURES: usize = 16;
+        if self.gpu_textures.len() >= MAX_CACHED_GPU_TEXTURES {
+            self.gpu_textures.clear();
+        }
         let handle = ctx.load_texture(
             format!("atlas_p{page_index}_c{channel_index}_m{mip_level}"),
             color_image,
@@ -404,8 +417,12 @@ impl TexPackerApp {
                         self.advisor_report = Some(adv);
                     }
                     self.last_elapsed_ms = Some(report.elapsed_ms);
-                    self.rendered_pages = report.rendered_pages;
-                    self.gpu_textures.clear();
+                    // Exports skip retaining rendered pages so BLAKE3 blob caching stays active;
+                    // preserve the current preview textures until a Preview job refreshes them.
+                    if !report.rendered_pages.is_empty() || report.dry_run {
+                        self.rendered_pages = report.rendered_pages;
+                        self.gpu_textures.clear();
+                    }
 
                     let num_pages = report.atlas.pages().len();
                     let num_channels = report.atlas.channels().len();
@@ -491,13 +508,15 @@ impl eframe::App for TexPackerApp {
         self.handle_worker_results();
 
         // Debounced preview repack (100 ms settle while dragging numeric sliders) using Arc-cached assets.
-        // Wait for any explicit Export to complete before launching a deferred preview.
+        // Wait for any explicit Export to complete before launching a deferred preview, honoring
+        // any queued `Reload Sources` (`pending_force_reload`) request.
         if self.dirty_repack && self.has_project && self.jobs.busy_kind() != Some(JobKind::Export) {
             let ready = self
                 .dirty_since
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(100));
             if ready {
-                self.trigger_job(&ctx, JobKind::Preview, true);
+                let reuse = !self.pending_force_reload;
+                self.trigger_job(&ctx, JobKind::Preview, reuse);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }

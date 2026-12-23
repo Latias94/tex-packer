@@ -161,14 +161,9 @@ impl ProjectManifest {
     pub fn rebase_paths(&self, from_base: &Path, to_base: &Path) -> Self {
         let mut cloned = self.clone();
         let rebase = |p: &Path| -> PathBuf {
-            let abs = if p.is_absolute() {
-                p.to_path_buf()
-            } else {
-                from_base.join(p)
-            };
-            let abs_norm = std::fs::canonicalize(&abs).unwrap_or(abs);
-            let to_norm = std::fs::canonicalize(to_base).unwrap_or_else(|_| to_base.to_path_buf());
-            relative_path_from(&abs_norm, &to_norm).unwrap_or(abs_norm)
+            let abs = crate::paths::resolve_path(from_base, p);
+            let abs_clean = crate::paths::canonicalize_clean(&abs);
+            crate::paths::relative_path_from(&abs_clean, to_base).unwrap_or(abs_clean)
         };
         for src in &mut cloned.sources {
             src.root = rebase(&src.root);
@@ -185,6 +180,31 @@ impl ProjectManifest {
         toml::to_string_pretty(self).map_err(|err| PipelineError::InvalidManifest {
             reason: err.to_string(),
         })
+    }
+
+    /// Serializes and saves this manifest atomically to `path` without truncating an existing file
+    /// on I/O error, rejecting non-regular targets and collisions against `protected_inputs`.
+    pub fn save_atomic(&self, path: &Path, protected_inputs: &[PathBuf]) -> Result<()> {
+        crate::cache::check_target_type(path)?;
+        let out_key = crate::paths::PathKey::new(path);
+        for inp in protected_inputs {
+            if crate::paths::PathKey::new(inp) == out_key {
+                return Err(PipelineError::OutputOverwritesInput {
+                    output: path.to_path_buf(),
+                    input: inp.clone(),
+                });
+            }
+        }
+        let bytes = self.to_toml_pretty()?.into_bytes();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|source| PipelineError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        crate::cache::write_atomic(path, &bytes)
     }
 
     /// Applies explicit CLI flag overrides on top of TOML values (CLI always wins).
@@ -1655,29 +1675,4 @@ fn default_include_globs() -> Vec<String> {
         "**/*.exr".into(),
         "**/*.hdr".into(),
     ]
-}
-
-fn relative_path_from(target: &Path, base: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let t_comps: Vec<Component<'_>> = target.components().collect();
-    let b_comps: Vec<Component<'_>> = base.components().collect();
-    // Different prefixes/roots (e.g. different Windows drive letters) -> keep absolute path.
-    if t_comps.first() != b_comps.first() {
-        return None;
-    }
-    let mut common = 0usize;
-    while common < t_comps.len() && common < b_comps.len() && t_comps[common] == b_comps[common] {
-        common += 1;
-    }
-    let mut rel = PathBuf::new();
-    for _ in common..b_comps.len() {
-        rel.push("..");
-    }
-    for comp in &t_comps[common..] {
-        rel.push(comp.as_os_str());
-    }
-    if rel.as_os_str().is_empty() {
-        rel.push(".");
-    }
-    Some(rel)
 }

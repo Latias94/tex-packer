@@ -1,7 +1,44 @@
 use alloc::vec::Vec;
 
 use super::{RawPlacement, WorkItem};
-use crate::geometry::Rect;
+use crate::geometry::{Extent, Orientation, Rect};
+
+/// Incremental best-short-side-fit MaxRects packing in page-local coordinates.
+/// Include any desired padding in both the occupied rectangles and inserted sizes.
+#[derive(Clone)]
+pub struct MaxRectsFreeSpace(MaxRectsPacker);
+
+impl MaxRectsFreeSpace {
+    /// Seeds a page with fixed allocations. Returns `None` for empty, overlapping
+    /// or out-of-bounds allocations. An empty slice starts a blank page.
+    pub fn new(page: Extent, occupied: &[Rect]) -> Option<Self> {
+        let mut packer =
+            MaxRectsPacker::new(page.width(), page.height(), MaxRectsRule::BestShortSideFit);
+        for rect in occupied {
+            if !packer.free.iter().any(|free| free.contains(rect)) {
+                return None;
+            }
+            packer.commit_rect(rect);
+        }
+        Some(Self(packer))
+    }
+
+    /// Reserves a rectangle, optionally rotated clockwise. Failure leaves the page unchanged.
+    pub fn insert(&mut self, size: Extent, allow_rotation: bool) -> Option<(Rect, Orientation)> {
+        let (_, rect, rotated) = self
+            .0
+            .find_size(size.width(), size.height(), allow_rotation)?;
+        self.0.commit_rect(&rect);
+        Some((
+            rect,
+            if rotated {
+                Orientation::Rotated90Cw
+            } else {
+                Orientation::Upright
+            },
+        ))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MaxRectsRule {
@@ -113,23 +150,27 @@ impl MaxRectsPacker {
     }
 
     pub(crate) fn find_best_for(&self, item: &WorkItem) -> Option<BestPlacement> {
-        if item.grid_area() > self.remaining_area {
+        self.find_size(item.rw, item.rh, item.allow_rot)
+    }
+
+    fn find_size(&self, rw: u32, rh: u32, allow_rot: bool) -> Option<BestPlacement> {
+        if u64::from(rw) * u64::from(rh) > self.remaining_area {
             return None;
         }
         let mut best: Option<BestPlacement> = None;
         for fr in &self.free {
-            if fr.w >= item.rw && fr.h >= item.rh {
-                let (s1, s2, top, x) = self.score(fr, item.rw, item.rh);
+            if fr.w >= rw && fr.h >= rh {
+                let (s1, s2, top, x) = self.score(fr, rw, rh);
                 let key = (s1, s2, top, x, 0u8);
                 if best.is_none_or(|(bk, ..)| key < bk) {
-                    best = Some((key, Rect::new(fr.x, fr.y, item.rw, item.rh), false));
+                    best = Some((key, Rect::new(fr.x, fr.y, rw, rh), false));
                 }
             }
-            if item.allow_rot && item.rw != item.rh && fr.w >= item.rh && fr.h >= item.rw {
-                let (s1, s2, top, x) = self.score(fr, item.rh, item.rw);
+            if allow_rot && rw != rh && fr.w >= rh && fr.h >= rw {
+                let (s1, s2, top, x) = self.score(fr, rh, rw);
                 let key = (s1, s2, top, x, 1u8);
                 if best.is_none_or(|(bk, ..)| key < bk) {
-                    best = Some((key, Rect::new(fr.x, fr.y, item.rh, item.rw), true));
+                    best = Some((key, Rect::new(fr.x, fr.y, rh, rw), true));
                 }
             }
         }
